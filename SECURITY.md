@@ -41,8 +41,10 @@ report.
   check fires when the blocked read returns); a cancel cannot
   reach a running bash command from the client (bash polls a
   snapshot-seeded flag, so it lands at the next step boundary);
-  the reader sentinel is coarse (any line containing
-  `session/cancel` trips it, regardless of session). A permission
+  the reader sentinel fires only when a parsed line's top-level
+  `method` is exactly `session/cancel` (prompt text merely containing
+  that string does not trip it), regardless of session; session
+  scoping applies in `handle_line`/permission consults. A permission
   wait has a deadline (`DSH_BLOOD_PERMISSION_TIMEOUT_S`, default
   120s) checked at poll boundaries against the reader queue, so
   it fires on schedule even when the client sends nothing;

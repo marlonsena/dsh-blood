@@ -107,6 +107,17 @@ HEADER = '''/// GENERATED FILE. Do not edit by hand.
 /// "@ai-sdk/openai" -> responses, native deepseek provider ->
 /// deepseek, everything else -> openai. Context is models.dev
 /// `limit.context`, or 0 when absent.
+///
+/// Precedence (REVIEW-tail F1): this catalog is a FALLBACK only.
+/// flavor_when_env_unset returns a flavor solely when both env
+/// overrides are unset/empty AND base_url does not contain
+/// "deepseek", so the historic base_url heuristic in
+/// provider.select_flavor stays ahead of the table (bare
+/// deepseek-v4-flash on the default deepseek base_url resolves
+/// "deepseek", not the opencode-row "openai" above); only on a
+/// non-deepseek base_url (e.g. OpenCode Zen) does the table flavor
+/// apply. Full order: explicit env > base_url heuristic > catalog
+/// > openai default (provider.blood selection contract).
 '''
 
 LOGIC = '''
@@ -189,10 +200,12 @@ pub fn catalog.flavor_for_model(model_id: str) -> Option<str> {
     Option.None
 }
 
-/// Catalog flavor only when both env overrides are unset/empty; the
-/// caller falls through to the existing env/base_url selection when
-/// this returns Option.None (env precedence stays in provider.blood).
-pub fn catalog.flavor_when_env_unset(provider_env: Option<str>, wire_env: Option<str>, model_id: str) -> Option<str> {
+/// Catalog flavor only when both env overrides are unset/empty AND
+/// the base_url heuristic does not fire (base_url without
+/// "deepseek"); the caller falls through to provider.select_flavor
+/// when this returns Option.None, keeping precedence: explicit env
+/// > base_url heuristic > catalog > openai default.
+pub fn catalog.flavor_when_env_unset(provider_env: Option<str>, wire_env: Option<str>, base_url: str, model_id: str) -> Option<str> {
     match provider_env.clone() {
         .Some(v) => {
             if v.len() > 0u64 {
@@ -208,6 +221,9 @@ pub fn catalog.flavor_when_env_unset(provider_env: Option<str>, wire_env: Option
             }
         },
         .None => (),
+    }
+    if base_url.contains("deepseek") {
+        return Option.None
     }
     catalog.flavor_for_model(model_id.clone())
 }
@@ -308,12 +324,19 @@ test "catalog context comes from models.dev limit.context" {
     assert found
 }
 
-test "env overrides beat the catalog; empty env counts as unset" {
-    assert catalog.flavor_when_env_unset(Option.Some { value: "anthropic" }, Option.None, "muse-ember-1.1") is Option.None
-    assert catalog.flavor_when_env_unset(Option.None, Option.Some { value: "openai" }, "muse-ember-1.1") is Option.None
-    assert catalog.flavor_when_env_unset(Option.Some { value: "" }, Option.None, "muse-ember-1.1") == Option.Some { value: "responses" }
-    assert catalog.flavor_when_env_unset(Option.None, Option.None, "muse-ember-1.1") == Option.Some { value: "responses" }
-    assert catalog.flavor_when_env_unset(Option.None, Option.None, "no-such-model-xyz-123") is Option.None
+test "env overrides and the deepseek base_url heuristic beat the catalog; empty env counts as unset" {
+    assert catalog.flavor_when_env_unset(Option.Some { value: "anthropic" }, Option.None, "https://opencode.ai/inference/openai/v1", "muse-ember-1.1") is Option.None
+    assert catalog.flavor_when_env_unset(Option.None, Option.Some { value: "openai" }, "https://opencode.ai/inference/openai/v1", "muse-ember-1.1") is Option.None
+    assert catalog.flavor_when_env_unset(Option.Some { value: "" }, Option.None, "https://opencode.ai/inference/openai/v1", "muse-ember-1.1") == Option.Some { value: "responses" }
+    assert catalog.flavor_when_env_unset(Option.None, Option.None, "https://opencode.ai/inference/openai/v1", "muse-ember-1.1") == Option.Some { value: "responses" }
+    assert catalog.flavor_when_env_unset(Option.None, Option.None, "https://opencode.ai/inference/openai/v1", "no-such-model-xyz-123") is Option.None
+    // Deepseek base_url: the heuristic stays ahead of the catalog,
+    // so bare deepseek-v4-flash falls through (provider resolves
+    // "deepseek"); on a non-deepseek base_url the same model gets
+    // the catalog opencode-row flavor (REVIEW-tail F1).
+    assert catalog.flavor_when_env_unset(Option.None, Option.None, "https://api.deepseek.com", "deepseek-v4-flash") is Option.None
+    assert catalog.flavor_when_env_unset(Option.Some { value: "" }, Option.None, "https://api.deepseek.com", "deepseek-v4-flash") is Option.None
+    assert catalog.flavor_when_env_unset(Option.None, Option.None, "https://opencode.ai/inference/openai/v1", "deepseek-v4-flash") == Option.Some { value: "openai" }
 }
 '''
 

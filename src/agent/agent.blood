@@ -854,27 +854,33 @@ priv fn agent.clear_cancel_sentinel(policy: agent.ApprovalPolicy) -> () needs { 
 }
 
 /// One non-blocking poll of the concurrent-reader line queue.
-/// Returns (evolved policy, kind): 0 = nothing new yet, 1 = one line
-/// appended to `stdin_buf` (with its newline), 2 = reader EOF (the
+/// Returns (evolved policy, kind): 0 = nothing new yet, 1 = one or
+/// more lines appended to `stdin_buf` (each with its newline), 2 = reader EOF (the
 /// `eof` sentinel exists and no line is pending), 3 = a present line
 /// file could not be read (fail-closed for consult). Consumed line
 /// files are removed; the cursor is the consumption state and rides
-/// in the policy (plain u64, cloned with it). Sibling-copy tolerance:
-/// if `<cursor>.line` is missing but `<cursor+1>.line` exists, the
-/// cursor file was already consumed by another policy copy (the
-/// single reader writes seqs strictly in order until it hits EOF),
-/// so the cursor advances without delivering a duplicate.
+/// in the policy (plain u64, cloned with it). Each poll drains ALL
+/// consecutive ready seqs starting at the cursor, in order, looping
+/// until the next seq is missing. A missing cursor seq is a stop,
+/// never a skip: the poll delivers only the lines before the gap,
+/// the cursor stays at the gap, and lines beyond it wait for a
+/// later poll once the gap fills (the single reader writes seqs
+/// strictly in order, so a gap is transient, not a loss).
 pub fn agent.lineq_poll(policy: agent.ApprovalPolicy) -> (agent.ApprovalPolicy, u64) needs { std.sys.Fs } {
     let policy: agent.ApprovalPolicy = policy.clone()
     if policy.line_dir.len() == 0u64 {
         return (policy, 0u64)
     }
-    let path: str = "${policy.line_dir}/${policy.line_cursor}.line"
-    let here: bool = match try std.sys.Fs.exists(path.clone()) {
-        .Ok(b) => b,
-        .Err(_) => false,
-    }
-    if here {
+    let delivered: bool = false
+    while true {
+        let path: str = "${policy.line_dir}/${policy.line_cursor}.line"
+        let here: bool = match try std.sys.Fs.exists(path.clone()) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if !here {
+            break
+        }
         let bytes: Vec<u8> = match try std.sys.Fs.read(path.clone()) {
             .Ok(b) => b,
             .Err(_) => return (policy, 3u64),
@@ -887,16 +893,10 @@ pub fn agent.lineq_poll(policy: agent.ApprovalPolicy) -> (agent.ApprovalPolicy, 
         policy.line_cursor = policy.line_cursor + 1u64
         policy.stdin_buf.push_bytes(std.bytes.of_str(text.clone()).view_of())
         policy.stdin_buf.push_byte(10u8)
+        delivered = true
+    }
+    if delivered {
         return (policy, 1u64)
-    }
-    let next_path: str = "${policy.line_dir}/${policy.line_cursor + 1u64}.line"
-    let next_exists: bool = match try std.sys.Fs.exists(next_path.clone()) {
-        .Ok(b) => b,
-        .Err(_) => false,
-    }
-    if next_exists {
-        policy.line_cursor = policy.line_cursor + 1u64
-        return (policy, 0u64)
     }
     let eof_path: str = "${policy.line_dir}/eof"
     let eof_seen: bool = match try std.sys.Fs.exists(eof_path.clone()) {
@@ -2486,12 +2486,17 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         "web_fetch" => web.run_fetch_arguments(call.arguments.clone()),
         "web_search" => web.run_search_arguments(call.arguments.clone()),
         // Session query/export (read-only): runners in
-        // session_query.blood resolve the session root themselves
-        // (session.default_root) and spill over-cap exports under
-        // the workspace root. Plan mode denies both by default
-        // (plan.allows, out of scope here); read-only sessions allow.
-        "session_search" => session_query.run_search_arguments(call.arguments.clone()),
-        "session_export" => session_query.run_export_arguments(call.arguments.clone(), root.clone()),
+        // session_query.blood receive the effective session root via
+        // ctx.session_root (RunCtx built in run_once_impl from the
+        // run_once session_root param, resolved by the app layer as
+        // env > settings.session_root > session.default_root) and spill
+        // over-cap exports under the workspace root. An empty
+        // ctx.session_root (legacy dispatch without a loop ctx) falls
+        // back to session.default_root inside session_query. Plan mode
+        // denies both by default (plan.allows, out of scope here);
+        // read-only sessions allow.
+        "session_search" => session_query.run_search_arguments(call.arguments.clone(), root.clone(), ctx.session_root.clone()),
+        "session_export" => session_query.run_export_arguments(call.arguments.clone(), root.clone(), ctx.session_root.clone()),
         "skill" => {
             let home: str = match std.sys.Env.var("HOME") {
                 .Some(h) => h,
@@ -3365,17 +3370,15 @@ priv fn agent.run_once_impl(
     // muse-ember-1.1 via responses), so they are now flavor-scoped
     // instead of wire-env-scoped. The credential value was resolved by
     // the caller; api_key_env is the env NAME the transport drops from
-    // the curl child environment. Catalog default (src/ai/catalog.blood,
-    // generated from models.dev): when both envs are unset/empty, a
-    // catalog flavor for `model` wins ahead of the base_url heuristic
-    // inside provider.select_flavor; envs keep full precedence.
+    // the curl child environment. Flavor precedence inside cfg_for
+    // (provider.select_flavor_with_model): explicit env > base_url
+    // "deepseek" heuristic > catalog fallback (src/ai/catalog.blood,
+    // generated from models.dev) > "openai" default, so the default
+    // deepseek path keeps the deepseek flavor for a bare
+    // deepseek-v4-flash (REVIEW-tail F1).
     let provider_env: Option<str> = std.sys.Env.var("DSH_BLOOD_PROVIDER")
     let wire_env: Option<str> = std.sys.Env.var("DSH_BLOOD_WIRE")
-    let catalog_flavor: Option<str> = catalog.flavor_when_env_unset(provider_env.clone(), wire_env.clone(), model.clone())
-    let pcfg: provider.ProviderCfg = match catalog_flavor.clone() {
-        .Some(f) => provider.cfg_for(Option.Some { value: f }, wire_env.clone(), base_url.clone(), model.clone(), "DEEPSEEK_API_KEY"),
-        .None => provider.cfg_for(provider_env.clone(), wire_env.clone(), base_url.clone(), model.clone(), "DEEPSEEK_API_KEY"),
-    }
+    let pcfg: provider.ProviderCfg = provider.cfg_for(provider_env, wire_env, base_url.clone(), model.clone(), "DEEPSEEK_API_KEY")
     let cfg: deepseek.RequestConfig = provider.to_request_config(pcfg.clone())
     // The header snapshot must mirror the cfg actually sent (review 3,
     // #29 partial): derive the recorded reasoningEffort from cfg.effort
@@ -4219,15 +4222,19 @@ test "line queue poll delivers reader lines by cursor, sees cancel sentinel and 
         // effective cancel (turn-entry semantics).
         agent.clear_cancel_sentinel(p2.clone())
         assert !agent.policy_cancel_seen(p2.clone())
-        // Sibling-copy lookahead: seq 3 exists while seq 2 was
-        // consumed by another policy copy -> cursor advances past
-        // the gap, then delivers seq 3 exactly once.
+        // Gap: seq 3 exists while seq 2 is still missing -> the
+        // poll stops at the gap (kind 0, cursor unmoved past it);
+        // filling seq 2 then drains both remaining lines in one poll.
         match try std.sys.Fs.write("${dir}/3.line".clone(), std.bytes.of_str("third".clone()).view_of()[0u64..5u64].to_vec()) {
             .Ok(_) => (),
             .Err(_) => assert false,
         }
         let (p3, k3): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p2.clone())
-        assert k3 == 0u64 && p3.line_cursor == 3u64
+        assert k3 == 0u64 && p3.line_cursor == 2u64
+        match try std.sys.Fs.write("${dir}/2.line".clone(), std.bytes.of_str("second".clone()).view_of()[0u64..6u64].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
         let (p4, k4): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p3.clone())
         assert k4 == 1u64 && p4.line_cursor == 4u64
         // EOF sentinel: kind 2, cursor unmoved.
@@ -4237,6 +4244,72 @@ test "line queue poll delivers reader lines by cursor, sees cancel sentinel and 
         }
         let (p5, k5): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p4.clone())
         assert k5 == 2u64 && p5.line_cursor == 4u64
+        match try std.sys.Fs.remove_tree(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+test "line queue poll drains all consecutive lines and stops at a gap" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/dsh-blood-lineq-drain-test"
+        match try std.sys.Fs.remove_tree(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        match try std.sys.Fs.make_dir_all(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        // Five ready lines: ONE poll delivers all five, in order.
+        for seq in 1u64..6u64 {
+            let fname: str = "${dir}/${seq}.line"
+            let body: str = "l${seq}"
+            match try std.sys.Fs.write(fname.clone(), std.bytes.of_str(body.clone()).view_of()[0u64..body.len()].to_vec()) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+        }
+        let pol: agent.ApprovalPolicy = agent.client_policy("s-drain")
+        pol.line_dir = dir.clone()
+        let (p1, k1): (agent.ApprovalPolicy, u64) = agent.lineq_poll(pol.clone())
+        assert k1 == 1u64 && p1.line_cursor == 6u64
+        assert std.text.from_utf8_lossy(p1.stdin_buf.view_of()) == "l1\nl2\nl3\nl4\nl5\n"
+        // Gap at seq 3: only seqs 1-2 before the gap are delivered,
+        // the cursor stays at 3, and seqs 4-5 wait (never skipped).
+        let pol2: agent.ApprovalPolicy = agent.client_policy("s-drain")
+        pol2.line_dir = dir.clone()
+        match try std.sys.Fs.write("${dir}/1.line".clone(), std.bytes.of_str("g1".clone()).view_of()[0u64..2u64].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match try std.sys.Fs.write("${dir}/2.line".clone(), std.bytes.of_str("g2".clone()).view_of()[0u64..2u64].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match try std.sys.Fs.write("${dir}/4.line".clone(), std.bytes.of_str("g4".clone()).view_of()[0u64..2u64].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match try std.sys.Fs.write("${dir}/5.line".clone(), std.bytes.of_str("g5".clone()).view_of()[0u64..2u64].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let (p2, k2): (agent.ApprovalPolicy, u64) = agent.lineq_poll(pol2.clone())
+        assert k2 == 1u64 && p2.line_cursor == 3u64
+        assert std.text.from_utf8_lossy(p2.stdin_buf.view_of()) == "g1\ng2\n"
+        let (p3, k3): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p2.clone())
+        assert k3 == 0u64 && p3.line_cursor == 3u64
+        assert std.text.from_utf8_lossy(p3.stdin_buf.view_of()) == "g1\ng2\n"
+        // Filling the gap drains the rest (3, then the waiting 4-5).
+        match try std.sys.Fs.write("${dir}/3.line".clone(), std.bytes.of_str("g3".clone()).view_of()[0u64..2u64].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let (p4, k4): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p3.clone())
+        assert k4 == 1u64 && p4.line_cursor == 6u64
+        assert std.text.from_utf8_lossy(p4.stdin_buf.view_of()) == "g1\ng2\ng3\ng4\ng5\n"
         match try std.sys.Fs.remove_tree(dir.clone()) {
             .Ok(_) => (),
             .Err(_) => (),

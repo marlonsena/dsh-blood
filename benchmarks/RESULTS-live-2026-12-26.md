@@ -148,3 +148,16 @@ wall time 2.689 s, child exit 0, secret_leaked false. This exercises
 the real endpoint over TLS via curl, SSE streaming, tool dispatch,
 replay, and final answer. It does not exercise reasoning_content
 replay (model returned no reasoning blocks in this run).
+
+## Update: flavor precedence smoke (REVIEW-tail F1)
+
+With DSH_BLOOD_PROVIDER/WIRE/MODEL unset and base URL Zen, the bare
+default model now resolves via catalog fallback (openai flavor)
+instead of the pre-catalog heuristic: the request no longer fails
+with the thinking-field rejection. It fails upstream with
+"Model is unavailable" for deepseek-v4-flash on the Zen openai
+endpoint (same error via direct curl for bare, deepseek/-prefixed
+and opencode/-prefixed ids with this key), i.e. flavor selection is
+proven live; model availability on that endpoint for this key is a
+separate routing matter. Precedence pinned by unit tests:
+env > base_url heuristic > catalog > openai default.

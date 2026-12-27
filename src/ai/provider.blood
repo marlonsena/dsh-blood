@@ -5,13 +5,17 @@
 /// the caller exactly as today; ProviderCfg.api_key_env is only the env
 /// NAME the transport drops from the curl child environment.
 ///
-/// Selection contract (env only, no settings change):
-///   DSH_BLOOD_PROVIDER=deepseek|openai|anthropic|responses wins.
-///   Legacy DSH_BLOOD_WIRE=openai|deepseek is honored when PROVIDER is
-///   unset (openai -> "openai", anything else non-empty -> normalized
-///   provider-style unless it is the old deepseek marker).
-///   Unset: "deepseek" when base_url contains "deepseek", else "openai".
-/// The recorded provider name is the flavor string itself.
+/// Selection contract, in precedence order: (1) explicit env,
+/// DSH_BLOOD_PROVIDER=deepseek|openai|anthropic|responses wins and
+/// legacy DSH_BLOOD_WIRE=openai|deepseek is honored when PROVIDER is
+/// unset (openai -> "openai", anything else non-empty -> normalized
+/// provider-style unless it is the old deepseek marker); (2) the
+/// base_url heuristic, "deepseek" when base_url contains "deepseek",
+/// which keeps the historic default-path behavior ahead of the
+/// catalog; (3) the catalog (catalog.flavor_when_env_unset) as a
+/// fallback only, looked up by model when envs are unset and the
+/// heuristic did not fire; (4) the "openai" default. The recorded
+/// provider name is the flavor string itself.
 namespace provider
 
 pub struct provider.ProviderCfg {
@@ -100,7 +104,10 @@ priv fn normalize_flavor(v: str) -> str {
     "openai".clone()
 }
 
-/// Flavor selection over raw env values (pure; the agent reads the env).
+/// Flavor selection over raw env values (pure; the agent reads the
+/// env): explicit env, then the base_url "deepseek" heuristic, then
+/// the "openai" default. The catalog fallback between heuristic and
+/// default lives in select_flavor_with_model below.
 pub fn provider.select_flavor(provider_env: Option<str>, wire_env: Option<str>, base_url: str) -> str {
     match provider_env.clone() {
         .Some(v) => {
@@ -127,10 +134,24 @@ pub fn provider.select_flavor(provider_env: Option<str>, wire_env: Option<str>, 
     "openai".clone()
 }
 
+/// Full flavor selection (pure): explicit env > base_url heuristic
+/// (base_url contains "deepseek" -> deepseek) > catalog flavor for
+/// `model` (catalog.flavor_when_env_unset, fallback only) > "openai"
+/// default. On the default deepseek base_url a bare deepseek model
+/// resolves "deepseek" here, never the catalog's opencode-row flavor.
+pub fn provider.select_flavor_with_model(provider_env: Option<str>, wire_env: Option<str>, base_url: str, model: str) -> str {
+    match catalog.flavor_when_env_unset(provider_env.clone(), wire_env.clone(), base_url.clone(), model.clone()) {
+        .Some(f) => provider.normalize_flavor(f),
+        .None => provider.select_flavor(provider_env, wire_env, base_url),
+    }
+}
+
 /// Full cfg construction from (flavor envs, base_url, model, credential
 /// env name). Defaults preserve today's agent behavior: deepseek gets
 /// thinking=enabled + effort=high; every other flavor omits both unless
-/// the caller overrides the fields afterwards.
+/// the caller overrides the fields afterwards. Flavor goes through
+/// select_flavor_with_model, so cfg_for carries the full precedence
+/// (env > deepseek base_url > catalog fallback > openai).
 pub fn provider.cfg_for(
     provider_env: Option<str>,
     wire_env: Option<str>,
@@ -138,7 +159,7 @@ pub fn provider.cfg_for(
     model: str,
     api_key_env: str,
 ) -> provider.ProviderCfg {
-    let flavor: str = provider.select_flavor(provider_env, wire_env, base_url.clone())
+    let flavor: str = provider.select_flavor_with_model(provider_env, wire_env, base_url.clone(), model.clone())
     let deepseek_wire: bool = flavor == "deepseek"
     provider.ProviderCfg {
         flavor: flavor.clone(),
@@ -207,6 +228,26 @@ test "flavor selection: provider env wins, legacy wire honored, base inference l
     assert provider.select_flavor(Option.None, Option.None, "https://api.deepseek.com") == "deepseek"
     assert provider.select_flavor(Option.None, Option.None, "https://api.openai.com/v1") == "openai"
     assert provider.select_flavor(Option.Some { value: "" }, Option.None, "https://api.deepseek.com") == "deepseek"
+}
+
+test "full precedence: env > deepseek base_url > catalog fallback > openai default" {
+    // Bare deepseek model on the default deepseek base_url: the
+    // heuristic wins, never the catalog opencode row (REVIEW-tail F1).
+    assert provider.select_flavor_with_model(Option.None, Option.None, "https://api.deepseek.com", "deepseek-v4-flash") == "deepseek"
+    // Same model on a non-deepseek (Zen) base_url: catalog fallback.
+    assert provider.select_flavor_with_model(Option.None, Option.None, "https://opencode.ai/zen/v1", "deepseek-v4-flash") == "openai"
+    assert provider.select_flavor_with_model(Option.None, Option.None, "https://opencode.ai/zen/v1", "muse-ember-1.1") == "responses"
+    // Unknown model on a non-deepseek base_url: openai default.
+    assert provider.select_flavor_with_model(Option.None, Option.None, "https://opencode.ai/zen/v1", "no-such-model-xyz-123") == "openai"
+    // Explicit env beats both the heuristic and the catalog.
+    assert provider.select_flavor_with_model(Option.Some { value: "anthropic" }, Option.None, "https://api.deepseek.com", "deepseek-v4-flash") == "anthropic"
+    assert provider.select_flavor_with_model(Option.None, Option.Some { value: "openai" }, "https://api.deepseek.com", "deepseek-v4-flash") == "openai"
+    // cfg_for carries the same precedence (catalog fallback off the
+    // deepseek path; historic deepseek defaults on it, pinned above).
+    let zen_ds: provider.ProviderCfg = provider.cfg_for(Option.None, Option.None, "https://opencode.ai/zen/v1", "deepseek-v4-flash", "DEEPSEEK_API_KEY")
+    assert zen_ds.flavor == "openai"
+    assert zen_ds.effort is Option.None
+    assert zen_ds.thinking is Option.None
 }
 
 test "cfg_for defaults match the historic agent behavior per flavor" {

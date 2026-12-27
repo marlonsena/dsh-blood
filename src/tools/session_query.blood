@@ -1,12 +1,15 @@
 /// `session_search` / `session_export` tools (read-only): find and render
 /// past dsh-blood sessions stored under the session root.
 ///
-/// Root resolution mirrors the ACP/app wiring: `env
-/// DSH_BLOOD_SESSION_ROOT` wins, else `$HOME/.dsh-blood/sessions`. That
-/// resolver already exists as the shared [[session.default_root]] (the
-/// same fallback `app.effective_session_root` uses for ACP `session/list`
-/// roots), so this module delegates to it instead of copying the logic a
-/// second time; the `_at` cores take the root explicitly for tests.
+/// Root resolution: this module does NOT resolve the effective root on
+/// its own. Callers that know it (the app/loop layer:
+/// `DSH_BLOOD_SESSION_ROOT` env > `settings.session_root` >
+/// [[session.default_root]], see `app.effective_session_root` in
+/// src/app/main.blood) pass it explicitly via `session_root` (the agent
+/// loop threads it as `RunCtx.session_root` into dispatch). Only when
+/// the explicit root is empty (legacy wrappers / direct callers) does
+/// this module fall back to [[session.default_root]] (env > HOME).
+/// The `_at` cores take the root explicitly for tests.
 ///
 /// On-disk layout scanned here is the writer's:
 /// `<root>/<project_key>/<encode_segment(id)>/session.v4.jsonl[.zstd]`.
@@ -43,10 +46,25 @@ priv fn session_query.jstr(v: std.json.Value, key: str) -> str {
     }
 }
 
-/// Shared session root: DSH_BLOOD_SESSION_ROOT, else
-/// $HOME/.dsh-blood/sessions, else "" (see [[session.default_root]]).
+/// Explicit root wins; empty falls back to [[session.default_root]]
+/// (DSH_BLOOD_SESSION_ROOT, else $HOME/.dsh-blood/sessions, else "").
+/// The app/loop layer passes the effective root (env > settings >
+/// default) explicitly, so `settings.session_root` users do not hit a
+/// split-brain where ACP/writer use the settings root but search/export
+/// scan the default root.
+pub fn session_query.resolve_root(session_root: str) -> str needs { std.sys.Env } {
+    if session_root.len() > 0u64 {
+        session_root.clone()
+    } else {
+        session.default_root()
+    }
+}
+
+/// Legacy default root (see [[session.default_root]]); kept as a
+/// wrapper for existing callers. Prefer [[resolve_root]] with the
+/// effective root from the app/loop layer.
 pub fn session_query.root_resolved() -> str needs { std.sys.Env } {
-    session.default_root()
+    session_query.resolve_root("".clone())
 }
 
 priv fn session_query.is_session_file(name: str) -> bool {
@@ -301,9 +319,10 @@ pub fn session_query.search_at(root: str, query: str, limit: u64) -> tools.Outco
     tools.Outcome { text: out, is_error: false }
 }
 
-/// Search in the resolved session root (env/HOME). See [[search_at]].
+/// Search in the default session root (env/HOME fallback only).
+/// Prefer [[run_search_arguments]] with the effective root. See [[search_at]].
 pub fn session_query.search(query: str, limit: u64) -> tools.Outcome needs { std.sys.Fs, std.sys.Env } {
-    session_query.search_at(session_query.root_resolved(), query.clone(), limit)
+    session_query.search_at(session_query.resolve_root("".clone()), query.clone(), limit)
 }
 
 priv fn session_query.transcript_entry(e: session.Entry, mut out: str) {
@@ -452,10 +471,11 @@ pub fn session_query.export_at(root: str, workspace_root: str, session_id: str, 
     session_query.cap_export(workspace_root.clone(), rendered.clone())
 }
 
-/// Exports one session from the resolved root. `workspace_root` anchors
-/// the spill area for over-cap renders. See [[export_at]].
+/// Exports one session from the default root (env/HOME fallback only).
+/// Prefer [[run_export_arguments]] with the effective root.
+/// `workspace_root` anchors the spill area for over-cap renders. See [[export_at]].
 pub fn session_query.export(session_id: str, format: str, workspace_root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    session_query.export_at(session_query.root_resolved(), workspace_root.clone(), session_id.clone(), format.clone())
+    session_query.export_at(session_query.resolve_root("".clone()), workspace_root.clone(), session_id.clone(), format.clone())
 }
 
 priv fn session_query.parse_root(arguments: str, tool: str) -> Result<std.json.Value, str> {
@@ -500,32 +520,37 @@ priv fn session_query.opt_u64(root: std.json.Value, key: str) -> Result<u64, str
 }
 
 /// Dispatch entry for `session_search`: parse raw arguments JSON
-/// (`query` required, `limit` optional), then search the resolved root.
-pub fn session_query.run_search_arguments(arguments: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env } {
+/// (`query` required, `limit` optional), then search under
+/// `session_root` when non-empty, else the default root (env/HOME).
+/// `workspace_root` is accepted for symmetry with export (search has
+/// no spill) and is currently unused.
+pub fn session_query.run_search_arguments(arguments: str, workspace_root: str, session_root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env } {
+    let _ws: str = workspace_root.clone()
     match session_query.parse_root(arguments.clone(), "session_search") {
         .Err(message) => session_query.err_outcome(message),
         .Ok(root) => match session_query.req_string(root.clone(), "query") {
             .Err(message) => session_query.err_outcome(message),
             .Ok(query) => match session_query.opt_u64(root.clone(), "limit") {
                 .Err(message) => session_query.err_outcome(message),
-                .Ok(limit) => session_query.search(query.clone(), limit),
+                .Ok(limit) => session_query.search_at(session_query.resolve_root(session_root.clone()), query.clone(), limit),
             },
         },
     }
 }
 
 /// Dispatch entry for `session_export`: parse raw arguments JSON
-/// (`session_id` required, `format` optional), then export from the
-/// resolved root, spilling over-cap renders under `workspace_root`.
-pub fn session_query.run_export_arguments(arguments: str, workspace_root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// (`session_id` required, `format` optional), then export from
+/// `session_root` when non-empty, else the default root (env/HOME),
+/// spilling over-cap renders under `workspace_root`.
+pub fn session_query.run_export_arguments(arguments: str, workspace_root: str, session_root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match session_query.parse_root(arguments.clone(), "session_export") {
         .Err(message) => session_query.err_outcome(message),
         .Ok(root) => match session_query.req_string(root.clone(), "session_id") {
             .Err(message) => session_query.err_outcome(message),
             .Ok(session_id) => match session_query.jget(root.clone(), "format") {
-                .Some(.Str { value }) => session_query.export(session_id.clone(), value, workspace_root.clone()),
+                .Some(.Str { value }) => session_query.export_at(session_query.resolve_root(session_root.clone()), workspace_root.clone(), session_id.clone(), value),
                 .Some(_) => session_query.err_outcome("Error: tool arguments: field 'format' must be a string"),
-                .None => session_query.export(session_id.clone(), "".clone(), workspace_root.clone()),
+                .None => session_query.export_at(session_query.resolve_root(session_root.clone()), workspace_root.clone(), session_id.clone(), "".clone()),
             },
         },
     }
@@ -586,7 +611,7 @@ test "session_search hits case-insensitively with title and footer" {
         let empty: tools.Outcome = session_query.search_at(td.path(), "", 20u64)
         assert empty.is_error
         assert empty.text.contains("query is required")
-        let blank: tools.Outcome = session_query.run_search_arguments("{\"query\":\"  \"}")
+        let blank: tools.Outcome = session_query.run_search_arguments("{\"query\":\"  \"}", td.path(), td.path())
         assert blank.is_error
         assert blank.text.contains("'query' must be non-empty")
     }
@@ -601,7 +626,7 @@ test "session_search limit caps hits and flags truncation" {
         assert !capped.is_error
         assert capped.text.contains("truncated at 1")
         assert !capped.text.contains("seq=1 assistant")
-        let args: tools.Outcome = session_query.run_search_arguments("{\"query\":\"login\",\"limit\":\"many\"}")
+        let args: tools.Outcome = session_query.run_search_arguments("{\"query\":\"login\",\"limit\":\"many\"}", td.path(), td.path())
         assert args.is_error
         assert args.text.contains("'limit' must be a number")
     }
@@ -713,5 +738,62 @@ test "session_search skips unreadable session files and counts them" {
         assert !out.is_error
         assert out.text.contains("1 unreadable sessions skipped")
         assert out.text.contains("(0 matches in 2 sessions scanned")
+    }
+}
+
+test "settings.session_root root is honored via explicit root and dispatch ctx (F2)" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-session-query-settings-root")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        // Temp HOME with settings.json session_root=<custom A> (no env override).
+        let home: str = std.path.join(td.path(), "home")
+        let custom_root: str = std.path.join(td.path(), "custom-sessions")
+        let ws: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".dsh-blood"))?
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.write_text(settings.user_settings_path(home.clone()), "{\"session_root\":\"${custom_root}\"}")?
+        let s: settings.Settings = settings.load_from_paths(settings.user_settings_path(home.clone()), "")?
+        assert s.session_root == custom_root
+        // The app layer resolves env > settings.session_root > default and
+        // threads it as ctx.session_root; here the settings value is that
+        // explicit root (env DSH_BLOOD_SESSION_ROOT is not set by the fixture).
+        let effective_root: str = s.session_root.clone()
+        // Sessions written under A via the writer with that root, as ACP/writer do.
+        {
+            let w: session.Writer = session.open_with_mode(effective_root.clone(), "/work/proj", "sess-settings", 4000u64, "none")?
+            defer w.close_quiet()
+            w.append("user/message", 4001u64, "{\"message\":{\"id\":\"m1\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"SettingsRootNeedle here\"}],\"source\":{\"kind\":\"user\"}}}", true, Vec.new())?
+        }
+        // Direct runners with the explicit root find/export them.
+        let hit: tools.Outcome = session_query.run_search_arguments("{\"query\":\"settingsrootneedle\"}", ws.clone(), effective_root.clone())
+        assert !hit.is_error
+        assert hit.text.contains("sess-settings seq=0 user: SettingsRootNeedle here")
+        let exp: tools.Outcome = session_query.run_export_arguments("{\"session_id\":\"sess-settings\"}", ws.clone(), effective_root.clone())
+        assert !exp.is_error
+        assert exp.text.contains("[0] USER:\nSettingsRootNeedle here\n")
+        // Dispatch with ctx.session_root=<effective> finds them too: this is
+        // the arm the loop reaches with RunCtx built from run_once params.
+        let ctx: agent.RunCtx = agent.RunCtx { api_key: "sk-test".clone(), base_url: "http://127.0.0.1:9".clone(), model: "deepseek-v4-flash".clone(), session_root: effective_root.clone(), session_id: "parent-1".clone() }
+        let call: wire.ToolCall = wire.ToolCall { id: "s1", name: "session_search", arguments: "{\"query\":\"SettingsRootNeedle\"}" }
+        let (disp, _pol, pb): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(ws.clone(), call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb)
+        assert !disp.is_error
+        assert disp.text.contains("sess-settings seq=0 user: SettingsRootNeedle here")
+        let call2: wire.ToolCall = wire.ToolCall { id: "s2", name: "session_export", arguments: "{\"session_id\":\"sess-settings\"}" }
+        let (disp2, _pol2, pb2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(ws.clone(), call2.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb2)
+        assert !disp2.is_error
+        assert disp2.text.contains("[0] USER:\nSettingsRootNeedle here\n")
+        // An explicit different (empty) root misses: explicit wins over default.
+        let other_root: str = std.path.join(td.path(), "other-sessions")
+        std.sys.Fs.make_dir_all(other_root.clone())?
+        let miss: tools.Outcome = session_query.run_search_arguments("{\"query\":\"SettingsRootNeedle\"}", ws.clone(), other_root.clone())
+        assert !miss.is_error
+        assert miss.text.contains("(0 matches in 0 sessions scanned")
+        // Empty explicit root falls back to the default root, but arg
+        // validation still runs before any root lookup.
+        let legacy: tools.Outcome = session_query.run_search_arguments("{\"query\":\"  \"}", ws.clone(), "".clone())
+        assert legacy.is_error
+        assert legacy.text.contains("'query' must be non-empty")
     }
 }
