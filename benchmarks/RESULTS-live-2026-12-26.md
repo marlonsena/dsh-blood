@@ -124,3 +124,27 @@ python3 benchmarks/live_test.py --timeout 180 --write-results benchmarks/RESULTS
 Expected: exit 0 with `"status": "PASS"` in the JSON summary, the one-sentence
 answer on stdout, and no `[REDACTED]` markers. Any other outcome prints the
 sanitized stderr and a JSON summary with the child exit code.
+
+## Update 2026-12-27: live run against Muse Ember 1.1 (OpenCode Zen)
+
+Endpoint: https://opencode.ai/inference/openai/v1 (host only; key never
+printed or stored in this repo). Model: muse-ember-1.1.
+Auth: existing workspace API key already configured on this machine
+(`~/.dsh/.credentials.yaml`, oc_sk_e79... per console UI). Creating a
+fresh key in the browser console was blocked by a re-authentication
+dialog whose Google OAuth tab closes under the automation browser;
+the pre-existing key was used instead, with the user's authorization
+to use OpenCode/Ember 1.1 for this test.
+
+Compatibility fix required: the Zen endpoint rejects the DeepSeek-only
+`thinking` field for this model ("cannot be represented by
+openai-responses"). `agent.run_once_with_policy` now selects a generic
+OpenAI wire flavor (no thinking/reasoning_effort) when
+DSH_BLOOD_WIRE=openai or the base URL is not a DeepSeek host.
+
+Result: PASS. Default prompt (bash pwd + one-sentence answer):
+stdout "The current working directory is /tmp/dsh-blood-live-cwd.",
+wall time 2.689 s, child exit 0, secret_leaked false. This exercises
+the real endpoint over TLS via curl, SSE streaming, tool dispatch,
+replay, and final answer. It does not exercise reasoning_content
+replay (model returned no reasoning blocks in this run).

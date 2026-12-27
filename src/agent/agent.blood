@@ -888,10 +888,19 @@ pub fn agent.run_once_with_policy(
     defer writer.close_quiet()
     writer.append("turn/start", agent.now_ms(), "{\"turn\":1}", false, Vec.new())?
     let transport: deepseek.CurlTransport = deepseek.CurlTransport { base_url: base_url.clone() }
+    // Wire flavor: DeepSeek-native fields (thinking/reasoning_effort)
+    // are rejected by some OpenAI-compatible endpoints (e.g. OpenCode
+    // Zen routing muse-ember-1.1 via responses). DSH_BLOOD_WIRE=openai
+    // forces the generic flavor; unset infers it from a non-DeepSeek
+    // base URL.
+    let deepseek_wire: bool = match std.sys.Env.var("DSH_BLOOD_WIRE") {
+        .Some(v) => v != "openai",
+        .None => base_url.contains("deepseek"),
+    }
     let cfg: deepseek.RequestConfig = deepseek.RequestConfig {
         model: model.clone(),
-        thinking: Option.Some { value: "enabled" },
-        effort: Option.Some { value: "high" },
+        thinking: if deepseek_wire { Option.Some { value: "enabled" } } else { Option.None },
+        effort: if deepseek_wire { Option.Some { value: "high" } } else { Option.None },
     }
     // The header snapshot must mirror the cfg actually sent (review 3,
     // #29 partial): derive the recorded reasoningEffort from cfg.effort
