@@ -244,7 +244,44 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
         }
+    } else if tool == "job_start" {
+        // Same required shape as `bash`: command + description.
+        match agent.req_string_arg(root.clone(), "command", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.req_string_arg(root.clone(), "description", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "timeoutMs", 0u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_string_arg(root.clone(), "workdir") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "job_poll" || tool == "job_kill" {
+        // `job_id` required, with `id` accepted as the alias the jobs
+        // runners accept: a present non-string or blank value under
+        // either name is a named error; both absent names job_id.
+        let principal: str = agent.astr(root.clone(), "job_id")
+        let alias: str = agent.astr(root.clone(), "id")
+        if principal.trim().len() == 0u64 && alias.trim().len() == 0u64 {
+            match agent.aget(root.clone(), "job_id") {
+                .Some(.Str { .. }) => return Result.Err("Error: tool arguments: field 'job_id' must be a non-empty string"),
+                .Some(_) => return Result.Err("Error: tool arguments: field 'job_id' must be a string"),
+                .None => match agent.aget(root.clone(), "id") {
+                    .Some(.Str { .. }) => return Result.Err("Error: tool arguments: field 'job_id' must be a non-empty string"),
+                    .Some(_) => return Result.Err("Error: tool arguments: field 'job_id' must be a string"),
+                    .None => return Result.Err("Error: tool arguments: missing required field 'job_id'"),
+                },
+            }
+        }
     }
+    // job_list takes no arguments ({} expected); nothing to validate
+    // beyond the JSON-object shape already enforced above.
     Result.Ok("")
 }
 
@@ -373,6 +410,22 @@ pub struct agent.ApprovalPolicy {
     /// the session log at the start of an appended turn, then threaded
     /// through dispatch as enter/propose/exit calls mutate it.
     pub plan_state: plan.PlanState = plan.PlanState {},
+    /// Subagent depth (phase 3, GAP-MOTOR 2.8): 0 for a top-level
+    /// session, incremented for every in-process child spawned via
+    /// the `task` tool. Dispatch refuses to spawn at depth >= 2
+    /// (SUBAGENT_MAX_DEPTH), bounding the spawn tree.
+    pub subagent_depth: u64 = 0u64,
+    /// Monotonic counter of subagents minted from this policy lineage;
+    /// each `task` dispatch increments it before deriving the child
+    /// session id (`<parent>-sub-<n>`), so sibling and descendant
+    /// session files never collide.
+    pub subagent_counter: u64 = 0u64,
+    /// Read-only session gate (phase 3): when true, dispatch denies
+    /// the mutating tools (write/edit/bash/bash_persistent) before
+    /// the approval consult, independently of plan mode. Set on
+    /// `explore` subagents (and inherited by their children) so a
+    /// read-only delegation cannot be escalated by policy cloning.
+    pub read_only: bool = false,
 }
 
 /// One internal hook rule. Matching is data-only: a hook matches a
@@ -832,14 +885,407 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
 /// `run_with_session`, which answers with its own dead-session
 /// error outcome. The caller owns closing the returned session
 /// exactly once (`bash_persistent.close`).
-pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// --- In-process subagent (phase 3, GAP-MOTOR 2.8) -----------------------
+///
+/// Threading contract: `RunCtx` carries the loop-owned provider and
+/// session coordinates (api key, base URL, model, session root and
+/// the running session id) INTO dispatch, because Blood fn values
+/// cannot touch ambient services and `dispatch` otherwise only sees
+/// the workspace root. `run_once_impl` builds one ctx from its own
+/// parameters and threads it (cloned) into every `dispatch_full`
+/// call of the turn; the `task` arm is the only consumer. Callers
+/// outside a run loop (`dispatch_with_policy_and_pbash` and below)
+/// pass the empty ctx, so a `task` call there fails fast with
+/// "task tool requires loop context" instead of spawning against
+/// defaulted credentials. `session_id` rides along because the
+/// print-mode policy carries an empty `session_id` while the loop
+/// always knows its own (child session ids derive from it).
+///
+/// The child runs SYNCHRONOUSLY inside the parent turn (no jobs, no
+/// inbox yet): its evolved policy is merged back for exactly the
+/// state that is sequential by construction: `next_request_id`
+/// (permission ids share the parent counter sequence; the shared
+/// client stdin is consumed by whichever loop is running, never
+/// concurrently), `stdin_buf` (lines pipelined during a child
+/// consult survive into the parent's next consult), `cancelled`
+/// (a cancel consumed by a child client consult stops the parent
+/// loop at its next step top) and `subagent_counter` (ids stay
+/// unique across the tree). Everything else (plan state, recents,
+/// depth, read-only) stays the parent's own: child plan mutations
+/// live in the child session log only. Cancel residual, stated
+/// plainly: the parent's `cancelled` flag is a snapshot value, so
+/// it cannot flip mid-child; a cancel arriving while the child
+/// streams from the provider is only seen at the child's next step
+/// top (its cloned flag), never retroactively in the parent.
+pub struct agent.RunCtx {
+    pub api_key: str = "",
+    pub base_url: str = "",
+    pub model: str = "",
+    pub session_root: str = "",
+    pub session_id: str = "",
+}
+
+/// Maximum spawn depth: a depth-2 subagent's `task` calls are refused.
+pub const agent.SUBAGENT_MAX_DEPTH: u64 = 2u64;
+/// Default child turn cap when `max_turns` is absent.
+pub const agent.SUBAGENT_DEFAULT_MAX_TURNS: u64 = 10u64;
+/// Hard cap for `max_turns` (mirrors the top-level MAX_TURNS loop bound).
+pub const agent.SUBAGENT_MAX_TURNS_CAP: u64 = 25u64;
+/// Byte cap on the child final text returned to the parent (32KB);
+/// the child session log keeps the full text either way.
+pub const agent.SUBAGENT_RESULT_CAP: u64 = 32768u64;
+
+/// Parsed `task` arguments. `max_turns` is already defaulted
+/// (10), validated (>= 1) and capped (25) by `parse_task_args`.
+pub struct agent.TaskArgs {
+    pub prompt: str = "",
+    pub agent_type: str = "general",
+    pub max_turns: u64 = agent.SUBAGENT_DEFAULT_MAX_TURNS,
+}
+
+/// Parses raw `task` arguments JSON `{"prompt": "...", "agent_type":
+/// "general"|"explore", "max_turns": n}`. `prompt` is required and
+/// non-blank (stored verbatim); `agent_type` defaults to "general";
+/// `max_turns` defaults to 10, must be >= 1, and is CAPPED at 25
+/// rather than rejected above the cap. Every violation is a named
+/// error so the model can correct the call.
+pub fn agent.parse_task_args(arguments: str) -> Result<agent.TaskArgs, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for task must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: tool arguments for task must be a JSON object"),
+    }
+    let prompt: str = match agent.req_string_arg(root.clone(), "prompt", true) {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    let agent_type_raw: str = match agent.opt_string_arg(root.clone(), "agent_type") {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    let agent_type: str = if agent_type_raw.len() == 0u64 {
+        "general".clone()
+    } else if agent_type_raw == "general" || agent_type_raw == "explore" || agent_type_raw == "acp" {
+        agent_type_raw.clone()
+    } else {
+        return Result.Err("Error: tool arguments: field 'agent_type' must be 'general', 'explore' or 'acp' (got '${agent_type_raw}')")
+    }
+    let max_turns_raw: u64 = match agent.opt_u64_arg(root.clone(), "max_turns", agent.SUBAGENT_DEFAULT_MAX_TURNS) {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    if max_turns_raw == 0u64 {
+        return Result.Err("Error: tool arguments: field 'max_turns' must be at least 1")
+    }
+    let max_turns: u64 = if max_turns_raw > agent.SUBAGENT_MAX_TURNS_CAP { agent.SUBAGENT_MAX_TURNS_CAP } else { max_turns_raw }
+    Result.Ok(agent.TaskArgs { prompt, agent_type, max_turns })
+}
+
+/// Child policy for one `task` spawn: a clone of the parent policy
+/// with depth + 1, the cancel flag cleared (a fresh turn always
+/// starts uncancelled, mirroring run_once_impl entry), and
+/// read-only forced for `explore`. A general child INHERITS a
+/// read-only parent instead of clearing it: explore read-only is a
+/// hard boundary, so no descendant can regain mutating tools by
+/// spawning. `next_request_id`, hooks, buffered stdin, plan state
+/// and the subagent counter ride the clone unchanged. Pure.
+pub fn agent.child_policy(parent: agent.ApprovalPolicy, agent_type: str) -> agent.ApprovalPolicy {
+    let child: agent.ApprovalPolicy = parent.clone()
+    child.subagent_depth = parent.subagent_depth + 1u64
+    child.cancelled = false
+    if agent_type == "explore" {
+        child.read_only = true
+    }
+    child
+}
+
+/// Child session id for the n-th spawn of a lineage:
+/// `<parent>-sub-<n>`. Pure.
+pub fn agent.subagent_session_id(parent_session_id: str, n: u64) -> str {
+    "${parent_session_id}-sub-${n}"
+}
+
+/// Caps `text` at `limit` bytes, backing the cut off any split UTF-8
+/// continuation sequence so the result stays valid UTF-8. Pure.
+priv fn agent.cap_subagent_text(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let cut: u64 = limit
+    while cut > 0u64 {
+        let b: u8 = text.byte(cut)
+        if b < 128u8 || b >= 192u8 {
+            break
+        }
+        cut = cut - 1u64
+    }
+    text[0u64..cut].clone()
+}
+
+/// Renders a child `RunError` as model-visible text (the parent turn
+/// continues with this as an error Outcome; a child failure never
+/// crashes the parent). Pure.
+pub fn agent.render_run_error(error: agent.RunError) -> str {
+    match error.clone() {
+        agent.RunError.Provider { error } => {
+            let kind_name: str = match error.kind.clone() {
+                deepseek.ErrKind.EmptyResponse => "empty-response",
+                deepseek.ErrKind.RateLimit => "rate-limit",
+                deepseek.ErrKind.Server => "server",
+                deepseek.ErrKind.Timeout => "timeout",
+                deepseek.ErrKind.Transport => "transport",
+                deepseek.ErrKind.Auth => "auth",
+                deepseek.ErrKind.InvalidRequest => "invalid-request",
+                deepseek.ErrKind.MalformedResponse => "malformed-response",
+                deepseek.ErrKind.StreamClosed => "stream-closed",
+                deepseek.ErrKind.Cancelled => "cancelled",
+                deepseek.ErrKind.Other => "other",
+            }
+            let status_part: str = if error.status > 0u64 { " (status ${error.status})" } else { "".clone() }
+            "subagent provider error [${kind_name}]${status_part}: ${error.message}"
+        },
+        agent.RunError.Io { error } => "subagent io error [${error.kind}] at ${error.path}",
+        agent.RunError.Malformed { error } => "subagent malformed error at ${error.at}",
+    }
+}
+
+// --- ACP subagent variant (phase 3) ---------------------------------------
+//
+// `agent_type == "acp"` spawns an EXTERNAL ACP agent process and
+// drives it with the pull-model `acp_client` API on behalf of the
+// parent session, instead of running the in-process loop. The child
+// argv comes from `DSH_BLOOD_SUBAGENT_ARGV_JSON` (a JSON array of
+// strings) or defaults to `dsh-blood acp` resolved on PATH (falling
+// back to the literal name, which `acp_client.start` looks up on the
+// scrubbed PATH when bare and fails by name when absent).
+//
+// Permission requests from the child are consulted against the
+// PARENT approval policy exactly like in-process tool calls: a
+// synthetic `wire.ToolCall` is built from the event and
+// `consult_approval` decides; the evolved policy (shared perm-<n>
+// counter sequence, buffered stdin lines, cancel flag) threads back
+// into `dispatch_full`'s policy, so the parent's own consults
+// continue the same sequence afterwards. The `acp_client.Event`
+// struct carries no toolCallId/rawInput fields, so the synthetic
+// call uses id `sub-<n>`, the event's tool title (or "acp_tool"),
+// and the raw event line as arguments (which embeds the child's
+// toolCall incl. any rawInput, truncated by the approver display).
+//
+// Teardown: `acp_client.close` runs exactly once per started
+// client. There is no errdefer-on-this-value pattern for the linear
+// client in this codebase, so every return path below closes
+// explicitly before returning (start failure has no client yet).
+// A `cancelled` parent policy observed between events sends
+// `session/cancel` first, then closes and reports a cancelled
+// error Outcome.
+
+/// Parses `DSH_BLOOD_SUBAGENT_ARGV_JSON`: a JSON array of non-empty
+/// strings. Every failure names the env var so the operator (not just
+/// the model) can fix the configuration. Pure.
+pub fn agent.parse_acp_argv_json(raw: str) -> Result<Vec<str>, str> {
+    if raw.trim().len() == 0u64 {
+        return Result.Err("Error: env var DSH_BLOOD_SUBAGENT_ARGV_JSON is empty; set it to a JSON array of strings or unset it to use the default dsh-blood acp argv")
+    }
+    let decoded: std.json.Value = try {
+        std.json.decode<std.json.Value>(raw.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: env var DSH_BLOOD_SUBAGENT_ARGV_JSON must be a JSON array of strings (invalid JSON)"),
+    }
+    match decoded {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return Result.Err("Error: env var DSH_BLOOD_SUBAGENT_ARGV_JSON must be a non-empty JSON array of strings")
+            }
+            let list_val: std.json.Value = .List { items: items.clone() }
+            let argv: Vec<str> = Vec.new()
+            for i in 0u64..items.len() {
+                let item: std.json.Value = match try list_val.at(i) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                match item {
+                    .Str { value } => {
+                        if value.trim().len() == 0u64 {
+                            return Result.Err("Error: env var DSH_BLOOD_SUBAGENT_ARGV_JSON must be a JSON array of non-empty strings")
+                        }
+                        argv.push(value.clone())
+                    },
+                    _ => return Result.Err("Error: env var DSH_BLOOD_SUBAGENT_ARGV_JSON must be a JSON array of strings (element ${i} is not a string)"),
+                }
+            }
+            Result.Ok(argv.clone())
+        },
+        _ => Result.Err("Error: env var DSH_BLOOD_SUBAGENT_ARGV_JSON must be a JSON array of strings"),
+    }
+}
+
+/// Resolves the ACP child argv: the env override when set, else
+/// `dsh-blood acp` with the program resolved on PATH when found
+/// (absolute path, no PATH ambiguity in the scrubbed child env) and
+/// the bare literal otherwise (`acp_client.start` looks bare names
+/// up on PATH and fails by name when absent).
+priv fn agent.acp_task_argv() -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("DSH_BLOOD_SUBAGENT_ARGV_JSON") {
+        .Some(raw) => agent.parse_acp_argv_json(raw.clone()),
+        .None => {
+            let argv: Vec<str> = Vec.new()
+            match std.sys.which("dsh-blood", std.sys.WhichMode.AllowScripts) {
+                .Some(path) => argv.push(path.clone()),
+                .None => argv.push("dsh-blood".clone()),
+            }
+            argv.push("acp".clone())
+            Result.Ok(argv.clone())
+        },
+    }
+}
+
+/// Synthetic parent-side tool call for one ACP permission request:
+/// id `sub-<n>`, name from the child's tool title (or "acp_tool"),
+/// arguments = the raw event line. Pure.
+pub fn agent.acp_synthetic_call(ev: acp_client.Event, n: u64) -> wire.ToolCall {
+    let name: str = if ev.tool_title.len() > 0u64 { ev.tool_title.clone() } else { "acp_tool".clone() }
+    let arguments: str = if ev.raw.len() > 0u64 { ev.raw.clone() } else { "{}".clone() }
+    wire.ToolCall { id: "sub-${n}", name, arguments }
+}
+
+/// Drives one external ACP subagent to completion and returns the
+/// tool Outcome plus the evolved parent policy. The caller has
+/// already enforced the depth cap and the read-only denial for the
+/// acp variant. Final text is the concatenated agent_message_chunk
+/// text (or the last agent_message text when no chunk arrived),
+/// capped at SUBAGENT_RESULT_CAP with the acp session footer.
+priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let policy: agent.ApprovalPolicy = policy.clone()
+    let argv: Vec<str> = match agent.acp_task_argv() {
+        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
+        .Ok(v) => v,
+    }
+    let started: acp_client.AcpClient = match acp_client.start(argv.clone(), root.clone()) {
+        .Err(message) => return (tools.Outcome { text: "Error: acp subagent failed to start: ${message}", is_error: true }, policy),
+        .Ok(c) => c,
+    }
+    let (init_res, c1): (Result<str, str>, acp_client.AcpClient) = acp_client.initialize(move started, root.clone())
+    let child_session_id: str = match init_res.clone() {
+        .Ok(sid) => sid,
+        .Err(message) => {
+            acp_client.close(move c1)
+            return (tools.Outcome { text: "Error: acp subagent initialize failed: ${message}", is_error: true }, policy)
+        },
+    }
+    let (prompt_id, c2): (u64, acp_client.AcpClient) = acp_client.send_prompt(move c1, prompt_text.clone())
+    if prompt_id == 0u64 {
+        acp_client.close(move c2)
+        return (tools.Outcome { text: "Error: acp subagent session ${child_session_id} failed: failed to send session/prompt to ACP child", is_error: true }, policy)
+    }
+    let want: str = acp_client.id_token(prompt_id)
+    let collected: str = ""
+    let last_message: str = ""
+    let fail_msg: str = ""
+    let perm_n: u64 = 0u64
+    let tool_updates: u64 = 0u64
+    let rounds: u64 = 0u64
+    let done: bool = false
+    let (ev_cur, cur): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move c2)
+    while !done {
+        if policy.cancelled {
+            let (_sent, c3): (bool, acp_client.AcpClient) = acp_client.cancel(move cur)
+            cur = c3
+            fail_msg = "cancelled by client while acp subagent was running".clone()
+            done = true
+        } else if ev_cur.kind.clone() == "update" {
+            if ev_cur.update_kind.clone() == "agent_message_chunk" {
+                collected.push(ev_cur.text.clone())
+            } else if ev_cur.update_kind.clone() == "agent_message" {
+                last_message = ev_cur.text.clone()
+            } else if ev_cur.update_kind.clone() == "tool_call" || ev_cur.update_kind.clone() == "tool_call_update" {
+                tool_updates = tool_updates + 1u64
+            }
+        } else if ev_cur.kind.clone() == "permission_request" {
+            perm_n = perm_n + 1u64
+            let synthetic: wire.ToolCall = agent.acp_synthetic_call(ev_cur.clone(), perm_n)
+            let (decision, pol2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(policy.clone(), synthetic.clone())
+            policy = pol2.clone()
+            let (ok, c4): (bool, acp_client.AcpClient) = acp_client.respond_permission(move cur, ev_cur.id_token.clone(), ev_cur.allow_option_id.clone(), decision.allowed)
+            cur = c4
+            if !ok {
+                fail_msg = "failed to answer ACP permission request from child".clone()
+                done = true
+            }
+        } else if ev_cur.kind.clone() == "response" && ev_cur.id_token.clone() == want.clone() {
+            if ev_cur.stop_reason.clone().len() == 0u64 {
+                fail_msg = "prompt response without stopReason".clone()
+            }
+            done = true
+        } else if ev_cur.kind.clone() == "done" {
+            done = true
+        } else if ev_cur.kind.clone() == "error" {
+            if ev_cur.id_token.clone() == want.clone() || ev_cur.fatal {
+                fail_msg = if ev_cur.error.clone().len() > 0u64 { ev_cur.error.clone() } else { "ACP child error during prompt".clone() }
+                done = true
+            } else if ev_cur.method.clone().len() > 0u64 && ev_cur.id_token.clone().len() > 0u64 {
+                // An unsupported child request: the pull model has
+                // no generic send for an error reply, so fail fast
+                // by name rather than leaving the child waiting.
+                fail_msg = ev_cur.error.clone()
+                done = true
+            }
+            // Other non-fatal errors (one malformed line): skip.
+        }
+        // "notification" and stale responses are ignored.
+        if !done && rounds >= 10000u64 {
+            fail_msg = "too many ACP events from child (round cap exceeded)".clone()
+            done = true
+        }
+        if !done {
+            if policy.cancelled {
+                let (_sent2, c5): (bool, acp_client.AcpClient) = acp_client.cancel(move cur)
+                cur = c5
+                fail_msg = "cancelled by client while acp subagent was running".clone()
+                done = true
+            } else {
+                let (ev2, c6): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move cur)
+                ev_cur = ev2.clone()
+                cur = c6
+                rounds = rounds + 1u64
+            }
+        }
+    }
+    let _ = tool_updates
+    acp_client.close(move cur)
+    if fail_msg.len() > 0u64 {
+        (tools.Outcome { text: "Error: acp subagent session ${child_session_id} failed: ${fail_msg}", is_error: true }, policy)
+    } else {
+        let final_text: str = if collected.len() > 0u64 { collected.clone() } else { last_message.clone() }
+        let capped: str = agent.cap_subagent_text(final_text.clone(), agent.SUBAGENT_RESULT_CAP)
+        (tools.Outcome { text: "${capped}\n[acp subagent session ${child_session_id}]", is_error: false }, policy)
+    }
+}
+
+/// Full dispatch: `dispatch_with_policy_and_pbash` plus the loop
+/// `RunCtx` the `task` arm needs to spawn in-process subagents.
+/// This is the real implementation behind `dispatch_with_policy`;
+/// it additionally threads the persistent-bash session in and out so a
+/// caller looping over tool calls (run_once_impl) keeps ONE shell
+/// alive across calls: `bash_persistent` calls run in the threaded
+/// session (cd/exports persist), every other tool returns it
+/// untouched. A never-started session (`Session {}`, id empty) is
+/// started fresh at `root` on the first bash_persistent call; a
+/// session killed by a timeout (id set, dead) is passed to
+/// `run_with_session`, which answers with its own dead-session
+/// error outcome. The caller owns closing the returned session
+/// exactly once (`bash_persistent.close`).
+pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
     if call.id.len() == 0u64 {
         return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent"
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill"
     if !known {
         return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash)
     }
@@ -853,6 +1299,20 @@ pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, poli
     // todo/plan tools validate their own arguments in their runners.
     if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
         return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash)
+    }
+    // Read-only gate (phase 3): an explore subagent (read_only,
+    // inherited by descendants) may not run mutating tools, even
+    // under an allow_all approval. Checked alongside the plan gate,
+    // before the approval consult spends a round-trip on a call that
+    // can never run. `task` itself is not mutating at this gate:
+    // spawning from a read-only session is allowed (the depth cap
+    // and the child's own inherited read_only bound the in-process
+    // variants, and the acp variant is denied read-only inside its
+    // arm because an external agent could write). job_start is
+    // bash-equivalent mutating here; job_poll/job_list/job_kill
+    // only observe/stop jobs the session already started.
+    if policy.read_only && (call.name.clone() == "write" || call.name.clone() == "edit" || call.name.clone() == "bash" || call.name.clone() == "bash_persistent" || call.name.clone() == "job_start") {
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed: this session is read-only (subagent type 'explore' cannot use mutating tools: write, edit, bash, bash_persistent, job_start)", is_error: true }, policy, pbash)
     }
     // Approval hook (phase 4): consulted after validation, before any
     // execution. A reject (or a cancel consumed earlier) becomes a tool
@@ -942,6 +1402,14 @@ pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, poli
             }
             skills.run_arguments_at(root.clone(), home, call.arguments.clone())
         },
+        // Background jobs (phase 3): pure (root, args-JSON) runners
+        // in jobs.blood. Plan-mode denial comes from plan.allows
+        // (jobs are not on the plan allowlist, so the generic plan
+        // gate above names them); approval/hook/guard already ran.
+        "job_start" => jobs.run_start_arguments(call.arguments.clone(), root.clone()),
+        "job_poll" => jobs.run_poll_arguments(call.arguments.clone(), root.clone()),
+        "job_list" => jobs.run_list_arguments(call.arguments.clone(), root.clone()),
+        "job_kill" => jobs.run_kill_arguments(call.arguments.clone(), root.clone()),
         "enter_plan" => {
             let r: (tools.Outcome, plan.PlanState) = plan.run_enter(policy.plan_state.clone())
             policy.plan_state = r.1.clone()
@@ -961,6 +1429,69 @@ pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, poli
             policy.plan_state = r.1.clone()
             r.0
         },
+        // Subagent spawn (phase 3): approval, hooks and guard
+        // recording above already applied as usual. Argument
+        // parsing comes first so the acp variant (which needs no
+        // loop provider context: the external agent carries its own
+        // credentials) can branch before the in-process ctx/depth
+        // checks. The general/explore path is unchanged: ctx check,
+        // depth check, synchronous child in its own fresh session
+        // file, shared sequential policy state merged back (see
+        // RunCtx docs).
+        "task" => {
+            match agent.parse_task_args(call.arguments.clone()) {
+                .Err(message) => tools.Outcome { text: message, is_error: true },
+                .Ok(task_args) => {
+                    if task_args.agent_type.clone() == "acp" {
+                        // ACP variant: denied at the depth cap and
+                        // from read-only sessions (an external agent
+                        // could write past the explore boundary).
+                        if policy.subagent_depth >= agent.SUBAGENT_MAX_DEPTH {
+                            tools.Outcome { text: "Error: maximum subagent depth (${agent.SUBAGENT_MAX_DEPTH}) exceeded: cannot spawn a subagent from depth ${policy.subagent_depth}", is_error: true }
+                        } else if policy.read_only {
+                            tools.Outcome { text: "Error: task with agent_type 'acp' is not allowed in a read-only session: an external ACP agent could write files past the read-only boundary; use agent_type 'explore' for a read-only in-process subagent", is_error: true }
+                        } else {
+                            policy.subagent_counter = policy.subagent_counter + 1u64
+                            let (acp_outcome, acp_pol): (tools.Outcome, agent.ApprovalPolicy) = agent.run_acp_subagent(root.clone(), task_args.prompt.clone(), policy.clone())
+                            // Thread parent consult state back exactly
+                            // like the in-process merge: shared perm
+                            // sequence, buffered stdin, cancel flag.
+                            policy.next_request_id = acp_pol.next_request_id
+                            policy.stdin_buf = acp_pol.stdin_buf.clone()
+                            policy.cancelled = acp_pol.cancelled
+                            acp_outcome
+                        }
+                    } else if ctx.api_key.len() == 0u64 {
+                        tools.Outcome { text: "Error: task tool requires loop context (no provider credentials threaded into dispatch)", is_error: true }
+                    } else if policy.subagent_depth >= agent.SUBAGENT_MAX_DEPTH {
+                        tools.Outcome { text: "Error: maximum subagent depth (${agent.SUBAGENT_MAX_DEPTH}) exceeded: cannot spawn a subagent from depth ${policy.subagent_depth}", is_error: true }
+                    } else {
+                        policy.subagent_counter = policy.subagent_counter + 1u64
+                        let base_id: str = if ctx.session_id.len() > 0u64 {
+                            ctx.session_id.clone()
+                        } else if policy.session_id.len() > 0u64 {
+                            policy.session_id.clone()
+                        } else {
+                            "subagent".clone()
+                        }
+                        let child_session_id: str = agent.subagent_session_id(base_id.clone(), policy.subagent_counter)
+                        let child_policy: agent.ApprovalPolicy = agent.child_policy(policy.clone(), task_args.agent_type.clone())
+                        let (child_result, child_pol, child_turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_with_policy_max_turns(ctx.api_key.clone(), ctx.base_url.clone(), ctx.model.clone(), root.clone(), ctx.session_root.clone(), child_session_id.clone(), task_args.prompt.clone(), child_policy.clone(), task_args.max_turns)
+                        policy.next_request_id = child_pol.next_request_id
+                        policy.stdin_buf = child_pol.stdin_buf.clone()
+                        policy.cancelled = child_pol.cancelled
+                        policy.subagent_counter = child_pol.subagent_counter
+                        match child_result {
+                            .Ok(text) => {
+                                let capped: str = agent.cap_subagent_text(text.clone(), agent.SUBAGENT_RESULT_CAP)
+                                tools.Outcome { text: "${capped}\n[subagent session ${child_session_id} turns=${child_turns}]", is_error: false }
+                            },
+                            .Err(run_error) => tools.Outcome { text: "Error: subagent session ${child_session_id} failed: ${agent.render_run_error(run_error.clone())}", is_error: true },
+                        }
+                    }
+                },
+            }
+        },
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
         }
         (o, pbash)
@@ -979,6 +1510,15 @@ pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, poli
     (outcome, policy, pbash_out)
 }
 
+/// `dispatch_full` without a loop context: delegates with the empty
+/// `RunCtx`, so a `task` call here answers "task tool requires loop
+/// context" (after approval/hook/guard, like every other tool).
+/// Kept for existing threaded-pbash callers and tests; run loops
+/// must use `dispatch_full` so subagents can spawn.
+pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    agent.dispatch_full(root.clone(), call.clone(), policy.clone(), move pbash, agent.RunCtx {})
+}
+
 /// Legacy dispatch entry with its historic signature. Stateless
 /// semantics for bash_persistent: each call starts a throwaway
 /// session (the Session {} placeholder threaded through
@@ -988,7 +1528,7 @@ pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, poli
 /// persistent shell across calls use `dispatch_with_policy_and_pbash`
 /// directly and thread (and finally close) the session themselves;
 /// run_once_impl does exactly that.
-pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let (outcome, policy2, pbash): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), call.clone(), policy.clone(), bash_persistent.Session {})
     bash_persistent.close(move pbash)
     (outcome, policy2)
@@ -999,7 +1539,7 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
 /// choice at this call site, not a default: ACP must use
 /// `client_policy` via `dispatch_with_policy`, and new callers must
 /// choose their policy explicitly there too.
-pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let (outcome, _pol): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), agent.allow_all_policy())
     outcome
 }
@@ -1009,7 +1549,7 @@ pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome n
 /// with an error instead of running unconfined. Like `dispatch_in_root`
 /// it names `allow_all_policy()` explicitly; it is not a safe default
 /// for new callers (ACP uses `client_policy`).
-pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let root: str = match std.sys.Env.var("PWD") {
         .Some(p) => p,
         .None => "".clone(),
@@ -1029,7 +1569,7 @@ priv const PROVIDER: str = "deepseek"
 /// System prompt sent as the first wire message and recorded once in the
 /// v4 system/message surface event (installed reader rejects the retired
 /// header.system field; see system_data).
-priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent. Use the provided tools to answer and act accurately."
+priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent, task, job_start, job_poll, job_list, job_kill. For task, agent_type \"acp\" spawns an external ACP agent process instead of an in-process subagent. Use the provided tools to answer and act accurately."
 
 /// v4 `user/message` data is the whole UserMessage (SPEC-motor 2.1):
 /// `{id, role:"user", content:[{type:"text",text}], source:{kind:"user"}}`.
@@ -1305,7 +1845,8 @@ priv fn agent.run_once_impl(
     policy: agent.ApprovalPolicy,
     append: bool,
     turn_no: u64,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    max_turns: u64,
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
     policy.cancelled = false
     let result: Result<str, agent.RunError> = Result.Ok("")
@@ -1320,6 +1861,11 @@ priv fn agent.run_once_impl(
     // session and immediately reassigns its replacement, so a `?`
     // failure anywhere in the body still leaves a live value here.
     let pbash: bash_persistent.Session = bash_persistent.Session {}
+    // Provider steps executed by this run (1-based step of the last
+    // iteration entered, provider-error step included). Surfaced so
+    // a spawning parent can report `turns=<n>` for its subagent
+    // without re-reading the child session log.
+    let steps_used: u64 = 0u64
     try {
     // Context v1 (GAP-MOTOR 2.1): the wire system text is the static
     // base prompt plus every instruction file visible from cwd
@@ -1396,7 +1942,11 @@ priv fn agent.run_once_impl(
     // shadowedSeqs exact-span list when compaction fires.
     let compacted: bool = false
     let shadow_seqs: Vec<u64> = Vec.new()
-    for step in 0u64..agent.MAX_TURNS {
+    // Loop context for dispatch (phase 3): the only path that
+    // threads provider credentials + session coordinates into
+    // dispatch_full, enabling the `task` arm to spawn subagents.
+    let run_ctx: agent.RunCtx = agent.RunCtx { api_key: api_key.clone(), base_url: base_url.clone(), model: model.clone(), session_root: session_root.clone(), session_id: session_id.clone() }
+    for step in 0u64..max_turns {
         if policy.cancelled {
             break
         }
@@ -1452,6 +2002,7 @@ priv fn agent.run_once_impl(
             }
         }
         let step1: u64 = step + 1u64
+        steps_used = step1
         writer.append("step/start", agent.now_ms(), "{\"turn\":${turn_no},\"step\":${step1}}", false, Vec.new())?
         // First surface events, inside the open step (SPEC-motor 2.1 loop
         // order): system/message is the protected first surface head the
@@ -1519,7 +2070,9 @@ priv fn agent.run_once_impl(
             // The persistent bash session threads through every call
             // of this turn: bash_persistent calls consume and replace
             // it, all other tools return it untouched.
-            let (outcome, pol2, pbash2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(cwd.clone(), call.clone(), policy.clone(), move pbash)
+            // dispatch_full receives this run's RunCtx so `task`
+            // calls can spawn in-process subagents (phase 3).
+            let (outcome, pol2, pbash2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(cwd.clone(), call.clone(), policy.clone(), move pbash, run_ctx.clone())
             policy = pol2.clone()
             pbash = pbash2
             let cites: Vec<u64> = Vec.new()
@@ -1548,7 +2101,7 @@ priv fn agent.run_once_impl(
     // try/catch has assigned `result`, before the final return.
     // Safe on the never-started placeholder and on dead sessions.
     bash_persistent.close(move pbash)
-    (result, policy.clone())
+    (result, policy.clone(), steps_used)
 }
 
 /// Runs one prompt to completion under an explicit approval policy in
@@ -1568,8 +2121,9 @@ pub fn agent.run_once_with_policy(
     session_id: str,
     user_prompt: str,
     policy: agent.ApprovalPolicy,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
-    agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, policy, false, 1u64)
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, policy, false, 1u64, agent.MAX_TURNS)
+    (r, pol)
 }
 
 /// ACP multi-prompt variant: reopens the SAME session file for
@@ -1588,8 +2142,29 @@ pub fn agent.run_once_with_policy_appending(
     user_prompt: str,
     policy: agent.ApprovalPolicy,
     turn_no: u64,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
-    agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, policy, true, turn_no)
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, policy, true, turn_no, agent.MAX_TURNS)
+    (r, pol)
+}
+
+/// Fresh-session variant with an explicit provider-step cap and the
+/// executed step count returned (third tuple element): the entry
+/// point the `task` arm drives for a subagent child (append=false,
+/// turn 1, `max_turns` from the parsed task arguments). The cap
+/// bounds the loop `for step in 0..max_turns`; callers pass the
+/// already-validated/capped value from `parse_task_args`.
+pub fn agent.run_once_with_policy_max_turns(
+    api_key: str,
+    base_url: str,
+    model: str,
+    cwd: str,
+    session_root: str,
+    session_id: str,
+    user_prompt: str,
+    policy: agent.ApprovalPolicy,
+    max_turns: u64,
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, policy, false, 1u64, max_turns)
 }
 
 /// Runs one prompt to completion with the allow-all policy (the CLI
@@ -1606,7 +2181,7 @@ pub fn agent.run_once(
     session_root: str,
     session_id: str,
     user_prompt: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
     let (r, _policy): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, session_root, session_id, user_prompt, agent.allow_all_policy())
     match r {
         .Ok(t) => t,
@@ -2388,5 +2963,336 @@ test "plan mode dispatch allows web_fetch and skill but denies bash_persistent" 
         let (o4, _pol4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), sk.clone(), pol1.clone())
         assert !o4.is_error
         assert o4.text.contains("plan skill body")
+    }
+}
+
+test "task arg parsing defaults, validates agent_type and caps max_turns" {
+    match agent.parse_task_args("{\"prompt\":\"do it\"}".clone()) {
+        .Ok(a) => {
+            assert a.prompt == "do it"
+            assert a.agent_type == "general"
+            assert a.max_turns == 10u64
+        },
+        .Err(_) => assert false,
+    }
+    match agent.parse_task_args("{\"prompt\":\"look\",\"agent_type\":\"explore\",\"max_turns\":3}".clone()) {
+        .Ok(a) => {
+            assert a.agent_type == "explore"
+            assert a.max_turns == 3u64
+        },
+        .Err(_) => assert false,
+    }
+    // Over-cap max_turns clamps to 25 instead of erroring.
+    match agent.parse_task_args("{\"prompt\":\"x\",\"max_turns\":99}".clone()) {
+        .Ok(a) => assert a.max_turns == 25u64,
+        .Err(_) => assert false,
+    }
+    match agent.parse_task_args("{}".clone()) {
+        .Err(m) => assert m.contains("missing required field 'prompt'"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_task_args("{\"prompt\":\"  \"}".clone()) {
+        .Err(m) => assert m.contains("field 'prompt' must be non-empty"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_task_args("{\"prompt\":\"x\",\"agent_type\":\"shell\"}".clone()) {
+        .Err(m) => assert m.contains("field 'agent_type' must be 'general', 'explore' or 'acp'"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_task_args("{\"prompt\":\"x\",\"max_turns\":0}".clone()) {
+        .Err(m) => assert m.contains("field 'max_turns' must be at least 1"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_task_args("{\"prompt\":\"x\",\"max_turns\":\"ten\"}".clone()) {
+        .Err(m) => assert m.contains("field 'max_turns' must be a number"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_task_args("nope".clone()) {
+        .Err(m) => assert m.contains("must be a JSON object"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "child_policy clones parent with depth+1, cleared cancel and explore read-only" {
+    let parent: agent.ApprovalPolicy = agent.client_policy("sess-parent")
+    parent.next_request_id = 7u64
+    parent.cancelled = true
+    parent.plan_state = plan.PlanState { mode: "plan".clone(), plan_text: "p".clone(), step: 4u64 }
+    let general: agent.ApprovalPolicy = agent.child_policy(parent.clone(), "general".clone())
+    assert general.subagent_depth == 1u64
+    assert !general.read_only
+    assert !general.cancelled
+    assert general.next_request_id == 7u64
+    assert general.session_id == "sess-parent"
+    assert general.plan_state.mode == "plan"
+    let explore: agent.ApprovalPolicy = agent.child_policy(parent.clone(), "explore".clone())
+    assert explore.subagent_depth == 1u64
+    assert explore.read_only
+    // A general grandchild of an explore parent stays read-only:
+    // policy cloning must not escalate past the explore boundary.
+    let grandchild: agent.ApprovalPolicy = agent.child_policy(explore.clone(), "general".clone())
+    assert grandchild.subagent_depth == 2u64
+    assert grandchild.read_only
+    // Parent is untouched by child construction.
+    assert parent.subagent_depth == 0u64
+    assert parent.cancelled
+    // Session id derivation and result cap helpers.
+    assert agent.subagent_session_id("sess-1", 3u64) == "sess-1-sub-3"
+    assert agent.cap_subagent_text("abcdefgh".clone(), 5u64) == "abcde"
+    assert agent.cap_subagent_text("abc".clone(), 5u64) == "abc"
+    // UTF-8 boundary: "hé" is 3 bytes; a 2-byte cap must not split é.
+    let utf8_capped: str = agent.cap_subagent_text("héllo".clone(), 2u64)
+    assert utf8_capped == "h"
+    // RunError rendering names kind and message for the parent.
+    let rendered: str = agent.render_run_error(agent.RunError.Provider { error: deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "boom", status: 0u64, retry_after_ms: Option.None } })
+    assert rendered.contains("provider error [transport]")
+    assert rendered.contains("boom")
+    let io_rendered: str = agent.render_run_error(agent.RunError.Io { error: std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "/nope".clone() } })
+    assert io_rendered.contains("io error")
+    assert io_rendered.contains("/nope")
+}
+
+test "dispatch read_only policy denies mutating tools but allows reads" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-readonly")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "a.txt"), "ro-body\n")?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        policy.read_only = true
+        // write denied before approval (allow_all would have allowed).
+        let wr: wire.ToolCall = wire.ToolCall { id: "ro1", name: "write", arguments: "{\"file_path\":\"new.txt\",\"content\":\"x\"}" }
+        let (o1, _p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), wr.clone(), policy.clone())
+        assert o1.is_error
+        assert o1.text.contains("read-only")
+        assert !std.sys.Fs.exists(std.path.join(root.clone(), "new.txt"))?
+        // bash and bash_persistent denied the same way.
+        let bash: wire.ToolCall = wire.ToolCall { id: "ro2", name: "bash", arguments: "{\"command\":\"touch made.txt\",\"description\":\"make\"}" }
+        let (o2, _p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bash.clone(), policy.clone())
+        assert o2.is_error
+        assert o2.text.contains("read-only")
+        assert !std.sys.Fs.exists(std.path.join(root.clone(), "made.txt"))?
+        let pb: wire.ToolCall = wire.ToolCall { id: "ro3", name: "bash_persistent", arguments: "{\"command\":\"touch made2.txt\",\"description\":\"make\"}" }
+        let (o3, _p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), pb.clone(), policy.clone())
+        assert o3.is_error
+        assert o3.text.contains("read-only")
+        // read still runs under the same policy.
+        let rd: wire.ToolCall = wire.ToolCall { id: "ro4", name: "read", arguments: "{\"file_path\":\"a.txt\"}" }
+        let (o4, _p4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), rd.clone(), policy.clone())
+        assert !o4.is_error
+        assert o4.text.contains("ro-body")
+    }
+}
+
+test "dispatch task errors: empty ctx, depth cap, bad args and child failure never crash parent" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-task")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let session_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(session_root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        let task_call: wire.ToolCall = wire.ToolCall { id: "t1", name: "task", arguments: "{\"prompt\":\"summarize a.txt\"}" }
+        // Legacy path (empty RunCtx): named loop-context error, no spawn.
+        let (o1, _p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), task_call.clone(), policy.clone())
+        assert o1.is_error
+        assert o1.text.contains("task tool requires loop context")
+        // Full dispatch with a threaded ctx but depth already at cap.
+        let ctx: agent.RunCtx = agent.RunCtx { api_key: "sk-test".clone(), base_url: "http://127.0.0.1:9".clone(), model: "deepseek-v4-flash".clone(), session_root: session_root.clone(), session_id: "parent-1".clone() }
+        let deep: agent.ApprovalPolicy = agent.allow_all_policy()
+        deep.subagent_depth = 2u64
+        let (o2, _p2, pb2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), task_call.clone(), deep.clone(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb2)
+        assert o2.is_error
+        assert o2.text.contains("maximum subagent depth")
+        // Argument validation inside the task arm (ctx present, depth ok).
+        let no_prompt: wire.ToolCall = wire.ToolCall { id: "t2", name: "task", arguments: "{}" }
+        let (o3, _p3, pb3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), no_prompt.clone(), policy.clone(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb3)
+        assert o3.is_error
+        assert o3.text.contains("prompt")
+        let bad_type: wire.ToolCall = wire.ToolCall { id: "t3", name: "task", arguments: "{\"prompt\":\"x\",\"agent_type\":\"boss\"}" }
+        let (o4, _p4, pb4): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), bad_type.clone(), policy.clone(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb4)
+        assert o4.is_error
+        assert o4.text.contains("agent_type")
+        // Valid spawn against an unreachable loopback provider: the
+        // child fails, the parent gets an error Outcome naming the
+        // child session, and the merged-back counter advanced to 1.
+        let (o5, p5, pb5): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), task_call.clone(), policy.clone(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb5)
+        assert o5.is_error
+        assert o5.text.contains("subagent session parent-1-sub-1 failed")
+        assert o5.text.contains("provider error")
+        assert p5.subagent_counter == 1u64
+        assert p5.subagent_depth == 0u64
+    }
+}
+
+test "task spec is appended after bash_persistent and named in the system prompt" {
+    let names: str = ""
+    for spec in tools.specs().clone() {
+        names.push(spec.name.clone())
+        names.push(",")
+    }
+    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,")
+    assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill.")
+    assert SYSTEM_PROMPT.contains("agent_type \"acp\"")
+}
+
+test "dispatch jobs tools run end to end through dispatch_full" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-jobs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        // Plan-mode gate covers job tools (not on the allowlist).
+        let plan_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        plan_policy.plan_state = plan.PlanState { mode: "plan".clone(), plan_text: "p".clone(), step: 1u64 }
+        let plan_start: wire.ToolCall = wire.ToolCall { id: "jplan", name: "job_start", arguments: "{\"command\":\"echo hi\",\"description\":\"hi\"}" }
+        let (op, _pp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), plan_start.clone(), plan_policy.clone())
+        assert op.is_error
+        assert op.text.contains("job_start")
+        assert op.text.contains("plan mode")
+        // Validation: job_start requires command + description.
+        let bad_start: wire.ToolCall = wire.ToolCall { id: "jbad", name: "job_start", arguments: "{\"command\":\"echo hi\"}" }
+        let (ob, _pb): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bad_start.clone(), policy.clone())
+        assert ob.is_error
+        assert ob.text.contains("description")
+        // Start an echo job.
+        let start: wire.ToolCall = wire.ToolCall { id: "j1", name: "job_start", arguments: "{\"command\":\"echo hello-jobs\",\"description\":\"say hello\",\"timeoutMs\":5000}" }
+        let (o1, p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), start.clone(), policy.clone())
+        assert !o1.is_error
+        assert o1.text.contains("started")
+        // Extract the job id by polling job_list output.
+        let list_call: wire.ToolCall = wire.ToolCall { id: "j2", name: "job_list", arguments: "{}" }
+        let (o2, p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), list_call.clone(), p1.clone())
+        assert !o2.is_error
+        assert o2.text.contains("echo hello-jobs")
+        let job_id: str = ""
+        let first_line: str = o2.text.lines().get_cloned(0u64) ?? ""
+        let tokens: Vec<str> = first_line.split(" ".clone())
+        job_id = tokens.get_cloned(0u64) ?? ""
+        assert job_id.starts_with("job-")
+        // Poll until completed (bounded loop, like jobs module tests).
+        let poll_call: wire.ToolCall = wire.ToolCall { id: "j3", name: "job_poll", arguments: "{\"job_id\":\"${job_id}\"}" }
+        let (o3, p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), poll_call.clone(), p2.clone())
+        assert !o3.is_error
+        let rounds: u64 = 0u64
+        let last_poll: tools.Outcome = o3.clone()
+        while rounds < 250u64 {
+            if last_poll.text.contains("completed") {
+                break
+            }
+            std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
+            let (opoll, pnext): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), poll_call.clone(), p3.clone())
+            last_poll = opoll.clone()
+            rounds = rounds + 1u64
+        }
+        assert last_poll.text.contains("completed")
+        assert last_poll.text.contains("hello-jobs")
+        // Missing job_id is a named validation error.
+        let no_id: wire.ToolCall = wire.ToolCall { id: "j4", name: "job_poll", arguments: "{}" }
+        let (o4, _p4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), no_id.clone(), policy.clone())
+        assert o4.is_error
+        assert o4.text.contains("job_id")
+        // Kill a running sleep job.
+        let sleep_start: wire.ToolCall = wire.ToolCall { id: "j5", name: "job_start", arguments: "{\"command\":\"sleep 30\",\"description\":\"long sleep\",\"timeoutMs\":60000}" }
+        let (o5, p5): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), sleep_start.clone(), policy.clone())
+        assert !o5.is_error
+        let (list2, _pl2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), wire.ToolCall { id: "j6", name: "job_list", arguments: "{}" }, p5.clone())
+        assert list2.text.contains("sleep 30")
+        let sleep_line: str = list2.text.lines().get_cloned(0u64) ?? ""
+        let sleep_tokens: Vec<str> = sleep_line.split(" ".clone())
+        let sleep_id: str = sleep_tokens.get_cloned(0u64) ?? ""
+        assert sleep_id.starts_with("job-")
+        let kill_call: wire.ToolCall = wire.ToolCall { id: "j7", name: "job_kill", arguments: "{\"id\":\"${sleep_id}\"}" }
+        let (o7, _p7): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), kill_call.clone(), p5.clone())
+        assert !o7.is_error
+        assert o7.text.contains("killed")
+    }
+}
+
+test "acp argv parsing and synthetic permission call are named and safe" {
+    match agent.parse_acp_argv_json("[\"my-agent\",\"acp\",\"--flag\"]".clone()) {
+        .Ok(argv) => {
+            assert argv.len() == 3u64
+            assert (argv.get_cloned(0u64) ?? "") == "my-agent"
+            assert (argv.get_cloned(2u64) ?? "") == "--flag"
+        },
+        .Err(_) => assert false,
+    }
+    match agent.parse_acp_argv_json("not json".clone()) {
+        .Err(m) => assert m.contains("DSH_BLOOD_SUBAGENT_ARGV_JSON"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_acp_argv_json("[\"ok\",3]".clone()) {
+        .Err(m) => assert m.contains("DSH_BLOOD_SUBAGENT_ARGV_JSON"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_acp_argv_json("[]".clone()) {
+        .Err(m) => assert m.contains("DSH_BLOOD_SUBAGENT_ARGV_JSON"),
+        .Ok(_) => assert false,
+    }
+    match agent.parse_acp_argv_json("".clone()) {
+        .Err(m) => assert m.contains("DSH_BLOOD_SUBAGENT_ARGV_JSON"),
+        .Ok(_) => assert false,
+    }
+    // agent_type acp parses (in-process types unchanged).
+    match agent.parse_task_args("{\"prompt\":\"x\",\"agent_type\":\"acp\"}".clone()) {
+        .Ok(a) => assert a.agent_type == "acp",
+        .Err(_) => assert false,
+    }
+    // Synthetic call: title wins when present, acp_tool otherwise.
+    let ev_named: acp_client.Event = acp_client.Event { kind: "permission_request".clone(), tool_title: "bash".clone(), raw: "{\"toolCall\":{}}".clone() }
+    let named: wire.ToolCall = agent.acp_synthetic_call(ev_named.clone(), 2u64)
+    assert named.id == "sub-2"
+    assert named.name == "bash"
+    assert named.arguments.contains("toolCall")
+    let ev_bare: acp_client.Event = acp_client.Event { kind: "permission_request".clone() }
+    let bare: wire.ToolCall = agent.acp_synthetic_call(ev_bare.clone(), 1u64)
+    assert bare.id == "sub-1"
+    assert bare.name == "acp_tool"
+    assert bare.arguments == "{}"
+}
+
+test "dispatch task acp variant denies read-only and fails by name without a child on PATH" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-taskacp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let session_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(session_root.clone())?
+        let ctx: agent.RunCtx = agent.RunCtx { api_key: "sk-test".clone(), base_url: "http://127.0.0.1:9".clone(), model: "deepseek-v4-flash".clone(), session_root: session_root.clone(), session_id: "parent-1".clone() }
+        let acp_call: wire.ToolCall = wire.ToolCall { id: "a1", name: "task", arguments: "{\"prompt\":\"do it externally\",\"agent_type\":\"acp\"}" }
+        // Read-only sessions deny the acp variant before any spawn.
+        let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        ro_policy.read_only = true
+        let (o_ro, _p_ro, pb_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), acp_call.clone(), ro_policy.clone(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb_ro)
+        assert o_ro.is_error
+        assert o_ro.text.contains("acp")
+        assert o_ro.text.contains("read-only")
+        // Depth cap applies to the acp variant too.
+        let deep: agent.ApprovalPolicy = agent.allow_all_policy()
+        deep.subagent_depth = 2u64
+        let (o_deep, _p_deep, pb_deep): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), acp_call.clone(), deep.clone(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb_deep)
+        assert o_deep.is_error
+        assert o_deep.text.contains("maximum subagent depth")
+        // No ctx needed for acp, but with no DSH_BLOOD_SUBAGENT_ARGV_JSON
+        // and no dsh-blood on PATH (test env) the default spawn fails
+        // by name as a tool error, never a crash. If a real dsh-blood
+        // happens to be installed, its prompt fails against the
+        // unreachable loopback provider the same named way.
+        let plain: agent.ApprovalPolicy = agent.allow_all_policy()
+        let (o1, _p1, pb1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), acp_call.clone(), plain.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb1)
+        assert o1.is_error
+        assert o1.text.contains("acp")
     }
 }

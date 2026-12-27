@@ -857,6 +857,20 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     specs.push(web.search_spec())
     specs.push(skills.spec())
     specs.push(bash_persistent.spec())
+    // Phase 3 (GAP-MOTOR 2.8): in-process subagent spawn, appended
+    // last. Dispatch lives in agent.blood (RunCtx/task arm); this
+    // entry is the model-visible spec only.
+    specs.push(wire.ToolSpec {
+        name: "task",
+        description: "Spawn a subagent that runs with its own session and a separate context, then returns its final text here. agent_type \"general\" (default) runs an in-process subagent inheriting your approval policy; \"explore\" is a read-only in-process subagent (no write, edit or bash); \"acp\" spawns an external ACP agent process (argv from DSH_BLOOD_SUBAGENT_ARGV_JSON, default dsh-blood acp; denied from read-only sessions because the external agent could write). Use prompt for a self-contained assignment; max_turns caps the in-process subagent's provider steps (default 10, max 25).",
+        parameters: "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"agent_type\":{\"type\":\"string\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"prompt\"]}",
+    })
+    // Phase 3: background bash jobs (job_start/job_poll/job_list/
+    // job_kill), appended last in this order. Spec bodies live in
+    // jobs.blood (jobs.specs()); dispatch lives in agent.blood.
+    for job_spec in jobs.specs().clone() {
+        specs.push(job_spec.clone())
+    }
     specs
 }
 

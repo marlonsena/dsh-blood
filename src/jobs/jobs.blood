@@ -1,0 +1,1298 @@
+/// Background bash jobs (phase 3): detached shell commands whose
+/// state lives entirely on disk under `<root>/.dsh-blood/jobs/<job_id>/`,
+/// so any later process (or poll after a restart) can observe them.
+/// No in-memory registry and no watcher thread: status is derived at
+/// read time by `jobs.poll` / `jobs.list`, which also enforce the
+/// per-job timeout lazily (there is no background reaper; a job past
+/// its timeout is killed the first time it is observed past it).
+///
+/// Layout per job:
+///   meta.json   id, kind ("bash"), command, description, pid,
+///               started_ms (wall), timeout_ms (effective, clamped
+///               like the bash tool: 0 means the 120s default),
+///               status, exit_code (null while running), ended_ms
+///               (0 while running), workdir (resolved), and
+///               proc_starttime (/proc/<pid>/stat field 22 captured
+///               right after spawn, "" when unreadable).
+///   output.log  stdout+stderr combined (the spawn layer points both
+///               streams at this one file, `2>&1`-style).
+///   run.sh      the user command verbatim.
+///   wrapper.sh  generated runner: `bash -- '<run.sh>'`, then appends
+///               `__DSH_BLOOD_DONE__:<exit>` to status.txt. Keeping the
+///               marker in status.txt (not output.log) means user
+///               output never has to be parsed for it.
+///   status.txt  written once by the wrapper at exit; absent while the
+///               job runs and when the whole group is killed.
+///
+/// Spawn mechanism (chosen after probing std.sys): `spawn_io` with
+/// stdin Null (`/dev/null`), stdout `Stream.File{output.log, append}`,
+/// stderr `Stream.MergeStdout`, `own_group: true` and
+/// `detached: true` (the child becomes a session leader, pgid == pid,
+/// and outlives this process once the handle is consumed with
+/// `IoChild.detach`). The scrubbed child env is the subprocess seam's
+/// deny-list copy, same as the foreground bash tools. Redirection is
+/// done by the spawn layer, so no shell quoting is involved in the
+/// output path; the only quoted strings live inside wrapper.sh, whose
+/// paths are POSIX single-quoted.
+///
+/// Status derivation at poll time:
+/// - meta status already terminal (completed/failed/killed/timeout):
+///   authoritative, returned as-is.
+/// - pid alive (`/proc/<pid>/stat` readable, state not Z, and the
+///   stored starttime either empty or equal to the current field 22,
+///   which guards against pid reuse): running, unless the timeout has
+///   passed, in which case the process group is killed and the status
+///   becomes `timeout`.
+/// - pid dead and status.txt marker present: `completed` for exit 0,
+///   `failed` otherwise, with the parsed exit code.
+/// - pid dead without a marker: `failed` (the wrapper itself died,
+///   e.g. the group was killed externally).
+/// Terminal transitions are written back to meta.json. A zombie
+/// leader counts as dead: a detached child is reaped by init once
+/// this process exits, and while this process lives it lingers as a
+/// zombie, which is not running either way.
+///
+/// Kill: `jobs.kill` marks the job `killed` first (so a racing poll
+/// cannot resurrect it from a late marker), then sends SIGKILL to the
+/// negative pgid via `/bin/kill -9 -- -<pid>` through the subprocess
+/// seam (the typed `Process.kill` cannot address a process group),
+/// falling back to a direct leader kill when `/bin/kill` is unusable.
+/// Because the child is a session leader, pgid == pid. Grandchildren
+/// that called setsid themselves escape the group kill, the same
+/// residual as the foreground tools.
+///
+/// Ownership/wiring contract for dispatch (CTO step): this module
+/// only exposes pure functions over (root, id); nothing is registered
+/// in tools.specs or agent dispatch from here. `run_start_arguments`,
+/// `run_poll_arguments`, `run_list_arguments` and `run_kill_arguments`
+/// take raw tool-argument JSON plus the explicit root and return a
+/// `tools.Outcome`. `start_spec`/`poll_spec`/`list_spec`/`kill_spec`
+/// (tool names job_start/job_poll/job_list/job_kill) plus `specs()`
+/// return the model-visible specs for registration. Confinement:
+/// root is resolved with `Fs.resolve`, workdir must resolve inside it
+/// (tools.resolve_rooted), job ids are restricted to a safe charset
+/// (no `.`/`..`/separators), and every job path is built under the
+/// resolved root. Same residual as the bash tool: the command text
+/// itself is unrestricted; this is NOT a sandbox.
+namespace jobs
+
+pub const jobs.MAX_LIST: u64 = 50u64;
+pub const jobs.OUTPUT_TAIL_BYTES: u64 = 8192u64;
+pub const jobs.DONE_MARKER: str = "__DSH_BLOOD_DONE__:";
+
+/// One background job as reported to callers. `status` is one of
+/// running | completed | failed | killed | timeout. `exit_code` is
+/// None while running and for killed/timeout jobs. `ended_ms` is 0
+/// while running, otherwise the wall time the terminal status was
+/// first observed (or set by kill/timeout).
+pub struct jobs.JobInfo {
+    pub id: str = "",
+    pub kind: str = "bash",
+    pub command: str = "",
+    pub description: str = "",
+    pub pid: u64 = 0u64,
+    pub started_ms: u64 = 0u64,
+    pub timeout_ms: u64 = 0u64,
+    pub status: str = "running",
+    pub exit_code: Option<i64> = Option.None,
+    pub output_tail: str = "",
+    pub ended_ms: u64 = 0u64,
+    pub workdir: str = "",
+    pub proc_starttime: str = "",
+}
+
+priv fn jobs.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn jobs.now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1000000i64).to_u64()
+    }
+}
+
+priv fn jobs.is_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "killed" || status == "timeout"
+}
+
+priv fn jobs.resolve_root(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    if root.trim().len() == 0u64 {
+        return Result.Err("Error: workspace root is required")
+    }
+    match try std.sys.Fs.resolve(root.clone()) {
+        .Ok(p) => Result.Ok(p),
+        .Err(_) => Result.Err("Error: cannot resolve workspace root ${root}"),
+    }
+}
+
+priv fn jobs.jobs_base(root_canon: str) -> str {
+    std.path.join(std.path.join(root_canon.clone(), ".dsh-blood".clone()), "jobs".clone())
+}
+
+priv fn jobs.job_dir(root_canon: str, id: str) -> str {
+    std.path.join(jobs.jobs_base(root_canon.clone()), id.clone())
+}
+
+/// Janitor-safe ids only: generated ids are `job-s-<pid>-<ns>-<hex>`,
+/// and anything outside [A-Za-z0-9._-] (or "."/".." shaped) can never
+/// name a job, so a hostile id cannot escape the jobs directory.
+priv fn jobs.valid_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > 128u64 || id == "." || id == ".." || id.starts_with(".") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Creates `path` 0700 when missing (an existing dir is fine).
+/// Mirrors the spill-dir helper discipline in tools.bash.
+priv fn jobs.ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    let exists: bool = match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if exists {
+        return true
+    }
+    let created: bool = try {
+        std.sys.Fs.create_dir_mode(path.clone(), 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if created {
+        return true
+    }
+    match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// POSIX single-quote a string for wrapper.sh embedding.
+priv fn jobs.shell_quote(s: str) -> str {
+    let parts: Vec<str> = s.split("'".clone())
+    let out: str = "'"
+    out.push(std.text.join(parts, "'\\''".clone()))
+    out.push("'")
+    out
+}
+
+priv fn jobs.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn jobs.jstr(v: std.json.Value, key: str) -> str {
+    match jobs.jget(v.clone(), key.clone()) {
+        .Some(.Str { value }) => value,
+        _ => "".clone(),
+    }
+}
+
+priv fn jobs.jnum_u64(v: std.json.Value, key: str) -> u64 {
+    match jobs.jget(v.clone(), key.clone()) {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn jobs.jexit(v: std.json.Value, key: str) -> Option<i64> {
+    match jobs.jget(v.clone(), key.clone()) {
+        .Some(.Number { value }) => try {
+            Option.Some { value: std.num.parse_u64(value.text)?.to_i64() }
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+/// Serializes one meta.json (the on-disk source of truth). Returns
+/// false on a JSON escape failure (should not happen for valid str).
+priv fn jobs.meta_json(info: jobs.JobInfo) -> Option<str> {
+    let exit_part: str = match info.exit_code.clone() {
+        .Some(code) => "${code}",
+        .None => "null".clone(),
+    }
+    let out: str = ""
+    try {
+        out.push("{\"id\":")
+        out.push(wire.json_string(info.id.clone())?)
+        out.push(",\"kind\":")
+        out.push(wire.json_string(info.kind.clone())?)
+        out.push(",\"command\":")
+        out.push(wire.json_string(info.command.clone())?)
+        out.push(",\"description\":")
+        out.push(wire.json_string(info.description.clone())?)
+        out.push(",\"pid\":${info.pid}")
+        out.push(",\"started_ms\":${info.started_ms}")
+        out.push(",\"timeout_ms\":${info.timeout_ms}")
+        out.push(",\"status\":")
+        out.push(wire.json_string(info.status.clone())?)
+        out.push(",\"exit_code\":${exit_part}")
+        out.push(",\"ended_ms\":${info.ended_ms}")
+        out.push(",\"workdir\":")
+        out.push(wire.json_string(info.workdir.clone())?)
+        out.push(",\"proc_starttime\":")
+        out.push(wire.json_string(info.proc_starttime.clone())?)
+        out.push("}")
+        Option.Some { value: out }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn jobs.write_meta(root_canon: str, id: str, info: jobs.JobInfo) -> bool needs { std.sys.Fs } {
+    let text: str = match jobs.meta_json(info.clone()) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let path: str = std.path.join(jobs.job_dir(root_canon.clone(), id.clone()), "meta.json".clone())
+    try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// read_text fails with two errors (IoError, Malformed), so a bare
+/// `try` cannot wrap it in a Result; this helper folds both to None.
+priv fn jobs.try_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some { value: std.sys.Fs.read_text(path.clone())? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn jobs.load_meta(root_canon: str, id: str) -> Result<jobs.JobInfo, str> needs { std.sys.Fs } {
+    if !jobs.valid_id(id.clone()) {
+        return Result.Err("Error: unknown job '${id}'")
+    }
+    let path: str = std.path.join(jobs.job_dir(root_canon.clone(), id.clone()), "meta.json".clone())
+    let text: str = match jobs.try_read_text(path.clone()) {
+        .Some(t) => t,
+        .None => return Result.Err("Error: unknown job '${id}'"),
+    }
+    let v: std.json.Value = try {
+        std.json.decode<std.json.Value>(text.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: corrupt meta for job '${id}'"),
+    }
+    match v.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: corrupt meta for job '${id}'"),
+    }
+    let kind: str = jobs.jstr(v.clone(), "kind")
+    let exit_code: Option<i64> = jobs.jexit(v.clone(), "exit_code")
+    Result.Ok(jobs.JobInfo {
+        id: jobs.jstr(v.clone(), "id"),
+        kind: if kind.len() > 0u64 { kind } else { "bash".clone() },
+        command: jobs.jstr(v.clone(), "command"),
+        description: jobs.jstr(v.clone(), "description"),
+        pid: jobs.jnum_u64(v.clone(), "pid"),
+        started_ms: jobs.jnum_u64(v.clone(), "started_ms"),
+        timeout_ms: jobs.jnum_u64(v.clone(), "timeout_ms"),
+        status: {
+            let s: str = jobs.jstr(v.clone(), "status")
+            if s.len() > 0u64 { s } else { "running".clone() }
+        },
+        exit_code,
+        output_tail: "".clone(),
+        ended_ms: jobs.jnum_u64(v.clone(), "ended_ms"),
+        workdir: jobs.jstr(v.clone(), "workdir"),
+        proc_starttime: jobs.jstr(v.clone(), "proc_starttime"),
+    })
+}
+
+/// Last 8KiB of output.log ("" when missing/unreadable). Reads via an
+/// open descriptor + read_at so a huge log costs one seek, not a load.
+priv fn jobs.read_tail(root_canon: str, id: str) -> str needs { std.sys.Fs } {
+    let path: str = std.path.join(jobs.job_dir(root_canon.clone(), id.clone()), "output.log".clone())
+    let fd: std.os.Fd = match try std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read) {
+        .Ok(f) => f,
+        .Err(_) => return "".clone(),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let len: u64 = match try std.sys.Fs.size(fd) {
+        .Ok(n) => n,
+        .Err(_) => return "".clone(),
+    }
+    if len == 0u64 {
+        return "".clone()
+    }
+    let from: u64 = if len > jobs.OUTPUT_TAIL_BYTES { len - jobs.OUTPUT_TAIL_BYTES } else { 0u64 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    match try std.sys.Fs.read_at(fd, from, len - from, mut buf) {
+        .Ok(_) => std.text.from_utf8_lossy(buf.view_of()),
+        .Err(_) => "".clone(),
+    }
+}
+
+/// Parses /proc/<pid>/stat into (readable, starttime_field22, is_zombie).
+/// Field 22 is counted after the parenthesized comm (comm may contain
+/// spaces/parens, so the split starts after the LAST ')').
+priv fn jobs.proc_info(pid: u64) -> (bool, str, bool) needs { std.sys.Fs } {
+    if pid == 0u64 {
+        return (false, "".clone(), false)
+    }
+    let text: str = match jobs.try_read_text("/proc/${pid}/stat".clone()) {
+        .Some(t) => t,
+        .None => return (false, "".clone(), false),
+    }
+    let close_idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 41u8 {
+            close_idx = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if close_idx < 0i64 || close_idx.to_u64() + 2u64 > text.len() {
+        return (true, "".clone(), false)
+    }
+    let rest: str = text[(close_idx.to_u64() + 2u64)..text.len()].clone()
+    let tokens: Vec<str> = rest.split(" ".clone())
+    if tokens.len() <= 19u64 {
+        return (true, "".clone(), false)
+    }
+    let state: str = tokens.get_cloned(0u64) ?? "".clone()
+    let starttime: str = tokens.get_cloned(19u64) ?? "".clone()
+    (true, starttime, state == "Z")
+}
+
+/// Alive for a stored job: /proc readable, not a zombie, and the
+/// starttime matches what was captured at spawn (pid-reuse guard).
+/// An empty stored starttime degrades to existence only.
+priv fn jobs.pid_alive(info: jobs.JobInfo) -> bool needs { std.sys.Fs } {
+    let (readable, starttime, is_zombie): (bool, str, bool) = jobs.proc_info(info.pid)
+    if !readable || is_zombie {
+        return false
+    }
+    if info.proc_starttime.len() > 0u64 && info.proc_starttime != starttime {
+        return false
+    }
+    true
+}
+
+/// Parses the wrapper marker out of status.txt contents.
+/// Answers (found, exit_code); the LAST marker wins.
+priv fn jobs.parse_marker(text: str) -> (bool, i64) {
+    let marker: str = jobs.DONE_MARKER.clone()
+    let found: bool = false
+    let code: i64 = -1i64
+    let pos: u64 = 0u64
+    // Manual scan advancing past each hit: str.find always searches
+    // from the start, which would re-find the first marker forever.
+    while pos < text.len() {
+        let hit: i64 = -1i64
+        let scan: u64 = pos
+        while scan + marker.len() <= text.len() {
+            let m: u64 = 0u64
+            let same: bool = true
+            while m < marker.len() {
+                if text.byte(scan + m) != marker.byte(m) {
+                    same = false
+                    break
+                }
+                m = m + 1u64
+            }
+            if same {
+                hit = scan.to_i64()
+                break
+            }
+            scan = scan + 1u64
+        }
+        if hit < 0i64 {
+            break
+        }
+        let idx: u64 = hit.to_u64()
+        found = true
+        code = -1i64
+        let p: u64 = idx + marker.len()
+        let neg: bool = p < text.len() && text.byte(p) == 45u8
+        if neg {
+            p = p + 1u64
+        }
+        let digits: str = ""
+        while p < text.len() {
+            let b: u8 = text.byte(p)
+            if b < 48u8 || b > 57u8 {
+                break
+            }
+            digits.push_byte(b)
+            p = p + 1u64
+        }
+        if digits.len() > 0u64 {
+            let parsed: i64 = try {
+                std.num.parse_u64(digits.clone())?.to_i64()
+            } catch {
+                std.Malformed { .. } => -1i64,
+                std.Overflow { .. } => -1i64,
+            }
+            if parsed >= 0i64 {
+                code = if neg { -parsed } else { parsed }
+            }
+        }
+        pos = idx + marker.len()
+    }
+    (found, code)
+}
+
+/// Sends SIGKILL to the job's whole process group (`-<pid>`; the
+/// detached child leads its own group/session so pgid == pid).
+/// Best effort: `/bin/kill` via the subprocess seam first, then a
+/// direct leader kill via Process.kill as fallback.
+priv fn jobs.kill_group(pid: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if pid == 0u64 {
+        return
+    }
+    let argv: Vec<str> = Vec.new()
+    argv.push("/bin/kill".clone())
+    argv.push("-9".clone())
+    argv.push("--".clone())
+    argv.push("-${pid}")
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "".clone(), 5000u64)
+    if r.error.len() > 0u64 || r.exit_code != 0i64 {
+        try {
+            std.sys.Process.kill(pid, 9i32)?
+        } catch {
+            std.os.Errno { .. } => (),
+        }
+    }
+}
+
+/// Bounded wait until the leader no longer reads alive (zombie counts
+/// as gone). ~2s worst case in 10ms slices.
+priv fn jobs.wait_dead(info: jobs.JobInfo) needs { std.sys.Fs, std.sys.Clock } {
+    let turn: u64 = 0u64
+    while turn < 200u64 {
+        if !jobs.pid_alive(info.clone()) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+        turn = turn + 1u64
+    }
+}
+
+/// Derives current status from meta + /proc + status.txt, persisting
+/// terminal transitions (and applying the timeout kill). Pure aside
+/// from those writes and the kill.
+priv fn jobs.refresh(root_canon: str, mut info: jobs.JobInfo) -> jobs.JobInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if jobs.is_terminal(info.status.clone()) {
+        info.output_tail = jobs.read_tail(root_canon.clone(), info.id.clone())
+        return info.clone()
+    }
+    if jobs.pid_alive(info.clone()) {
+        let now: u64 = jobs.now_ms()
+        if info.timeout_ms > 0u64 && info.started_ms > 0u64 && now > info.started_ms && now - info.started_ms > info.timeout_ms {
+            jobs.kill_group(info.pid)
+            jobs.wait_dead(info.clone())
+            info.status = "timeout".clone()
+            info.exit_code = Option.None
+            info.ended_ms = jobs.now_ms()
+            jobs.write_meta(root_canon.clone(), info.id.clone(), info.clone())
+        }
+        info.output_tail = jobs.read_tail(root_canon.clone(), info.id.clone())
+        return info.clone()
+    }
+    // Dead leader: the wrapper marker decides completed/failed.
+    let status_path: str = std.path.join(jobs.job_dir(root_canon.clone(), info.id.clone()), "status.txt".clone())
+    let status_text: str = match jobs.try_read_text(status_path.clone()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    let (found, code): (bool, i64) = jobs.parse_marker(status_text.clone())
+    if found && code >= 0i64 {
+        info.status = if code == 0i64 { "completed".clone() } else { "failed".clone() }
+        info.exit_code = Option.Some { value: code }
+    } else if found {
+        info.status = "failed".clone()
+        info.exit_code = Option.None
+    } else {
+        info.status = "failed".clone()
+        info.exit_code = Option.None
+    }
+    info.ended_ms = jobs.now_ms()
+    jobs.write_meta(root_canon.clone(), info.id.clone(), info.clone())
+    info.output_tail = jobs.read_tail(root_canon.clone(), info.id.clone())
+    info.clone()
+}
+
+/// Starts `command` detached in `workdir` (empty = root; otherwise it
+/// must resolve inside root) with output appended to output.log.
+/// `timeout_ms` is clamped like the bash tool (0 = 120s default) and
+/// enforced lazily by poll/list. The returned JobInfo is the running
+/// snapshot (status "running", pid set, empty tail).
+pub fn jobs.start_bash(root: str, command: str, description: str, timeout_ms: u64, workdir: str) -> Result<jobs.JobInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if command.trim().len() == 0u64 {
+        return Result.Err("Error: command is required")
+    }
+    let root_canon: str = match jobs.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let resolved_wd: str = if workdir.trim().len() == 0u64 {
+        root_canon.clone()
+    } else {
+        match tools.resolve_rooted(root_canon.clone(), workdir.clone()) {
+            .Err(message) => return Result.Err(message),
+            .Ok(p) => p,
+        }
+    }
+    let wd_stat: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_wd.clone())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err("Error: workdir ${workdir} does not exist"),
+    }
+    if !(wd_stat.kind is std.sys.FileKind.Dir) {
+        return Result.Err("Error: workdir ${workdir} is not a directory")
+    }
+    let limit_ms: u64 = tools.clamp_timeout_ms(timeout_ms)
+    let raw_id: str = try {
+        session.new_session_id()?
+    } catch {
+        std.os.Errno { .. } => return Result.Err("Error: cannot generate job id"),
+    }
+    let id: str = "job-${raw_id}"
+    let base: str = jobs.jobs_base(root_canon.clone())
+    if !jobs.ensure_dir(std.path.join(root_canon.clone(), ".dsh-blood".clone())) || !jobs.ensure_dir(base.clone()) {
+        return Result.Err("Error: cannot create jobs directory under ${root_canon}")
+    }
+    let dir: str = std.path.join(base.clone(), id.clone())
+    if !jobs.ensure_dir(dir.clone()) {
+        return Result.Err("Error: cannot create job directory ${dir}")
+    }
+    let run_path: str = std.path.join(dir.clone(), "run.sh".clone())
+    let wrapper_path: str = std.path.join(dir.clone(), "wrapper.sh".clone())
+    let output_path: str = std.path.join(dir.clone(), "output.log".clone())
+    let status_path: str = std.path.join(dir.clone(), "status.txt".clone())
+    let started_ms: u64 = jobs.now_ms()
+    let info: jobs.JobInfo = jobs.JobInfo {
+        id: id.clone(),
+        kind: "bash".clone(),
+        command: command.clone(),
+        description: description.clone(),
+        pid: 0u64,
+        started_ms,
+        timeout_ms: limit_ms,
+        status: "running".clone(),
+        exit_code: Option.None,
+        output_tail: "".clone(),
+        ended_ms: 0u64,
+        workdir: resolved_wd.clone(),
+        proc_starttime: "".clone(),
+    }
+    // run.sh holds the user command verbatim; wrapper.sh runs it and
+    // records the exit code in status.txt. Paths inside wrapper.sh
+    // are single-quoted (the job dir is under the root, but a root
+    // path may itself contain spaces or quotes).
+    let run_text: str = command.clone()
+    if !run_text.ends_with("\n") {
+        run_text.push("\n")
+    }
+    let wrapper_text: str = "bash -- ${jobs.shell_quote(run_path.clone())}\n"
+    wrapper_text.push("echo \"__DSH_BLOOD_DONE__:$?\" >> ${jobs.shell_quote(status_path.clone())}\n")
+    let wrote_run: bool = try {
+        std.sys.Fs.write(run_path.clone(), std.bytes.of_str(run_text.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let wrote_wrap: bool = try {
+        std.sys.Fs.write(wrapper_path.clone(), std.bytes.of_str(wrapper_text.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote_run || !wrote_wrap {
+        match try std.sys.Fs.remove_tree(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        return Result.Err("Error: cannot write job scripts for ${id}")
+    }
+    // Empty output.log up front so tail reads see the file from t=0
+    // (the spawn layer opens it in append mode).
+    try {
+        std.sys.Fs.write(output_path.clone(), std.bytes.of_str("".clone()))?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    // Meta first (pid 0), then spawn, then rewrite with the real pid:
+    // a poll landing in between observes a running job with pid 0,
+    // never a missing one.
+    jobs.write_meta(root_canon.clone(), id.clone(), info.clone())
+    let cmd: std.sys.Command = std.sys.command("/bin/bash")
+    std.sys.arg(mut cmd, "--norc")
+    std.sys.arg(mut cmd, wrapper_path.clone())
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    std.sys.in_dir(mut cmd, resolved_wd.clone())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: output_path.clone(), append: true },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(_) => {
+            match try std.sys.Fs.remove_tree(dir.clone()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            return Result.Err("Error: cannot spawn background job")
+        },
+    }
+    let pid_u32: u32 = match std.sys.IoChild.detach(move child) {
+        .Ok(p) => p,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c2, error: _e } = e
+            std.sys.IoChild.abort(move c2)
+            match try std.sys.Fs.remove_tree(dir.clone()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            return Result.Err("Error: cannot detach background job")
+        },
+    }
+    if pid_u32 == 0u32 {
+        match try std.sys.Fs.remove_tree(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        return Result.Err("Error: cannot spawn background job (no pid)")
+    }
+    info.pid = pid_u32.to_u64()
+    let (_readable, starttime, _zombie): (bool, str, bool) = jobs.proc_info(info.pid)
+    info.proc_starttime = starttime.clone()
+    jobs.write_meta(root_canon.clone(), id.clone(), info.clone())
+    Result.Ok(info)
+}
+
+/// Observes one job: derives/persists its status (enforcing the
+/// timeout) and attaches the output tail. Unknown ids are an error.
+pub fn jobs.poll(root: str, id: str) -> Result<jobs.JobInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let root_canon: str = match jobs.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let info: jobs.JobInfo = match jobs.load_meta(root_canon.clone(), id.clone()) {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let to_refresh: jobs.JobInfo = info.clone()
+    Result.Ok(jobs.refresh(root_canon.clone(), mut to_refresh))
+}
+
+/// All jobs under root, newest first (started_ms desc), capped at
+/// MAX_LIST. A missing jobs directory lists empty. Observing through
+/// list also refreshes each job (timeout enforcement included), but
+/// tails are left empty here to keep listing cheap; poll fills them.
+pub fn jobs.list(root: str) -> Vec<jobs.JobInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let root_canon: str = match jobs.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return Vec.new(),
+    }
+    let base: str = jobs.jobs_base(root_canon.clone())
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(base.clone()) {
+        .Ok(e) => e,
+        .Err(_) => return Vec.new(),
+    }
+    let out: Vec<jobs.JobInfo> = Vec.new()
+    for entry in entries.clone() {
+        if entry.kind is std.sys.FileKind.Dir {
+            match jobs.load_meta(root_canon.clone(), entry.name.clone()) {
+                .Ok(info) => {
+                    let to_refresh: jobs.JobInfo = info.clone()
+                    let refreshed: jobs.JobInfo = jobs.refresh(root_canon.clone(), mut to_refresh)
+                    refreshed.output_tail = "".clone()
+                    out.push(refreshed.clone())
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+    // Bubble sort newest-first via Vec.swap (no Ord on JobInfo).
+    let n: u64 = out.len()
+    if n > 1u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let j: u64 = 0u64
+            while j + 1u64 + i < n {
+                let a: jobs.JobInfo = out.get_cloned(j) ?? jobs.JobInfo {}
+                let b: jobs.JobInfo = out.get_cloned(j + 1u64) ?? jobs.JobInfo {}
+                if a.started_ms < b.started_ms {
+                    out.swap(j, j + 1u64)
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    let cap: u64 = if out.len() > jobs.MAX_LIST { jobs.MAX_LIST } else { out.len() }
+    let capped: Vec<jobs.JobInfo> = Vec.new()
+    for k in 0u64..cap {
+        capped.push(out.get_cloned(k) ?? jobs.JobInfo {})
+    }
+    capped
+}
+
+/// Kills a running job's process group and records status `killed`.
+/// Killing an already-terminal job is a no-op that returns its
+/// current info; unknown ids are an error.
+pub fn jobs.kill(root: str, id: str) -> Result<jobs.JobInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let root_canon: str = match jobs.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let info: jobs.JobInfo = match jobs.load_meta(root_canon.clone(), id.clone()) {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    if jobs.is_terminal(info.status.clone()) {
+        info.output_tail = jobs.read_tail(root_canon.clone(), info.id.clone())
+        return Result.Ok(info)
+    }
+    if !jobs.pid_alive(info.clone()) {
+        // Already exited on its own; let the marker decide.
+        let to_refresh: jobs.JobInfo = info.clone()
+        return Result.Ok(jobs.refresh(root_canon.clone(), mut to_refresh))
+    }
+    // Mark killed BEFORE signaling so a racing poll cannot overwrite
+    // the outcome from a late marker (the wrapper dies with the
+    // group, so no marker should appear at all).
+    info.status = "killed".clone()
+    info.exit_code = Option.None
+    info.ended_ms = jobs.now_ms()
+    jobs.write_meta(root_canon.clone(), info.id.clone(), info.clone())
+    jobs.kill_group(info.pid)
+    jobs.wait_dead(info.clone())
+    info.output_tail = jobs.read_tail(root_canon.clone(), info.id.clone())
+    Result.Ok(info)
+}
+
+/// Age in ms for renders: running jobs age against now, terminal
+/// jobs against their end time.
+priv fn jobs.age_ms(info: jobs.JobInfo) -> u64 needs { std.sys.Clock } {
+    let end: u64 = if info.ended_ms > 0u64 { info.ended_ms } else { jobs.now_ms() }
+    if end > info.started_ms { end - info.started_ms } else { 0u64 }
+}
+
+priv fn jobs.exit_suffix(info: jobs.JobInfo) -> str {
+    match info.exit_code.clone() {
+        .Some(code) => " (exit ${code})",
+        .None => "".clone(),
+    }
+}
+
+priv fn jobs.render_poll(info: jobs.JobInfo) -> str needs { std.sys.Clock } {
+    let out: str = "job ${info.id}: ${info.status}${jobs.exit_suffix(info.clone())} (pid ${info.pid}, started_ms ${info.started_ms}, ended_ms ${info.ended_ms}, age_ms ${jobs.age_ms(info.clone())})\n"
+    if info.output_tail.len() > 0u64 {
+        out.push(info.output_tail.clone())
+        if !info.output_tail.ends_with("\n") {
+            out.push("\n")
+        }
+    } else {
+        out.push("(no output yet)\n")
+    }
+    out
+}
+
+priv fn jobs.job_id_field(v: std.json.Value) -> Result<str, str> {
+    let id: str = jobs.jstr(v.clone(), "job_id")
+    if id.len() > 0u64 {
+        return Result.Ok(id)
+    }
+    // `id` alias accepted for callers that mirror other tools.
+    let alias: str = jobs.jstr(v.clone(), "id")
+    if alias.len() > 0u64 {
+        return Result.Ok(alias)
+    }
+    match jobs.jget(v.clone(), "job_id") {
+        .Some(_) => Result.Err("Error: tool arguments: field 'job_id' must be a non-empty string"),
+        .None => match jobs.jget(v.clone(), "id") {
+            .Some(_) => Result.Err("Error: tool arguments: field 'job_id' must be a non-empty string"),
+            .None => Result.Err("Error: tool arguments: missing required field 'job_id'"),
+        },
+    }
+}
+
+priv fn jobs.parse_object(arguments: str, tool: str) -> Result<std.json.Value, str> {
+    let v: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+    match v.clone() {
+        .Object { .. } => Result.Ok(v),
+        _ => Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+}
+
+/// Dispatch entry for job_start: parses `{"command":..., "description":...,
+/// "timeoutMs"?, "workdir"?}` and starts the job under `root`.
+pub fn jobs.run_start_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let v: std.json.Value = match jobs.parse_object(args_json.clone(), "job_start") {
+        .Ok(x) => x,
+        .Err(message) => return jobs.err_outcome(message),
+    }
+    let command: str = match jobs.jget(v.clone(), "command") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return jobs.err_outcome("Error: tool arguments: field 'command' must be a string"),
+        .None => return jobs.err_outcome("Error: tool arguments: missing required field 'command'"),
+    }
+    if command.trim().len() == 0u64 {
+        return jobs.err_outcome("Error: tool arguments: field 'command' must be non-empty")
+    }
+    let description: str = match jobs.jget(v.clone(), "description") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return jobs.err_outcome("Error: tool arguments: field 'description' must be a string"),
+        .None => return jobs.err_outcome("Error: tool arguments: missing required field 'description'"),
+    }
+    if description.trim().len() == 0u64 {
+        return jobs.err_outcome("Error: tool arguments: field 'description' must be non-empty")
+    }
+    let timeout_ms: u64 = match jobs.jget(v.clone(), "timeoutMs") {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => return jobs.err_outcome("Error: tool arguments: field 'timeoutMs' must be a non-negative integer"),
+            std.Overflow { .. } => return jobs.err_outcome("Error: tool arguments: field 'timeoutMs' must be a non-negative integer"),
+        },
+        .Some(_) => return jobs.err_outcome("Error: tool arguments: field 'timeoutMs' must be a number"),
+        .None => 0u64,
+    }
+    let workdir: str = match jobs.jget(v.clone(), "workdir") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return jobs.err_outcome("Error: tool arguments: field 'workdir' must be a string"),
+        .None => "".clone(),
+    }
+    match jobs.start_bash(root.clone(), command.clone(), description.clone(), timeout_ms, workdir.clone()) {
+        .Err(message) => jobs.err_outcome(message),
+        .Ok(info) => tools.Outcome {
+            text: "job ${info.id} started (pid ${info.pid})",
+            is_error: false,
+        },
+    }
+}
+
+/// Dispatch entry for job_poll: parses `{"job_id": "..."}` (`id` alias
+/// accepted) and renders status plus the output tail.
+pub fn jobs.run_poll_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let v: std.json.Value = match jobs.parse_object(args_json.clone(), "job_poll") {
+        .Ok(x) => x,
+        .Err(message) => return jobs.err_outcome(message),
+    }
+    let id: str = match jobs.job_id_field(v.clone()) {
+        .Ok(x) => x,
+        .Err(message) => return jobs.err_outcome(message),
+    }
+    match jobs.poll(root.clone(), id.clone()) {
+        .Err(message) => jobs.err_outcome(message),
+        .Ok(info) => tools.Outcome { text: jobs.render_poll(info.clone()), is_error: false },
+    }
+}
+
+/// Dispatch entry for job_list: renders one `id status age_ms command`
+/// line per job, newest first. Arguments are ignored ({} expected).
+pub fn jobs.run_list_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let root_canon: str = match jobs.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return jobs.err_outcome(message),
+    }
+    let list: Vec<jobs.JobInfo> = jobs.list(root_canon.clone())
+    if list.len() == 0u64 {
+        return tools.Outcome { text: "(no jobs)\n".clone(), is_error: false }
+    }
+    let out: str = ""
+    for info in list.clone() {
+        let shown_command: str = if info.command.len() > 60u64 { info.command[0u64..60u64].clone() } else { info.command.clone() }
+        out.push("${info.id} ${info.status} ${jobs.age_ms(info.clone())}ms ${shown_command}\n")
+    }
+    tools.Outcome { text: out, is_error: false }
+}
+
+/// Dispatch entry for job_kill: parses `{"job_id": "..."}` and kills
+/// the job's process group.
+pub fn jobs.run_kill_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let v: std.json.Value = match jobs.parse_object(args_json.clone(), "job_kill") {
+        .Ok(x) => x,
+        .Err(message) => return jobs.err_outcome(message),
+    }
+    let id: str = match jobs.job_id_field(v.clone()) {
+        .Ok(x) => x,
+        .Err(message) => return jobs.err_outcome(message),
+    }
+    match jobs.kill(root.clone(), id.clone()) {
+        .Err(message) => jobs.err_outcome(message),
+        .Ok(info) => {
+            let text: str = if info.status == "killed" {
+                "job ${info.id} killed"
+            } else {
+                "job ${info.id} already ${info.status}"
+            }
+            tools.Outcome { text, is_error: false }
+        },
+    }
+}
+
+/// Model-visible spec for job_start. NOT registered in tools.specs
+/// yet: registration and dispatch wiring are the CTO's step.
+pub fn jobs.start_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "job_start",
+        description: "Start a shell command in the background and return immediately with its job id. Output is captured to a per-job log; use job_poll to check status and read output, job_kill to stop it. A job past its timeoutMs (default 120s, enforced when polled or listed) is killed and reported as timeout.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"command\",\"description\"]}",
+    }
+}
+
+/// Model-visible spec for job_poll (see start_spec note).
+pub fn jobs.poll_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "job_poll",
+        description: "Check a background job started by job_start: reports running/completed/failed/killed/timeout, the exit code when finished, and the tail of its captured output. Polling past the job timeout kills it and reports timeout.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"job_id\":{\"type\":\"string\"}},\"required\":[\"job_id\"]}",
+    }
+}
+
+/// Model-visible spec for job_list (see start_spec note).
+pub fn jobs.list_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "job_list",
+        description: "List background jobs newest first: job id, status, age and command. Capped at 50 jobs.",
+        parameters: "{\"type\":\"object\",\"properties\":{}}",
+    }
+}
+
+/// Model-visible spec for job_kill (see start_spec note).
+pub fn jobs.kill_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "job_kill",
+        description: "Kill a running background job (whole process group) and report it as killed. Killing an already finished job reports its existing status.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"job_id\":{\"type\":\"string\"}},\"required\":[\"job_id\"]}",
+    }
+}
+
+/// All four job specs in registration order (start, poll, list, kill).
+pub fn jobs.specs() -> Vec<wire.ToolSpec> {
+    let out: Vec<wire.ToolSpec> = Vec.new()
+    out.push(jobs.start_spec())
+    out.push(jobs.poll_spec())
+    out.push(jobs.list_spec())
+    out.push(jobs.kill_spec())
+    out
+}
+
+// --- tests -------------------------------------------------------------------
+
+priv fn jobs.test_pid_gone(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0u64 {
+        return true
+    }
+    match jobs.try_read_text("/proc/${pid}/stat".clone()) {
+        .Some(text) => text.contains(") Z"),
+        .None => true,
+    }
+}
+
+priv fn jobs.test_wait_pid_gone(pid: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let turn: u64 = 0u64
+    while turn < 500u64 {
+        if jobs.test_pid_gone(pid) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+        turn = turn + 1u64
+    }
+}
+
+/// Polls until terminal (or the deadline passes) and returns the last
+/// observed info. Sleep-based, like the other process tests.
+priv fn jobs.test_wait_terminal(root: str, id: str) -> jobs.JobInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let last: jobs.JobInfo = jobs.JobInfo {}
+    let turn: u64 = 0u64
+    while turn < 500u64 {
+        match jobs.poll(root.clone(), id.clone()) {
+            .Ok(info) => {
+                last = info.clone()
+                if jobs.is_terminal(info.status.clone()) {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
+        turn = turn + 1u64
+    }
+    last
+}
+
+test "jobs echo completes with exit code and output tail" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-echo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let started: jobs.JobInfo = match jobs.start_bash(root.clone(), "echo hello-blood".clone(), "say hello".clone(), 5000u64, "".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        assert started.pid > 0u64
+        assert started.status == "running"
+        let done: jobs.JobInfo = jobs.test_wait_terminal(root.clone(), started.id.clone())
+        assert done.status == "completed"
+        match done.exit_code.clone() {
+            .Some(code) => assert code == 0i64,
+            .None => assert false,
+        }
+        assert done.output_tail.contains("hello-blood")
+        assert done.ended_ms >= done.started_ms
+        // Persisted: a fresh poll still reads completed from disk.
+        let again: jobs.JobInfo = match jobs.poll(root.clone(), started.id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        assert again.status == "completed"
+        assert jobs.valid_id(started.id.clone())
+    }
+}
+
+test "jobs nonzero exit is failed with parsed exit code" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let started: jobs.JobInfo = match jobs.start_bash(root.clone(), "echo oops-line; exit 3".clone(), "fail".clone(), 5000u64, "".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        let done: jobs.JobInfo = jobs.test_wait_terminal(root.clone(), started.id.clone())
+        assert done.status == "failed"
+        match done.exit_code.clone() {
+            .Some(code) => assert code == 3i64,
+            .None => assert false,
+        }
+        assert done.output_tail.contains("oops-line")
+    }
+}
+
+test "jobs sleep polls running then kill reports killed and pid gone" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-kill")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let started: jobs.JobInfo = match jobs.start_bash(root.clone(), "sleep 30".clone(), "long sleep".clone(), 60000u64, "".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        let running: jobs.JobInfo = match jobs.poll(root.clone(), started.id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        assert running.status == "running"
+        let killed: jobs.JobInfo = match jobs.kill(root.clone(), started.id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        assert killed.status == "killed"
+        jobs.test_wait_pid_gone(started.pid)
+        assert jobs.test_pid_gone(started.pid)
+        // Killed persists and re-killing is a no-op success.
+        let again: jobs.JobInfo = match jobs.kill(root.clone(), started.id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        assert again.status == "killed"
+        let polled: jobs.JobInfo = match jobs.poll(root.clone(), started.id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        assert polled.status == "killed"
+    }
+}
+
+test "jobs timeout kills the process and reports timeout" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-timeout")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let started: jobs.JobInfo = match jobs.start_bash(root.clone(), "sleep 30".clone(), "too long".clone(), 300u64, "".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        let done: jobs.JobInfo = jobs.test_wait_terminal(root.clone(), started.id.clone())
+        assert done.status == "timeout"
+        match done.exit_code.clone() {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        jobs.test_wait_pid_gone(started.pid)
+        assert jobs.test_pid_gone(started.pid)
+    }
+}
+
+test "jobs list is newest first and unknown ids error by name" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-list")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let first: jobs.JobInfo = match jobs.start_bash(root.clone(), "echo first-job".clone(), "first".clone(), 5000u64, "".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        std.sys.Clock.sleep(std.time.nanos(30_000_000u64))
+        let second: jobs.JobInfo = match jobs.start_bash(root.clone(), "sleep 30".clone(), "second".clone(), 60000u64, "".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        let listed: Vec<jobs.JobInfo> = jobs.list(root.clone())
+        assert listed.len() == 2u64
+        let head: jobs.JobInfo = listed.get_cloned(0u64) ?? jobs.JobInfo {}
+        let tail: jobs.JobInfo = listed.get_cloned(1u64) ?? jobs.JobInfo {}
+        assert head.id == second.id.clone()
+        assert tail.id == first.id.clone()
+        assert head.started_ms >= tail.started_ms
+        // Clean up the sleeper before the tempdir goes away.
+        match jobs.kill(root.clone(), second.id.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        // Unknown and hostile ids are named errors, never escapes.
+        match jobs.poll(root.clone(), "job-nope-123".clone()) {
+            .Ok(_) => assert false,
+            .Err(message) => assert message.contains("unknown job"),
+        }
+        match jobs.kill(root.clone(), "../escape".clone()) {
+            .Ok(_) => assert false,
+            .Err(message) => assert message.contains("unknown job"),
+        }
+        match jobs.poll(root.clone(), "".clone()) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}
+
+test "jobs rejects empty command and workdir escapes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-confine")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        match jobs.start_bash(root.clone(), "".clone(), "empty".clone(), 5000u64, "".clone()) {
+            .Ok(_) => assert false,
+            .Err(message) => assert message.contains("command is required"),
+        }
+        match jobs.start_bash(root.clone(), "pwd".clone(), "escape".clone(), 5000u64, "../".clone()) {
+            .Ok(_) => assert false,
+            .Err(message) => assert message.contains("escapes workspace root"),
+        }
+        match jobs.start_bash(root.clone(), "pwd".clone(), "abs escape".clone(), 5000u64, "/etc".clone()) {
+            .Ok(_) => assert false,
+            .Err(message) => assert message.contains("escapes workspace root"),
+        }
+        // In-root subdir workdir works and lands in that directory.
+        let started: jobs.JobInfo = match jobs.start_bash(root.clone(), "basename $$PWD".clone(), "cwd".clone(), 5000u64, "sub".clone()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        let done: jobs.JobInfo = jobs.test_wait_terminal(root.clone(), started.id.clone())
+        assert done.status == "completed"
+        assert done.output_tail.contains("sub")
+    }
+}
+
+test "jobs run_arguments renders and specs have the tools shape" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-args")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let bad: tools.Outcome = jobs.run_start_arguments("{\"description\":\"no command\"}".clone(), root.clone())
+        assert bad.is_error
+        assert bad.text.contains("missing required field 'command'")
+        let out: tools.Outcome = jobs.run_start_arguments("{\"command\":\"echo via-args\",\"description\":\"args job\"}".clone(), root.clone())
+        assert !out.is_error
+        assert out.text.contains("started (pid ")
+        // Extract the id between "job " and " started".
+        let idx: u64 = match try out.text.find("job ".clone()) {
+            .Ok(i) => i,
+            .Err(_) => return,
+        }
+        let rest: str = out.text[(idx + 4u64)..out.text.len()].clone()
+        let end: u64 = match try rest.find(" started".clone()) {
+            .Ok(i) => i,
+            .Err(_) => return,
+        }
+        let id: str = rest[0u64..end].clone()
+        assert id.starts_with("job-")
+        // Poll through the tool entry until the echo lands.
+        let last_text: str = "".clone()
+        let turn: u64 = 0u64
+        while turn < 500u64 {
+            let p: tools.Outcome = jobs.run_poll_arguments("{\"job_id\":\"${id}\"}".clone(), root.clone())
+            assert !p.is_error
+            last_text = p.text.clone()
+            if p.text.contains("completed") {
+                break
+            }
+            std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
+            turn = turn + 1u64
+        }
+        assert last_text.contains("completed")
+        assert last_text.contains("via-args")
+        let list_out: tools.Outcome = jobs.run_list_arguments("{}".clone(), root.clone())
+        assert !list_out.is_error
+        assert list_out.text.contains("${id} ")
+        assert list_out.text.contains("echo via-args")
+        let kill_done: tools.Outcome = jobs.run_kill_arguments("{\"job_id\":\"${id}\"}".clone(), root.clone())
+        assert !kill_done.is_error
+        assert kill_done.text.contains("already completed")
+        let kill_unknown: tools.Outcome = jobs.run_kill_arguments("{\"job_id\":\"job-nope\"}".clone(), root.clone())
+        assert kill_unknown.is_error
+        assert kill_unknown.text.contains("unknown job")
+        let bad_poll: tools.Outcome = jobs.run_poll_arguments("{}".clone(), root.clone())
+        assert bad_poll.is_error
+        assert bad_poll.text.contains("missing required field 'job_id'")
+        // Specs: names and required fields for CTO registration.
+        let specs: Vec<wire.ToolSpec> = jobs.specs()
+        assert specs.len() == 4u64
+        assert jobs.start_spec().name == "job_start"
+        assert jobs.start_spec().parameters.contains("\"command\"")
+        assert jobs.start_spec().parameters.contains("\"timeoutMs\"")
+        assert jobs.poll_spec().name == "job_poll"
+        assert jobs.poll_spec().parameters.contains("\"job_id\"")
+        assert jobs.list_spec().name == "job_list"
+        assert jobs.kill_spec().name == "job_kill"
+        assert jobs.kill_spec().parameters.contains("\"job_id\"")
+    }
+}

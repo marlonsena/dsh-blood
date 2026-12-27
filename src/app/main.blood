@@ -189,7 +189,7 @@ priv fn run_mapped(
     root: str,
     session_id: str,
     prompt: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } fails { deepseek.ProviderError } {
     let pol: agent.ApprovalPolicy = match app.PRINT_POLICY_MODE.clone() {
         "allow_all" => agent.allow_all_policy(),
         other => agent.reject_all_policy("print policy mode '${other}' is not allow-all; denied by default"),

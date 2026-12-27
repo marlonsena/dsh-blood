@@ -1,0 +1,1281 @@
+/// `acp_client` (phase 3): ACP CLIENT driver that spawns and drives one
+/// external ACP agent child process over NDJSON stdin/stdout, mirroring
+/// the upstream DSH client (`packages/subagent/subagent-acp/src/run.ts`)
+/// and the wire shapes of our own server (`src/app/acp.blood`).
+///
+/// Wire protocol driven here (protocolVersion 1):
+/// - `initialize {protocolVersion:1, clientCapabilities:{}}` request,
+///   await the matching-id response (also reads
+///   `agentCapabilities.sessionCapabilities.close` into `can_close`).
+/// - `session/new {cwd, mcpServers:[]}` request, await `result.sessionId`.
+/// - `session/prompt {sessionId, prompt:[{type:"text",text}]}` request;
+///   collect `session/update` notifications until the response carrying
+///   the same id arrives (`result.stopReason`).
+/// - `session/cancel {sessionId}` notification (cooperative cancel).
+/// - `session/close {sessionId}` request, best-effort, only when the
+///   child advertised the close capability at initialize time.
+/// - The child may send `session/request_permission` requests at any
+///   time (typically mid-prompt). The answer is
+///   `{result:{outcome:{outcome:"selected",optionId:<allow option>}}}`
+///   or `{result:{outcome:{outcome:"cancelled"}}}`.
+///
+/// Permission decisions are DATA, not callbacks: Blood fn values cannot
+/// touch ambient services (phase 4 learning), so the driver exposes a
+/// pull/step model. `next_event` returns one tagged `Event`; the caller
+/// decides and answers with `respond_permission`. For the blocking
+/// `prompt` loop, permission requests encountered mid-prompt are
+/// auto-answered from the `permission_mode` field on the client struct
+/// ("allow_once" selects the first allow_once/allow_always option,
+/// anything else, including the default "reject_once", cancels). The
+/// effective decision is recorded in `PromptOutcome.decisions`.
+///
+/// Ownership/threading contract for the future task-tool wiring (CTO):
+/// `AcpClient` is linear (it holds the `IoChild`), exactly like
+/// `bash_persistent.Session`. Every operation takes the client by
+/// `move` and returns the replacement client; the caller threads it:
+///   start(argv, cwd) -> Result<AcpClient, str>
+///   initialize(move c, cwd) -> (Result<session_id, str>, AcpClient)
+///   optionally set `c.permission_mode = "allow_once"` before prompting
+///   prompt(move c, text) -> (PromptOutcome, AcpClient)   // blocking
+///   // or the pull model:
+///   send_prompt(move c, text) -> (prompt_id, AcpClient)
+///   next_event(move c) -> (Event, AcpClient)             // step loop
+///   respond_permission(move c, id_token, allow_option_id, allow)
+///   cancel(move c) -> (bool, AcpClient)
+///   close(move c) -> ()                                  // exactly once
+/// `close` must be called exactly once per started client, on every
+/// path (including after errors): it owns the teardown ladder below
+/// and reaps the child. A dead client (`dead == true`, e.g. after a
+/// transport error) still holds the child handle until `close`.
+///
+/// Spawn: argv vector + cwd + the subprocess seam's deny-list scrubbed
+/// child env (`subprocess.scrubbed_child_env`), own process group,
+/// stdin/stdout pipes, stderr captured and drained-and-discarded (so a
+/// chatty child never deadlocks on a full stderr pipe; diagnostics on
+/// stderr are lost by design, mirroring "only ACP output counts").
+///
+/// Teardown ladder (`close`), mirroring upstream `disposeAcpChild`:
+/// best-effort `session/close` (when advertised), then stdin EOF with a
+/// 6s grace for the child to flush and exit on its own, then
+/// `IoChild.abort()` on the whole process group, which owns the
+/// SIGTERM-to-SIGKILL escalation (upstream `disposeGraceMs`, default
+/// 3s, maps to that internal grace).
+///
+/// Pure framing (`parse_line`, `encode_*`, `collect_prompt_lines` over
+/// a `Vec<str>` of canned lines) is fully unit-tested below; the live
+/// loops share the same encoder/decision helpers.
+namespace acp_client
+
+/// ACP protocol version sent in `initialize`.
+pub const acp_client.PROTOCOL_VERSION: u64 = 1u64;
+
+/// EOF grace on teardown: after stdin closes, the child gets this long
+/// to quit cooperatively before the process group is aborted
+/// (upstream `DEFAULT_DISPOSE_EOF_GRACE_MS`).
+pub const acp_client.EOF_GRACE_MS: u64 = 6000u64;
+
+/// Per-line read budget for `next_event` (and the loops built on it):
+/// how long to wait for one complete NDJSON line from the child before
+/// declaring a transport timeout. Generous because a real agent may
+/// think for minutes between updates.
+pub const acp_client.READ_TIMEOUT_MS: u64 = 300000u64;
+
+/// One parsed NDJSON line from the child (pure framing output).
+/// `kind` is "response" (result, no method), "rpc_error" (error, no
+/// method), "notification" (method, no id), "request" (method + id),
+/// or "malformed" (not JSON / no recognizable shape). `id_token` is
+/// the raw JSON token for the id (`42` or `"perm-1"`), kept verbatim
+/// so responses echo it byte-for-byte, exactly like the server side.
+pub struct acp_client.Frame {
+    pub kind: str = "",
+    pub id_token: str = "",
+    pub method: str = "",
+    pub session_id: str = "",
+    pub update_kind: str = "",
+    pub text: str = "",
+    pub stop_reason: str = "",
+    pub error_message: str = "",
+    pub result_session_id: str = "",
+    pub can_close: bool = false,
+    pub tool_title: str = "",
+    pub tool_kind: str = "",
+    pub allow_option_id: str = "",
+    pub reject_option_id: str = "",
+    pub raw: str = "",
+}
+
+/// One step event handed to the caller by `next_event` (pull model).
+/// `kind` is "update" (session/update notification), "permission_request"
+/// (child asks to run a tool), "response" (result for a request we
+/// sent), "notification" (any other notification), "done" (stdout EOF
+/// with a clean child exit), or "error". For errors, `fatal` marks
+/// transport-level failures (EOF, timeout, infra): the client is dead
+/// and only `close` remains. Non-fatal errors (one malformed line, one
+/// unsupported child request) leave the client usable.
+pub struct acp_client.Event {
+    pub kind: str = "",
+    pub fatal: bool = false,
+    pub id_token: str = "",
+    pub method: str = "",
+    pub session_id: str = "",
+    pub update_kind: str = "",
+    pub text: str = "",
+    pub stop_reason: str = "",
+    pub error: str = "",
+    pub result_session_id: str = "",
+    pub can_close: bool = false,
+    pub tool_title: str = "",
+    pub tool_kind: str = "",
+    pub allow_option_id: str = "",
+    pub reject_option_id: str = "",
+    pub raw: str = "",
+}
+
+/// Result of one blocking `prompt` run (or of the pure collector).
+/// `text` is the concatenation of every `agent_message_chunk` text;
+/// `updates` keeps the raw update lines; `permission_requests` keeps
+/// the raw id tokens of permission requests seen; `decisions` records
+/// the effective auto-answer per request ("allow_once" or
+/// "reject_once"). `error` is "" exactly when a well-formed terminal
+/// response with a stopReason arrived.
+pub struct acp_client.PromptOutcome {
+    pub text: str = "",
+    pub updates: Vec<str> = Vec.new(),
+    pub stop_reason: str = "",
+    pub error: str = "",
+    pub permission_requests: Vec<str> = Vec.new(),
+    pub decisions: Vec<str> = Vec.new(),
+}
+
+/// Live ACP child session. Linear: `child` must be consumed exactly
+/// once, by `close`. `buf` holds stdout bytes not yet split into a
+/// complete line. `permission_mode` is settable by the caller before
+/// `prompt` ("allow_once" auto-allows; the default "reject_once"
+/// cancels every request). `can_close` is learned at initialize time
+/// from `agentCapabilities.sessionCapabilities.close`.
+pub struct acp_client.AcpClient {
+    pub child: Option<std.sys.IoChild> = Option.None,
+    pub buf: str = "",
+    pub next_id: u64 = 1u64,
+    pub session_id: str = "",
+    pub dead: bool = true,
+    pub permission_mode: str = "reject_once",
+    pub can_close: bool = false,
+    pub cwd: str = "",
+}
+
+priv fn acp_client.js(s: str) -> str {
+    match try wire.json_string(s) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"",
+    }
+}
+
+priv fn acp_client.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn acp_client.jstr(v: std.json.Value, key: str) -> str {
+    match acp_client.jget(v, key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn acp_client.jhas(v: std.json.Value, key: str) -> bool {
+    match acp_client.jget(v, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Raw JSON token for a request id we allocate (decimal rendering).
+pub fn acp_client.id_token(id: u64) -> str {
+    let out: str = ""
+    out.push_u64(id)
+    out
+}
+
+/// True when `frame` answers the request with numeric id `id`.
+pub fn acp_client.frame_id_matches(frame: acp_client.Frame, id: u64) -> bool {
+    frame.id_token == acp_client.id_token(id)
+}
+
+/// JSON-RPC request line (no trailing newline; the.send path adds it).
+pub fn acp_client.encode_request(id: u64, method: str, params_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push_u64(id)
+    out.push(",\"method\":")
+    out.push(acp_client.js(method.clone()))
+    out.push(",\"params\":")
+    out.push(params_json.clone())
+    out.push("}")
+    out
+}
+
+/// JSON-RPC notification line (no trailing newline).
+pub fn acp_client.encode_notification(method: str, params_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"method\":"
+    out.push(acp_client.js(method.clone()))
+    out.push(",\"params\":")
+    out.push(params_json.clone())
+    out.push("}")
+    out
+}
+
+/// Params for `initialize`: protocol 1, no client capabilities (the
+/// child self-serves; we offer no fs/terminal back-channel).
+pub fn acp_client.encode_initialize_params() -> str {
+    let out: str = "{\"protocolVersion\":"
+    out.push_u64(acp_client.PROTOCOL_VERSION)
+    out.push(",\"clientCapabilities\":{}}")
+    out
+}
+
+/// Params for `session/new`.
+pub fn acp_client.encode_new_session_params(cwd: str) -> str {
+    let out: str = "{\"cwd\":"
+    out.push(acp_client.js(cwd.clone()))
+    out.push(",\"mcpServers\":[]}")
+    out
+}
+
+/// Params for `session/prompt` with a single text block.
+pub fn acp_client.encode_prompt_params(session_id: str, text: str) -> str {
+    let out: str = "{\"sessionId\":"
+    out.push(acp_client.js(session_id.clone()))
+    out.push(",\"prompt\":[{\"type\":\"text\",\"text\":")
+    out.push(acp_client.js(text.clone()))
+    out.push("}]}")
+    out
+}
+
+/// Params for the `session/cancel` notification.
+pub fn acp_client.encode_cancel_params(session_id: str) -> str {
+    let out: str = "{\"sessionId\":"
+    out.push(acp_client.js(session_id.clone()))
+    out.push("}")
+    out
+}
+
+/// Params for the `session/close` request.
+pub fn acp_client.encode_close_params(session_id: str) -> str {
+    acp_client.encode_cancel_params(session_id.clone())
+}
+
+/// Response to a `session/request_permission` request. `allow` with a
+/// non-empty `allow_option_id` selects that option; every other case
+/// answers `cancelled` (the safe outcome upstream uses for reject).
+pub fn acp_client.encode_permission_response(id_token: str, allow: bool, allow_option_id: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_token.clone())
+    out.push(",\"result\":{\"outcome\":")
+    if allow && allow_option_id.len() > 0u64 {
+        out.push("{\"outcome\":\"selected\",\"optionId\":")
+        out.push(acp_client.js(allow_option_id.clone()))
+        out.push("}}")
+    } else {
+        out.push("{\"outcome\":\"cancelled\"}}")
+    }
+    out.push("}")
+    out
+}
+
+/// JSON-RPC error response, for child requests we do not implement.
+pub fn acp_client.encode_error_response(id_token: str, code: i64, message: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_token.clone())
+    out.push(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push(",\"message\":")
+    out.push(acp_client.js(message.clone()))
+    out.push("}}")
+    out
+}
+
+/// Effective auto-answer for a permission request under `mode`:
+/// returns (allow, decision) where decision is the recorded string
+/// "allow_once" or "reject_once". Only an explicit "allow_once" mode
+/// WITH an allow option offered allows; default deny otherwise.
+pub fn acp_client.permission_decision(mode: str, allow_option_id: str) -> (bool, str) {
+    if mode == "allow_once" && allow_option_id.len() > 0u64 {
+        (true, "allow_once".clone())
+    } else {
+        (false, "reject_once".clone())
+    }
+}
+
+/// Raw JSON token for an id value (`42`, `"perm-1"`, `true`), or ""
+/// when the line carries no id at all.
+priv fn acp_client.id_raw(v: std.json.Value) -> str {
+    match acp_client.jget(v, "id") {
+        .Some(.Str { value }) => acp_client.js(value),
+        .Some(.Number { value }) => value.text.clone(),
+        .Some(.Bool { value }) => if value { "true".clone() } else { "false".clone() },
+        .Some(_) => "null".clone(),
+        .None => "".clone(),
+    }
+}
+
+/// First allow/reject option ids from a permission request's
+/// `params.options` list: returns (allow_option_id, reject_option_id),
+/// taking the first option of each kind (allow_once or allow_always
+/// counts as allow, matching upstream).
+priv fn acp_client.option_ids(params: std.json.Value) -> (str, str) {
+    let allow_id: str = ""
+    let reject_id: str = ""
+    match acp_client.jget(params, "options") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let list_val: std.json.Value = .List { items: items.clone() }
+                let item: std.json.Value = match try list_val.at(i) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                let kind: str = acp_client.jstr(item.clone(), "kind")
+                let oid: str = acp_client.jstr(item.clone(), "optionId")
+                if oid.len() > 0u64 && kind == "reject_once" && reject_id.len() == 0u64 {
+                    reject_id = oid.clone()
+                }
+                if oid.len() > 0u64 && (kind == "allow_once" || kind == "allow_always") && allow_id.len() == 0u64 {
+                    allow_id = oid.clone()
+                }
+            }
+        },
+        _ => (),
+    }
+    (allow_id, reject_id)
+}
+
+/// Parses one NDJSON line from the child into a `Frame`. Pure.
+pub fn acp_client.parse_line(line: str) -> acp_client.Frame {
+    let frame: acp_client.Frame = acp_client.Frame { raw: line.clone() }
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .None => {
+            frame.kind = "malformed".clone()
+            frame
+        },
+        .Some(v) => {
+            frame.id_token = acp_client.id_raw(v.clone())
+            frame.method = acp_client.jstr(v.clone(), "method")
+            let has_result: bool = acp_client.jhas(v.clone(), "result")
+            let has_error: bool = acp_client.jhas(v.clone(), "error")
+            let has_id: bool = frame.id_token.len() > 0u64
+            if frame.method.len() > 0u64 {
+                frame.kind = if has_id { "request".clone() } else { "notification".clone() }
+            } else if has_result {
+                frame.kind = "response".clone()
+            } else if has_error {
+                frame.kind = "rpc_error".clone()
+            } else {
+                frame.kind = "malformed".clone()
+                return frame
+            }
+            match acp_client.jget(v.clone(), "params") {
+                .Some(params) => {
+                    frame.session_id = acp_client.jstr(params.clone(), "sessionId")
+                    match acp_client.jget(params.clone(), "update") {
+                        .Some(update) => {
+                            frame.update_kind = acp_client.jstr(update.clone(), "sessionUpdate")
+                            match acp_client.jget(update.clone(), "content") {
+                                .Some(.Str { value }) => frame.text = value.clone(),
+                                .Some(content) => frame.text = acp_client.jstr(content, "text"),
+                                .None => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                    match acp_client.jget(params.clone(), "toolCall") {
+                        .Some(call) => {
+                            frame.tool_title = acp_client.jstr(call.clone(), "title")
+                            frame.tool_kind = acp_client.jstr(call, "kind")
+                        },
+                        .None => (),
+                    }
+                    if frame.method == "session/request_permission" {
+                        let (allow_id, reject_id): (str, str) = acp_client.option_ids(params.clone())
+                        frame.allow_option_id = allow_id.clone()
+                        frame.reject_option_id = reject_id.clone()
+                    }
+                },
+                .None => (),
+            }
+            match acp_client.jget(v.clone(), "result") {
+                .Some(result) => {
+                    frame.stop_reason = acp_client.jstr(result.clone(), "stopReason")
+                    frame.result_session_id = acp_client.jstr(result.clone(), "sessionId")
+                    match acp_client.jget(result.clone(), "agentCapabilities") {
+                        .Some(caps) => {
+                            match acp_client.jget(caps, "sessionCapabilities") {
+                                .Some(sc) => frame.can_close = acp_client.jhas(sc, "close"),
+                                .None => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            match acp_client.jget(v.clone(), "error") {
+                .Some(err) => frame.error_message = acp_client.jstr(err, "message"),
+                .None => (),
+            }
+            frame
+        },
+    }
+}
+
+/// Maps a parsed frame to a pull-model event. Pure.
+pub fn acp_client.frame_to_event(frame: acp_client.Frame) -> acp_client.Event {
+    let ev: acp_client.Event = acp_client.Event {
+        id_token: frame.id_token.clone(),
+        method: frame.method.clone(),
+        session_id: frame.session_id.clone(),
+        update_kind: frame.update_kind.clone(),
+        text: frame.text.clone(),
+        stop_reason: frame.stop_reason.clone(),
+        result_session_id: frame.result_session_id.clone(),
+        can_close: frame.can_close,
+        tool_title: frame.tool_title.clone(),
+        tool_kind: frame.tool_kind.clone(),
+        allow_option_id: frame.allow_option_id.clone(),
+        reject_option_id: frame.reject_option_id.clone(),
+        raw: frame.raw.clone(),
+    }
+    if frame.kind == "notification" && frame.method == "session/update" {
+        ev.kind = "update".clone()
+    } else if frame.kind == "request" && frame.method == "session/request_permission" {
+        ev.kind = "permission_request".clone()
+    } else if frame.kind == "response" {
+        ev.kind = "response".clone()
+    } else if frame.kind == "notification" {
+        ev.kind = "notification".clone()
+    } else if frame.kind == "rpc_error" {
+        ev.kind = "error".clone()
+        ev.error = if frame.error_message.len() > 0u64 { frame.error_message.clone() } else { "ACP child returned an RPC error".clone() }
+    } else if frame.kind == "request" {
+        ev.kind = "error".clone()
+        ev.error = "unsupported ACP request from child: ${frame.method}".clone()
+    } else {
+        ev.kind = "error".clone()
+        ev.error = "malformed line from ACP child".clone()
+    }
+    ev
+}
+
+/// First response (or rpc_error) for `id` in canned `lines`; a frame
+/// with kind "" when none arrives. Pure; used by tests and available
+/// to callers replaying captured child output.
+pub fn acp_client.first_response(lines: Vec<str>, id: u64) -> acp_client.Frame {
+    for i in 0u64..lines.len() {
+        let frame: acp_client.Frame = acp_client.parse_line(lines.get_cloned(i) ?? "")
+        if (frame.kind == "response" || frame.kind == "rpc_error") && acp_client.frame_id_matches(frame.clone(), id) {
+            return frame
+        }
+    }
+    acp_client.Frame {}
+}
+
+/// Pure prompt collector over canned child lines: folds updates into
+/// text, auto-answers permission requests under `permission_mode`,
+/// and stops at the response for `prompt_id`. Returns the outcome
+/// plus the reply lines to write back (permission answers and
+/// unsupported-request errors, in encounter order). The live `prompt`
+/// loop mirrors this logic over `next_event`; both share
+/// `permission_decision` and `encode_permission_response`.
+pub fn acp_client.collect_prompt_lines(
+    lines: Vec<str>,
+    prompt_id: u64,
+    permission_mode: str,
+) -> (acp_client.PromptOutcome, Vec<str>) {
+    let outcome: acp_client.PromptOutcome = acp_client.PromptOutcome {}
+    let replies: Vec<str> = Vec.new()
+    let done: bool = false
+    for i in 0u64..lines.len() {
+        if done {
+            break
+        }
+        let line: str = lines.get_cloned(i) ?? ""
+        let frame: acp_client.Frame = acp_client.parse_line(line.clone())
+        if frame.kind == "notification" && frame.method == "session/update" {
+            outcome.updates.push(line.clone())
+            if frame.update_kind == "agent_message_chunk" {
+                outcome.text.push(frame.text.clone())
+            }
+        } else if frame.kind == "request" && frame.method == "session/request_permission" {
+            outcome.permission_requests.push(frame.id_token.clone())
+            let (allow, decision): (bool, str) = acp_client.permission_decision(permission_mode.clone(), frame.allow_option_id.clone())
+            outcome.decisions.push(decision.clone())
+            replies.push(acp_client.encode_permission_response(frame.id_token.clone(), allow, frame.allow_option_id.clone()))
+        } else if frame.kind == "request" {
+            replies.push(acp_client.encode_error_response(frame.id_token.clone(), -32601i64, "unsupported ACP request from child".clone()))
+        } else if frame.kind == "response" && acp_client.frame_id_matches(frame.clone(), prompt_id) {
+            outcome.stop_reason = frame.stop_reason.clone()
+            if frame.stop_reason.len() == 0u64 {
+                outcome.error = "prompt response without stopReason".clone()
+            }
+            done = true
+        } else if frame.kind == "rpc_error" && acp_client.frame_id_matches(frame.clone(), prompt_id) {
+            outcome.error = if frame.error_message.len() > 0u64 { frame.error_message.clone() } else { "ACP child returned an RPC error for session/prompt".clone() }
+            done = true
+        }
+    }
+    if !done && outcome.error.len() == 0u64 {
+        outcome.error = "prompt response never arrived".clone()
+    }
+    (outcome, replies)
+}
+
+priv fn acp_client.rebuild(
+    move child: Option<std.sys.IoChild>,
+    move buf: str,
+    next_id: u64,
+    move session_id: str,
+    dead: bool,
+    move permission_mode: str,
+    can_close: bool,
+    move cwd: str,
+) -> acp_client.AcpClient {
+    acp_client.AcpClient {
+        child,
+        buf,
+        next_id,
+        session_id,
+        dead,
+        permission_mode,
+        can_close,
+        cwd,
+    }
+}
+
+/// Splits the first complete line off `buf`: returns (found, line,
+/// rest). A trailing CR is stripped. Pure.
+priv fn acp_client.take_line(buf: str) -> (bool, str, str) {
+    match try buf.find("\n".clone()) {
+        .Ok(idx) => {
+            let line: str = buf[0u64..idx].clone()
+            if line.ends_with("\r") {
+                line = line[0u64..line.len() - 1u64].clone()
+            }
+            (true, line, buf[idx + 1u64..buf.len()].clone())
+        },
+        .Err(_) => (false, "".clone(), buf.clone()),
+    }
+}
+
+/// Reads one complete stdout line from the child, polling in 50ms
+/// slices (the subprocess seam cadence) and draining stderr so its
+/// pipe never fills. Status: 0 line read, 1 EOF (child exited; code
+/// in the last return), 2 timeout, 3 infra error. Borrowed `mut ch`:
+/// the caller keeps the handle either way.
+priv fn acp_client.read_line(
+    mut ch: std.sys.IoChild,
+    mut buf: str,
+    timeout_ms: u64,
+) -> (Option<str>, str, u64, i64) needs { std.sys.Process, std.sys.Clock } {
+    let (found, line, rest): (bool, str, str) = acp_client.take_line(buf.clone())
+    if found {
+        return (Option.Some { value: line }, rest, 0u64, -1i64)
+    }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started: u64 = std.sys.Clock.now()
+    while true {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+        if elapsed_ms > timeout_ms {
+            return (Option.None, buf.clone(), 2u64, -1i64)
+        }
+        let n: u64 = match try ch.read_stdout_within(mut scratch, 50_000_000u64) {
+            .Ok(v) => v,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => return (Option.None, buf.clone(), 3u64, -1i64),
+                }
+            },
+        }
+        if n > 0u64 {
+            buf.push(std.text.from_utf8_lossy(scratch.view_of()))
+            scratch.clear()
+            let (f2, l2, r2): (bool, str, str) = acp_client.take_line(buf.clone())
+            if f2 {
+                return (Option.Some { value: l2 }, r2, 0u64, -1i64)
+            }
+        }
+        let ne: u64 = match try ch.read_stderr_within(mut err_scratch, 1_000_000u64) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if ne > 0u64 {
+            err_scratch.clear()
+        }
+        match try ch.try_wait() {
+            .Ok(.Some(exit)) => {
+                let code: i64 = -1i64
+                match exit {
+                    std.sys.Exit.Code { code: c } => code = c.to_i64(),
+                    std.sys.Exit.Signal { .. } => (),
+                    std.sys.Exit.Unknown => (),
+                }
+                // Drain whatever is still buffered before declaring EOF.
+                let rounds: u64 = 0u64
+                while rounds < 200u64 {
+                    let a: u64 = match try ch.read_stdout_some(mut scratch) {
+                        .Ok(v) => v,
+                        .Err(_) => 0u64,
+                    }
+                    if a > 0u64 {
+                        buf.push(std.text.from_utf8_lossy(scratch.view_of()))
+                        scratch.clear()
+                    }
+                    let (f3, l3, r3): (bool, str, str) = acp_client.take_line(buf.clone())
+                    if f3 {
+                        return (Option.Some { value: l3 }, r3, 0u64, -1i64)
+                    }
+                    if a == 0u64 {
+                        break
+                    }
+                    rounds = rounds + 1u64
+                }
+                if buf.trim().len() > 0u64 {
+                    let tail: str = buf.clone()
+                    let trimmed: str = if tail.ends_with("\r") { tail[0u64..tail.len() - 1u64].clone() } else { tail.clone() }
+                    return (Option.Some { value: trimmed }, "".clone(), 0u64, code)
+                }
+                return (Option.None, buf.clone(), 1u64, code)
+            },
+            .Ok(.None) => (),
+            .Err(_) => return (Option.None, buf.clone(), 3u64, -1i64),
+        }
+    }
+    (Option.None, buf.clone(), 3u64, -1i64)
+}
+
+/// Writes one NDJSON line (newline appended) to the child stdin.
+/// Returns (wrote_ok, replacement client); a failed write marks the
+/// client dead but keeps the handle for `close`.
+priv fn acp_client.send_line(move c: acp_client.AcpClient, line: str) -> (bool, acp_client.AcpClient) needs { std.sys.Process } {
+    let acp_client.AcpClient { child, buf, next_id, session_id, dead: _dead, permission_mode, can_close, cwd } = move c
+    match move child {
+        .None => (false, acp_client.rebuild(Option.None, buf.clone(), next_id, session_id.clone(), true, permission_mode.clone(), can_close, cwd.clone())),
+        .Some(ch) => {
+            let payload: str = line.clone()
+            payload.push("\n")
+            let ok: bool = try {
+                ch.write_all(payload.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            (ok, acp_client.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, session_id.clone(), !ok, permission_mode.clone(), can_close, cwd.clone()))
+        },
+    }
+}
+
+/// Allocates the next request id: returns (id, replacement client).
+priv fn acp_client.alloc_id(move c: acp_client.AcpClient) -> (u64, acp_client.AcpClient) {
+    let acp_client.AcpClient { child, buf, next_id, session_id, dead, permission_mode, can_close, cwd } = move c
+    (next_id, acp_client.rebuild(move child, move buf, next_id + 1u64, move session_id, dead, move permission_mode, can_close, move cwd))
+}
+
+/// Waits for the response (or rpc_error) answering request `want`,
+/// auto-answering permission requests from the client's mode and
+/// ignoring notifications, stale responses, and garbage lines.
+/// Ends on a matching response/rpc_error or a fatal transport error.
+priv fn acp_client.await_id(move c: acp_client.AcpClient, want: u64) -> (acp_client.Event, acp_client.AcpClient) needs { std.sys.Process, std.sys.Clock } {
+    let mode: str = c.permission_mode.clone()
+    let (ev, cur): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move c)
+    while true {
+        if ev.kind == "response" && ev.id_token == acp_client.id_token(want) {
+            return (ev, cur)
+        }
+        if ev.kind == "error" && ev.id_token == acp_client.id_token(want) && ev.method.len() == 0u64 {
+            return (ev, cur)
+        }
+        if ev.fatal {
+            return (ev, cur)
+        }
+        if ev.kind == "permission_request" {
+            let (allow, _decision): (bool, str) = acp_client.permission_decision(mode.clone(), ev.allow_option_id.clone())
+            let reply: str = acp_client.encode_permission_response(ev.id_token.clone(), allow, ev.allow_option_id.clone())
+            let (_ok, c2): (bool, acp_client.AcpClient) = acp_client.send_line(move cur, reply.clone())
+            cur = c2
+        } else if ev.kind == "error" && ev.method.len() > 0u64 && ev.id_token.len() > 0u64 {
+            let reply: str = acp_client.encode_error_response(ev.id_token.clone(), -32601i64, "unsupported ACP request from child".clone())
+            let (_ok, c2): (bool, acp_client.AcpClient) = acp_client.send_line(move cur, reply.clone())
+            cur = c2
+        }
+        let (ev2, c3): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move cur)
+        ev = ev2
+        cur = c3
+    }
+    (ev, cur)
+}
+
+/// Spawns the ACP child: `argv[0]` is the program (looked up on the
+/// scrubbed PATH when bare), `cwd` its working directory (empty =
+/// inherit). The child env is the subprocess seam's scrubbed copy of
+/// the inherited env; its own credentials must be passed by the
+/// caller's environment under non-denied names or via a wrapper argv.
+/// Empty argv is refused before anything spawns.
+pub fn acp_client.start(argv: Vec<str>, cwd: str) -> Result<acp_client.AcpClient, str> needs { std.sys.Env, std.sys.Process } {
+    if argv.len() == 0u64 {
+        return Result.Err("Error: ACP child argv is empty".clone())
+    }
+    let cmd: std.sys.Command = std.sys.command(argv.get_cloned(0u64) ?? "")
+    for i in 1u64..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(ch) => Result.Ok(acp_client.AcpClient {
+            child: Option.Some { value: ch },
+            buf: "".clone(),
+            next_id: 1u64,
+            session_id: "".clone(),
+            dead: false,
+            permission_mode: "reject_once".clone(),
+            can_close: false,
+            cwd: cwd.clone(),
+        }),
+        .Err(_) => Result.Err("Error: cannot spawn ACP child ${argv.get_cloned(0u64) ?? ""}".clone()),
+    }
+}
+
+/// Runs `initialize` then `session/new {cwd, mcpServers:[]}` and
+/// returns the minted session id. `cwd` empty falls back to the
+/// spawn cwd. On failure the client comes back dead (or unchanged
+/// when it was already dead) and the caller must still `close` it.
+pub fn acp_client.initialize(
+    move c: acp_client.AcpClient,
+    cwd: str,
+) -> (Result<str, str>, acp_client.AcpClient) needs { std.sys.Process, std.sys.Clock } {
+    if c.dead {
+        return (Result.Err("Error: ACP client is dead"), move c)
+    }
+    let cwd_eff: str = if cwd.len() > 0u64 { cwd.clone() } else { c.cwd.clone() }
+    let (id1, c1): (u64, acp_client.AcpClient) = acp_client.alloc_id(move c)
+    let req1: str = acp_client.encode_request(id1, "initialize".clone(), acp_client.encode_initialize_params())
+    let (ok1, c2): (bool, acp_client.AcpClient) = acp_client.send_line(move c1, req1.clone())
+    if !ok1 {
+        return (Result.Err("Error: failed to write initialize to ACP child"), c2)
+    }
+    let (ev1, c3): (acp_client.Event, acp_client.AcpClient) = acp_client.await_id(move c2, id1)
+    if ev1.kind != "response" {
+        let msg: str = if ev1.error.len() > 0u64 { ev1.error.clone() } else { "initialize did not return a result".clone() }
+        return (Result.Err("Error: ACP initialize failed: ${msg}"), c3)
+    }
+    let saw_close: bool = ev1.can_close
+    let (id2, c4): (u64, acp_client.AcpClient) = acp_client.alloc_id(move c3)
+    let req2: str = acp_client.encode_request(id2, "session/new".clone(), acp_client.encode_new_session_params(cwd_eff.clone()))
+    let (ok2, c5): (bool, acp_client.AcpClient) = acp_client.send_line(move c4, req2.clone())
+    if !ok2 {
+        return (Result.Err("Error: failed to write session/new to ACP child"), c5)
+    }
+    let (ev2, c6): (acp_client.Event, acp_client.AcpClient) = acp_client.await_id(move c5, id2)
+    if ev2.kind != "response" {
+        let msg: str = if ev2.error.len() > 0u64 { ev2.error.clone() } else { "session/new did not return a result".clone() }
+        return (Result.Err("Error: ACP session/new failed: ${msg}"), c6)
+    }
+    if ev2.result_session_id.len() == 0u64 {
+        return (Result.Err("Error: ACP session/new returned no sessionId"), c6)
+    }
+    let sid: str = ev2.result_session_id.clone()
+    let acp_client.AcpClient { child, buf, next_id, session_id: _old, dead, permission_mode, can_close: _cc, cwd: old_cwd } = move c6
+    let _ = old_cwd.clone()
+    (Result.Ok(sid.clone()), acp_client.rebuild(move child, move buf, next_id, move sid, dead, move permission_mode, saw_close, cwd_eff.clone()))
+}
+
+/// Pull model, one step: reads the next complete child line and
+/// returns it as a tagged `Event`. The caller answers
+/// permission_request events with `respond_permission` and keeps
+/// stepping until a response/done/error completes its exchange.
+/// A fatal event (EOF/timeout/infra) marks the client dead.
+pub fn acp_client.next_event(move c: acp_client.AcpClient) -> (acp_client.Event, acp_client.AcpClient) needs { std.sys.Process, std.sys.Clock } {
+    let acp_client.AcpClient { child, buf, next_id, session_id, dead, permission_mode, can_close, cwd } = move c
+    match move child {
+        .None => (
+            acp_client.Event { kind: "error".clone(), fatal: true, error: "ACP client has no child process".clone() },
+            acp_client.rebuild(Option.None, buf.clone(), next_id, session_id.clone(), true, permission_mode.clone(), can_close, cwd.clone()),
+        ),
+        .Some(ch) => {
+            if dead {
+                return (
+                    acp_client.Event { kind: "error".clone(), fatal: true, error: "ACP client is dead".clone() },
+                    acp_client.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, session_id.clone(), true, permission_mode.clone(), can_close, cwd.clone()),
+                )
+            }
+            let (line, rest, status, code): (Option<str>, str, u64, i64) = acp_client.read_line(mut ch, mut buf, acp_client.READ_TIMEOUT_MS)
+            match line {
+                .Some(text) => (
+                    acp_client.frame_to_event(acp_client.parse_line(text.clone())),
+                    acp_client.rebuild(Option.Some { value: move ch }, rest.clone(), next_id, session_id.clone(), false, permission_mode.clone(), can_close, cwd.clone()),
+                ),
+                .None => {
+                    let ev: acp_client.Event = acp_client.Event { fatal: true }
+                    if status == 1u64 && code == 0i64 {
+                        ev.kind = "done".clone()
+                        ev.error = "ACP child closed stdout and exited cleanly".clone()
+                    } else if status == 1u64 {
+                        ev.kind = "error".clone()
+                        ev.error = "ACP child closed stdout (exit code ${code})".clone()
+                    } else if status == 2u64 {
+                        ev.kind = "error".clone()
+                        ev.error = "timed out waiting for ACP child output".clone()
+                    } else {
+                        ev.kind = "error".clone()
+                        ev.error = "ACP child pipe failed".clone()
+                    }
+                    (ev, acp_client.rebuild(Option.Some { value: move ch }, rest.clone(), next_id, session_id.clone(), true, permission_mode.clone(), can_close, cwd.clone()))
+                },
+            }
+        },
+    }
+}
+
+/// Answers one permission request the caller pulled via
+/// `next_event`. `allow` true selects `allow_option_id` (pass the
+/// event's `allow_option_id`); false, or an empty option id, answers
+/// `cancelled`. Returns (wrote_ok, replacement client).
+pub fn acp_client.respond_permission(
+    move c: acp_client.AcpClient,
+    id_token: str,
+    allow_option_id: str,
+    allow: bool,
+) -> (bool, acp_client.AcpClient) needs { std.sys.Process } {
+    let line: str = acp_client.encode_permission_response(id_token.clone(), allow, allow_option_id.clone())
+    acp_client.send_line(move c, line)
+}
+
+/// Pull-model entry for one prompt: sends `session/prompt` and
+/// returns the allocated request id (match responses against
+/// `id_token(id)`), leaving the update/permission/response stream
+/// to the caller's `next_event` loop. `prompt` below is exactly
+/// this plus the auto-answering collector loop.
+pub fn acp_client.send_prompt(move c: acp_client.AcpClient, text: str) -> (u64, acp_client.AcpClient) needs { std.sys.Process } {
+    if c.session_id.len() == 0u64 || c.dead {
+        return (0u64, move c)
+    }
+    let sid: str = c.session_id.clone()
+    let (id, c1): (u64, acp_client.AcpClient) = acp_client.alloc_id(move c)
+    let req: str = acp_client.encode_request(id, "session/prompt".clone(), acp_client.encode_prompt_params(sid.clone(), text.clone()))
+    let (_ok, c2): (bool, acp_client.AcpClient) = acp_client.send_line(move c1, req.clone())
+    (id, c2)
+}
+
+/// Blocking prompt: sends `session/prompt`, then collects
+/// session/update notifications (folding agent_message_chunk text),
+/// auto-answering permission requests from `permission_mode`
+/// (default "reject_once": safe), until the same-id response
+/// arrives with its stopReason, an rpc_error answers, or the
+/// transport dies. Mirrors `collect_prompt_lines` over live events.
+pub fn acp_client.prompt(
+    move c: acp_client.AcpClient,
+    text: str,
+) -> (acp_client.PromptOutcome, acp_client.AcpClient) needs { std.sys.Process, std.sys.Clock } {
+    let outcome: acp_client.PromptOutcome = acp_client.PromptOutcome {}
+    if c.dead {
+        outcome.error = "ACP client is dead".clone()
+        return (outcome, move c)
+    }
+    if c.session_id.len() == 0u64 {
+        outcome.error = "ACP client has no session (initialize first)".clone()
+        return (outcome, move c)
+    }
+    let mode: str = c.permission_mode.clone()
+    let (pid, c1): (u64, acp_client.AcpClient) = acp_client.send_prompt(move c, text.clone())
+    if pid == 0u64 {
+        outcome.error = "failed to send session/prompt to ACP child".clone()
+        return (outcome, c1)
+    }
+    let want: str = acp_client.id_token(pid)
+    let (ev, cur): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move c1)
+    let done: bool = false
+    while !done {
+        if ev.kind == "update" {
+            outcome.updates.push(ev.raw.clone())
+            if ev.update_kind == "agent_message_chunk" {
+                outcome.text.push(ev.text.clone())
+            }
+        } else if ev.kind == "permission_request" {
+            outcome.permission_requests.push(ev.id_token.clone())
+            let (allow, decision): (bool, str) = acp_client.permission_decision(mode.clone(), ev.allow_option_id.clone())
+            outcome.decisions.push(decision.clone())
+            let reply: str = acp_client.encode_permission_response(ev.id_token.clone(), allow, ev.allow_option_id.clone())
+            let (_ok, c2): (bool, acp_client.AcpClient) = acp_client.send_line(move cur, reply.clone())
+            cur = c2
+            done = false
+        } else if ev.kind == "response" && ev.id_token == want {
+            outcome.stop_reason = ev.stop_reason.clone()
+            if ev.stop_reason.len() == 0u64 {
+                outcome.error = "prompt response without stopReason".clone()
+            }
+            done = true
+        } else if ev.kind == "error" && ev.id_token == want {
+            outcome.error = if ev.error.len() > 0u64 { ev.error.clone() } else { "ACP child returned an RPC error for session/prompt".clone() }
+            done = true
+        } else if ev.fatal {
+            outcome.error = if ev.error.len() > 0u64 { ev.error.clone() } else { "ACP child transport died during prompt".clone() }
+            done = true
+        } else if ev.kind == "error" && ev.method.len() > 0u64 && ev.id_token.len() > 0u64 {
+            let reply: str = acp_client.encode_error_response(ev.id_token.clone(), -32601i64, "unsupported ACP request from child".clone())
+            let (_ok, c2): (bool, acp_client.AcpClient) = acp_client.send_line(move cur, reply.clone())
+            cur = c2
+        }
+        if !done {
+            let (ev2, c3): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move cur)
+            ev = ev2
+            cur = c3
+        }
+    }
+    (outcome, cur)
+}
+
+/// Cooperative cancel: sends the `session/cancel` notification for
+/// the live session. Returns (sent_ok, replacement client). The
+/// child settles its prompt as stopReason `cancelled`; process
+/// teardown remains authoritative when the child ignores this.
+pub fn acp_client.cancel(move c: acp_client.AcpClient) -> (bool, acp_client.AcpClient) needs { std.sys.Process } {
+    if c.dead || c.session_id.len() == 0u64 {
+        return (false, move c)
+    }
+    let line: str = acp_client.encode_notification("session/cancel".clone(), acp_client.encode_cancel_params(c.session_id.clone()))
+    acp_client.send_line(move c, line)
+}
+
+/// Consumes the client and tears the child down, exactly once:
+/// best-effort `session/close` (only when the child advertised the
+/// capability and a session exists), stdin EOF, up to
+/// `EOF_GRACE_MS` for a cooperative exit, then `IoChild.abort()` on
+/// the whole process group (SIGTERM escalating to SIGKILL inside
+/// std). Safe on dead clients; a no-child client is a no-op.
+pub fn acp_client.close(move c: acp_client.AcpClient) needs { std.sys.Process, std.sys.Clock } {
+    let acp_client.AcpClient { child, buf: _buf, next_id: _next_id, session_id, dead: _dead, permission_mode: _mode, can_close, cwd: _cwd } = move c
+    match move child {
+        .None => (),
+        .Some(ch) => {
+            if can_close && session_id.len() > 0u64 {
+                let line: str = acp_client.encode_request(0u64, "session/close".clone(), acp_client.encode_close_params(session_id.clone()))
+                let payload: str = line.clone()
+                payload.push("\n")
+                let _wrote: bool = try {
+                    ch.write_all(payload.clone())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            ch.close_stdin()
+            let started: u64 = std.sys.Clock.now()
+            let exited: bool = false
+            while !exited {
+                match try ch.try_wait() {
+                    .Ok(.Some(_exit)) => {
+                        exited = true
+                        let _closed: bool = match try std.sys.IoChild.close(move ch) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        let _ = _closed
+                        return
+                    },
+                    .Ok(.None) => {
+                        let now_ns: u64 = std.sys.Clock.now()
+                        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+                        if elapsed_ms > acp_client.EOF_GRACE_MS {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.nanos(25_000_000u64))
+                    },
+                    .Err(_) => {
+                        std.sys.IoChild.abort(move ch)
+                        return
+                    },
+                }
+            }
+            std.sys.IoChild.abort(move ch)
+        },
+    }
+}
+
+test "framing encodes requests notifications and params exactly" {
+    assert acp_client.encode_request(3u64, "initialize", acp_client.encode_initialize_params()) == "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}"
+    assert acp_client.encode_notification("session/cancel", acp_client.encode_cancel_params("s-1")) == "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-1\"}}"
+    assert acp_client.encode_new_session_params("/work/a") == "{\"cwd\":\"/work/a\",\"mcpServers\":[]}"
+    assert acp_client.encode_prompt_params("s-1", "hi \"there\"") == "{\"sessionId\":\"s-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi \\\"there\\\"\"}]}"
+    assert acp_client.encode_close_params("s-1") == "{\"sessionId\":\"s-1\"}"
+    assert acp_client.id_token(42u64) == "42"
+}
+
+test "parse_line discriminates responses updates permission requests and garbage" {
+    let resp: acp_client.Frame = acp_client.parse_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert resp.kind == "response"
+    assert resp.id_token == "7"
+    assert resp.stop_reason == "end_turn"
+    assert acp_client.frame_id_matches(resp.clone(), 7u64)
+    assert !acp_client.frame_id_matches(resp.clone(), 8u64)
+
+    let created: acp_client.Frame = acp_client.parse_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-9\"}}")
+    assert created.kind == "response"
+    assert created.result_session_id == "acp-9"
+
+    let init: acp_client.Frame = acp_client.parse_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"close\":{}}}}}")
+    assert init.kind == "response"
+    assert init.can_close
+    let init2: acp_client.Frame = acp_client.parse_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    assert !init2.can_close
+
+    let upd: acp_client.Frame = acp_client.parse_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-9\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hello\"}}}}")
+    assert upd.kind == "notification"
+    assert upd.method == "session/update"
+    assert upd.session_id == "acp-9"
+    assert upd.update_kind == "agent_message_chunk"
+    assert upd.text == "hello"
+    let ev: acp_client.Event = acp_client.frame_to_event(upd.clone())
+    assert ev.kind == "update"
+    assert ev.text == "hello"
+
+    let perm: acp_client.Frame = acp_client.parse_line("{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"acp-9\",\"toolCall\":{\"toolCallId\":\"tc1\",\"title\":\"bash\",\"kind\":\"execute\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}}")
+    assert perm.kind == "request"
+    assert perm.method == "session/request_permission"
+    assert perm.id_token == "\"perm-1\""
+    assert perm.tool_title == "bash"
+    assert perm.tool_kind == "execute"
+    assert perm.allow_option_id == "allow-once"
+    assert perm.reject_option_id == "reject-once"
+    let pev: acp_client.Event = acp_client.frame_to_event(perm.clone())
+    assert pev.kind == "permission_request"
+    assert pev.allow_option_id == "allow-once"
+
+    let err: acp_client.Frame = acp_client.parse_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"unknown session\"}}")
+    assert err.kind == "rpc_error"
+    assert err.error_message == "unknown session"
+
+    let bad: acp_client.Frame = acp_client.parse_line("this is not json")
+    assert bad.kind == "malformed"
+    let bev: acp_client.Event = acp_client.frame_to_event(bad.clone())
+    assert bev.kind == "error"
+    assert !bev.fatal
+}
+
+test "permission responses encode selected and cancelled outcomes" {
+    assert acp_client.encode_permission_response("\"perm-1\"", true, "allow-once") == "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}"
+    assert acp_client.encode_permission_response("\"perm-1\"", false, "allow-once") == "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+    // Allow with no allow option offered still cancels (safe default).
+    assert acp_client.encode_permission_response("7", true, "") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+    let (allow1, d1): (bool, str) = acp_client.permission_decision("allow_once", "allow-once")
+    assert allow1
+    assert d1 == "allow_once"
+    let (allow2, d2): (bool, str) = acp_client.permission_decision("reject_once", "allow-once")
+    assert !allow2
+    assert d2 == "reject_once"
+    let (allow3, d3): (bool, str) = acp_client.permission_decision("", "allow-once")
+    assert !allow3
+    assert d3 == "reject_once"
+}
+
+test "collector folds updates auto-rejects permission and stops at matching response" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"stopReason\":\"cancelled\"}}")
+    lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hel\"}}}}")
+    lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking\"}}}}")
+    lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"lo\"}}}}")
+    lines.push("{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc1\",\"title\":\"bash\",\"kind\":\"execute\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}}")
+    lines.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}")
+    lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"late\"}}}}")
+    let (outcome, replies): (acp_client.PromptOutcome, Vec<str>) = acp_client.collect_prompt_lines(lines.clone(), 7u64, "reject_once")
+    assert outcome.error == ""
+    assert outcome.stop_reason == "end_turn"
+    assert outcome.text == "Hello"
+    assert outcome.updates.len() == 3u64
+    assert outcome.permission_requests.len() == 1u64
+    assert (outcome.permission_requests.get_cloned(0u64) ?? "") == "\"perm-1\""
+    assert outcome.decisions.len() == 1u64
+    assert (outcome.decisions.get_cloned(0u64) ?? "") == "reject_once"
+    assert replies.len() == 1u64
+    assert (replies.get_cloned(0u64) ?? "") == "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+
+    let (outcome2, replies2): (acp_client.PromptOutcome, Vec<str>) = acp_client.collect_prompt_lines(lines.clone(), 7u64, "allow_once")
+    assert outcome2.error == ""
+    assert (outcome2.decisions.get_cloned(0u64) ?? "") == "allow_once"
+    assert (replies2.get_cloned(0u64) ?? "") == "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}"
+
+    let first: acp_client.Frame = acp_client.first_response(lines.clone(), 99u64)
+    assert first.kind == "response"
+    assert first.stop_reason == "cancelled"
+    let none: acp_client.Frame = acp_client.first_response(lines.clone(), 12345u64)
+    assert none.kind == ""
+}
+
+test "collector reports a missing terminal response and an rpc error" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"partial\"}}}}")
+    let (outcome, _replies): (acp_client.PromptOutcome, Vec<str>) = acp_client.collect_prompt_lines(lines.clone(), 5u64, "reject_once")
+    assert outcome.text == "partial"
+    assert outcome.stop_reason == ""
+    assert outcome.error == "prompt response never arrived"
+
+    let elines: Vec<str> = Vec.new()
+    elines.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32603,\"message\":\"boom\"}}")
+    let (eoutcome, _ereplies): (acp_client.PromptOutcome, Vec<str>) = acp_client.collect_prompt_lines(elines.clone(), 5u64, "reject_once")
+    assert eoutcome.error == "boom"
+
+    let wlines: Vec<str> = Vec.new()
+    wlines.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{}}")
+    let (woutcome, _wreplies): (acp_client.PromptOutcome, Vec<str>) = acp_client.collect_prompt_lines(wlines.clone(), 6u64, "reject_once")
+    assert woutcome.error == "prompt response without stopReason"
+}
+
+test "integration drives a fake python ACP agent through prompt and pull-model allow" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        // Tiny fake ACP agent: initialize/new answered plainly; each
+        // prompt streams two message chunks, asks permission
+        // (id "perm-1"), waits for the reply, echoes the decision in
+        // a final chunk, then responds end_turn. session/close is
+        // answered {} so teardown exercises the capability path.
+        let prog: str = ""
+        prog.push("import sys, json\n")
+        prog.push("def send(o):\n")
+        prog.push("    sys.stdout.write(json.dumps(o) + \"\\n\")\n")
+        prog.push("    sys.stdout.flush()\n")
+        prog.push("for line in sys.stdin:\n")
+        prog.push("    line = line.strip()\n")
+        prog.push("    if not line:\n")
+        prog.push("        continue\n")
+        prog.push("    try:\n")
+        prog.push("        m = json.loads(line)\n")
+        prog.push("    except Exception:\n")
+        prog.push("        continue\n")
+        prog.push("    meth = m.get(\"method\")\n")
+        prog.push("    mid = m.get(\"id\")\n")
+        prog.push("    if meth == \"initialize\":\n")
+        prog.push("        send({\"jsonrpc\":\"2.0\",\"id\":mid,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"close\":{}}}}})\n")
+        prog.push("    elif meth == \"session/new\":\n")
+        prog.push("        send({\"jsonrpc\":\"2.0\",\"id\":mid,\"result\":{\"sessionId\":\"fake-session-1\"}})\n")
+        prog.push("    elif meth == \"session/prompt\":\n")
+        prog.push("        sid = m[\"params\"][\"sessionId\"]\n")
+        prog.push("        def upd(t):\n")
+        prog.push("            send({\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":sid,\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":t}}}})\n")
+        prog.push("        upd(\"Hello \")\n")
+        prog.push("        upd(\"world\")\n")
+        prog.push("        send({\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":sid,\"toolCall\":{\"toolCallId\":\"tc1\",\"title\":\"bash\",\"kind\":\"execute\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}})\n")
+        prog.push("        reply = json.loads(sys.stdin.readline())\n")
+        prog.push("        outcome = reply.get(\"result\", {}).get(\"outcome\", {})\n")
+        prog.push("        upd(\"decision=\" + str(outcome.get(\"outcome\")) + \":\" + str(outcome.get(\"optionId\", \"\")))\n")
+        prog.push("        send({\"jsonrpc\":\"2.0\",\"id\":mid,\"result\":{\"stopReason\":\"end_turn\"}})\n")
+        prog.push("    elif meth == \"session/close\":\n")
+        prog.push("        send({\"jsonrpc\":\"2.0\",\"id\":mid,\"result\":{}})\n")
+
+        let argv: Vec<str> = Vec.new()
+        argv.push("python3")
+        argv.push("-c")
+        argv.push(prog.clone())
+        let c0: acp_client.AcpClient = match acp_client.start(argv.clone(), "/tmp") {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        assert !c0.dead
+        assert c0.permission_mode == "reject_once"
+        let (init_res, c1): (Result<str, str>, acp_client.AcpClient) = acp_client.initialize(move c0, "/tmp")
+        let sid: str = match init_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                acp_client.close(move c1)
+                return
+            },
+        }
+        assert sid == "fake-session-1"
+        assert c1.session_id == "fake-session-1"
+        assert c1.can_close
+
+        // Blocking prompt with the default reject_once mode.
+        let (outcome, c2): (acp_client.PromptOutcome, acp_client.AcpClient) = acp_client.prompt(move c1, "first")
+        assert outcome.error == ""
+        assert outcome.stop_reason == "end_turn"
+        assert outcome.text.contains("Hello world")
+        assert outcome.text.contains("decision=cancelled:")
+        assert outcome.permission_requests.len() == 1u64
+        assert (outcome.permission_requests.get_cloned(0u64) ?? "") == "\"perm-1\""
+        assert outcome.decisions.len() == 1u64
+        assert (outcome.decisions.get_cloned(0u64) ?? "") == "reject_once"
+        assert !c2.dead
+
+        // Pull model: caller decides the permission itself (allow).
+        let (pid, c3): (u64, acp_client.AcpClient) = acp_client.send_prompt(move c2, "second")
+        assert pid > 0u64
+        let want: str = acp_client.id_token(pid)
+        let (ev, cur): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move c3)
+        let text2: str = ""
+        let saw_allow_echo: bool = false
+        let done2: bool = false
+        let rounds: u64 = 0u64
+        while !done2 && rounds < 50u64 {
+            if ev.kind == "update" {
+                text2.push(ev.text.clone())
+                if ev.text.starts_with("decision=selected:allow-once") {
+                    saw_allow_echo = true
+                }
+            } else if ev.kind == "permission_request" {
+                let (ok, c4): (bool, acp_client.AcpClient) = acp_client.respond_permission(move cur, ev.id_token.clone(), ev.allow_option_id.clone(), true)
+                assert ok
+                cur = c4
+            } else if ev.kind == "response" && ev.id_token == want {
+                assert ev.stop_reason == "end_turn"
+                done2 = true
+            } else if ev.kind == "error" {
+                done2 = true
+            }
+            if !done2 {
+                let (ev2, c5): (acp_client.Event, acp_client.AcpClient) = acp_client.next_event(move cur)
+                ev = ev2
+                cur = c5
+            }
+            rounds = rounds + 1u64
+        }
+        assert done2
+        assert text2.contains("Hello world")
+        assert saw_allow_echo
+
+        let (sent, c6): (bool, acp_client.AcpClient) = acp_client.cancel(move cur)
+        assert sent
+        acp_client.close(move c6)
+    }
+}
+
+test "start refuses empty argv and a fresh client is dead before start" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let argv: Vec<str> = Vec.new()
+        match acp_client.start(argv.clone(), "/tmp") {
+            .Ok(c) => {
+                assert c.dead
+                acp_client.close(move c)
+            },
+            .Err(message) => assert message.contains("argv is empty"),
+        }
+        let fresh: acp_client.AcpClient = acp_client.AcpClient {}
+        assert fresh.dead
+        let (outcome, fresh2): (acp_client.PromptOutcome, acp_client.AcpClient) = acp_client.prompt(move fresh, "x")
+        assert outcome.error == "ACP client is dead"
+        acp_client.close(move fresh2)
+    }
+}

@@ -693,7 +693,7 @@ priv fn run_prompt(
     id_token: str,
     rec: acp.SessionRec,
     params: std.json.Value,
-) -> (Vec<str>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+) -> (Vec<str>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let out: Vec<str> = Vec.new()
     let pol: agent.ApprovalPolicy = s.policy.clone()
     pol.session_id = rec.session_id.clone()
