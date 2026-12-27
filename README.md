@@ -2,6 +2,9 @@
 
 The DeepSeek Harness agent motor, reimplemented in Blood — same ACP surface and session format, ~100x less memory per agent.
 
+> [!WARNING]
+> **Status: experimental, not production ready.** This started as a hypothesis test: how light can an official-grade agent motor get without breaking its protocol? Treat it as a research prototype. There is no OS sandbox, the GUI gateway is a minimal subset, Windows is unsupported, and the Blood toolchain is pinned to a pre-release tag (0.0.24), so APIs and formats may still move. Audit the code and the benchmarks before trusting it with credentials or real workloads.
+
 A single native binary that speaks the official ACP protocol, writes official-format v4 sessions, and can be driven by official drivers and orchestrators as a drop-in subprocess agent. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 **Based on:** the motor inside `@deepseek-ai/dsh` **0.3.0-rc.4**. The specs (provider wire shapes, SSE semantics, session format, ACP seam, tool contracts) were extracted from its bundled motor packages and verified against the installed official build, including its v4 session reader.
