@@ -395,7 +395,7 @@ wide end driven by the background-run rewire. This excludes any TS work
 Full subset: the remaining ~51 GUI-facing endpoints are 30-80 LOC each
 where a backing Blood service exists (almost none do). Reaching parity
 means building the subsystems: settings store with namespaces and redacted
-reads, credentials vault, agent presets, goals service, skills catalog,
+reads, credentials service/store (web Models page writes keys; no external vault in upstream), goals service, skills catalog,
 file-upload storage, directory browsing, message feedback store, plugin
 inventory, subagent runtime. That is **8,000 to 13,000 additional Blood LOC
 plus the subsystem builds**, i.e. reimplementing the DSH host product

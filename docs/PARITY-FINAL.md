@@ -280,10 +280,11 @@ Presente e verificado:
 
 Parcial/subtilezas:
 
-- **Vault (OneCLI) não integrado**: não há nenhum código de vault/cliente OneCLI em `src/` (grep
-  `vault`/`OneCLI` em `src/`: zero; a única menção é `docs/SPIKE-typert.md:398` como item futuro).
-  O seam é só o mapa nome->env var de settings: um provedor externo pode ser plugado trocando a
-  resolução, mas hoje nenhuma chamada sai para um cofre.
+- **Sem cofre no upstream também**: grep `onecli` em todo `packages/` do DSH = zero ocorrências.
+  O modelo de credenciais do DSH é o credentials service (provider env/.env + página Models da
+  web gravando chaves), sem vault externo — OneCLI pertence ao ecossistema NanoClaw, não ao DSH.
+  Nosso seam nome->env var/.env espelha esse modelo; o delta real é o records store persistido
+  (bullet seguinte), não um cofre ausente.
 - Sem records file persistido de segredos (o `credentials-local` JSON do upstream não existe; aqui
   são só arquivos `.env` + env).
 - Sem fluxos OAuth/login (ver 2.14) e sem capability `authorization` além da denylist de nomes:
@@ -554,8 +555,9 @@ injetado; não há reimplementação da UI upstream.
    responses pleno, gates de compat pi-ai por modelo e fluxos de login OAuth (Copilot/Codex/
    Anthropic). Hoje várias dessas superfícies são skip/fallback documentado
    (`benchmarks/gen_catalog.py:90-92,107-108`).
-4. **Credentials vault (OneCLI)**: cliente de cofre plugado no seam nome->env var de
-   `src/settings/credentials.blood`; hoje só existe o seam, nenhuma integração.
+4. **Credentials records persistido**: paridade com o store de records do credentials service
+   do upstream (a página Models grava chaves nomeadas), em vez de só env/.env como hoje em
+   `src/settings/credentials.blood`. (Sem vault externo no DSH: nada de OneCLI a integrar.)
 5. **Interaction completa**: tool `ask_user` + perguntas estruturadas (`user-questions`),
    permission presets (matrizes strict/standard/permissive), allow-always persistido e commands
    registry de verdade no motor (hoje: só permissão ACP/mailbox, 2.11).
@@ -582,6 +584,6 @@ O motor está funcionalmente completo no miolo e aprovada em teste: `blood check
 passando (178 executados + 235 cache), sessão v4 aceita pelo reader oficial e gateway smoke PASS.
 As 16 seções têm implementação real em todas; não há seção MISSING. O resíduo para 1:1 literal se
 concentra em persistência de estado entre turnos (registries), superfícies de compat de terceiros
-(Codex hooks, DSH-SDK, OAuth/Bedrock/Vertex, vault OneCLI, webhook), interação com humano além de
+(Codex hooks, DSH-SDK, OAuth/Bedrock/Vertex, webhook), interação com humano além de
 permissão (ask_user/presets/commands) e a cauda GUI (11 de 63 endpoints). Estimativa: **motor ≈78%
 (12,45/16 seções, peso igual), GUI ≈17% (11/63)**.
