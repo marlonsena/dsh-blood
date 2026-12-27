@@ -10,14 +10,38 @@ report.
 
 ## Known posture (read before running)
 
-- Blood upstream states its cryptography and TLS are unaudited. Phase 1 of
-  this project therefore routes provider HTTPS through the system `curl`
-  subprocess, with secrets passed on stdin, never in argv. Native Blood TLS
-  is opt-in only.
+- Blood upstream states its cryptography and TLS are unaudited. This
+  project therefore routes provider HTTPS through the system `curl`
+  subprocess. The Authorization header and request body go in
+  short-lived 0600 files inside a private 0700 temp dir (never in argv,
+  never in the child environment, `curl -q` disables `~/.curlrc`), and
+  non-loopback `http://` base URLs are rejected. Native Blood TLS is
+  not used.
 - Blood has no OS-level sandbox for child processes in this build. Agent
-  tools (bash, subprocesses) run with your user privileges. Treat any
-  workspace this engine opens as trusted code execution, the same as
-  running a shell script from it.
+  tools (bash, subprocesses) run with your user privileges; file tools
+  are confined to the session workspace, but a bash command can still
+  leave it (`cd /etc`, absolute paths). Treat any workspace this engine
+  opens as trusted code execution, the same as running a shell script
+  from it.
+- Bash children inherit a scrubbed environment (names containing KEY,
+  TOKEN, SECRET, AUTH, BEARER, JWT, SESSION, credential patterns, and
+  dynamic-linker/shell-startup hooks are dropped). This is a deny-list,
+  not a whitelist: a secret exported under an unlisted name still
+  reaches bash children.
+- Cancellation is partial: `session/cancel` takes effect between
+  steps, before dispatch, and while waiting for a permission answer.
+  It does not interrupt an in-flight provider stream mid-chunk, the
+  retry backoff sleep, or a running bash command (up to its timeout).
+  A permission wait has no timeout and blocks until the client
+  answers or closes stdin; do not pipeline unrelated requests during
+  a prompt, as unrelated lines received during the wait are discarded.
+- The CLI `print` mode intentionally runs with an allow-all approval
+  policy (named `PRINT_POLICY_MODE` in `src/app/main.blood`) and
+  requires `DEEPSEEK_API_KEY` in the environment. It is a local
+  operator tool, not a safe default for untrusted prompts.
+- Session transcripts are sensitive (prompts, tool output, file
+  contents). They are stored 0600 under your session root; treat the
+  root directory accordingly.
 - Never commit `.env` files, API keys, or session data. `.gitignore`
   covers the common cases; it is not a substitute for checking `git status`
   before committing.

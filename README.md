@@ -29,9 +29,12 @@ not transfer to bare metal or macOS):
   not measure `dsh-blood` (no such binary existed when it was taken), and
   `--version` understates full harness load for both runtimes; the honest
   native-vs-native rows (rg/fd/jq/du/gawk, all 1-2 ms) show no Blood
-  startup advantage. Nothing about `dsh-blood` startup or idle memory has
-  been measured yet. Full numbers, hardware, and caveats:
-  `benchmarks/RESULTS-2026-12-26.md` (to be added with the harness).
+  startup advantage. The `dsh-blood` binary itself has since been
+  measured: `--version` 1.19 ms vs official 172.85 ms, and real ACP
+  subprocess idle RSS 2.4 MB per process (20 processes = 49.8 MB
+  measured). See `benchmarks/RESULTS-engine-2026-12-26.md` and
+  `benchmarks/RESULTS-2026-12-26.md` for method and caveats (WSL2,
+  warm caches, asymmetric official baselines).
 
 The GUI is explicitly **not** in scope for the port. The target shape is a
 Blood engine behind the same contracts the official GUI already speaks, so
@@ -44,15 +47,24 @@ product. See `docs/ARCHITECTURE.md`.
 2. Provider streaming (DeepSeek first), retry, and token accounting.
 3. Core tools: read, write, edit, bash, plus the Blood-native
    bgrep/bfd/bjq wrappers.
-4. Session persistence. Phase 1 writes plain JSONL on a dedicated root
-   (`~/.dsh-blood/sessions` by default) and is NOT compatible with the
-   official format: official DSH refuses plain artifacts in its default
-   zstd root. Compatibility arrives in phase 3 (see
-   `docs/SESSION-COMPAT.md`), and it means real zstd frames, one frame per
-   append batch with the header in its own frame and the checksum flag on,
-   not plain files renamed.
+4. Session persistence. Writes official-format v4 sessions
+   (`session.v4.jsonl.zst`: real zstd frames, one per append batch,
+   header in its own frame, checksum on) under the dedicated root
+   `~/.dsh-blood/sessions`. Verified: the installed official reader
+   lists, stats, and reads Blood-written sessions
+   (`benchmarks/verify-session-compat.mjs`). Plain mode remains
+   available via `DSH_BLOOD_SESSION_COMPRESSION=none` for a dedicated
+   plain root only. See `docs/SESSION-COMPAT.md`.
 5. Subagent-as-subprocess seam (ACP), so official DSH can drive this engine
    as a child agent, and this engine can spawn its own children.
+
+Known limitations (see `SECURITY.md` for the full list): cancellation
+takes effect only between steps and at permission waits, not
+mid-stream or inside a running bash command; ACP permission waits
+have no timeout; CLI `print` mode is allow-all by explicit constant;
+there is no OS sandbox. A live end-to-end run against the real
+DeepSeek endpoint is still pending an API key in the environment
+(mock-engine evidence exists in `benchmarks/RESULTS-live-2026-12-26.md`).
 
 Out of scope: the React GUI, the Cordis/npm plugin ecosystem, and sandboxing
 (Blood has no OS sandbox today; children run under the same privileges as the

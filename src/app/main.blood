@@ -74,13 +74,18 @@ priv fn run_mapped(
         "allow_all" => agent.allow_all_policy(),
         other => agent.reject_all_policy("print policy mode '${other}' is not allow-all; denied by default"),
     }
-    try {
-        let (text, _pol): (str, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, root, session_id, prompt, pol.clone())?
-        text
-    } catch {
-        std.sys.IoError { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "session or file I/O failed" },
-        std.Malformed { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "internal JSON encoding failed" },
-        deepseek.ProviderError { kind, message, status, retry_after_ms } => fail deepseek.ProviderError { kind, message, status, retry_after_ms },
+    // N2: the loop now returns (Result, policy) instead of failing, so
+    // the caller always receives the evolved policy; print discards it
+    // (single-shot) and maps the Err arm back to ProviderError exactly
+    // as the old catch did.
+    let (r, _pol): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, root, session_id, prompt, pol.clone())
+    match r {
+        .Ok(t) => t,
+        .Err(e) => match e {
+            agent.RunError.Provider { error } => fail error,
+            agent.RunError.Io { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "session or file I/O failed" },
+            agent.RunError.Malformed { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "internal JSON encoding failed" },
+        },
     }
 }
 

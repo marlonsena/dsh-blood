@@ -223,13 +223,24 @@ pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
 /// loop itself, which owns Stdio in client mode; the stdin buffer lives
 /// in the policy so lines pipelined past a permission response survive
 /// into the next prompt.
+///
+/// Fail-closed construction (N3): the struct default for `mode` is
+/// `reject_all`, so a bare `ApprovalPolicy {}` denies everything instead
+/// of silently allowing all. Every permissive path must ask for it by
+/// name: `allow_all_policy()` (legacy entry points and CLI `print`) or
+/// `client_policy(session_id)` (ACP; the only policy ACP mode may use).
+/// Latent sibling risk, out of scope here: `deepseek.complete` in
+/// transport.blood treats a zero-value `CancelToken {}` as "not
+/// cancelled", so a caller that forgets to set the token gets a
+/// fail-open cancel check there; new callers must pass the token
+/// explicitly rather than relying on the zero value.
 pub struct agent.Approval {
     pub allowed: bool = false,
     pub reason: str = "",
 }
 
 pub struct agent.ApprovalPolicy {
-    pub mode: str = "allow_all",
+    pub mode: str = "reject_all",
     pub session_id: str = "",
     pub reject_reason: str = "",
     pub next_request_id: u64 = 1u64,
@@ -301,12 +312,51 @@ pub fn agent.args_summary(call: wire.ToolCall) -> str {
     std.text.from_utf8_lossy(bytes.view_of())
 }
 
+/// Raw-input JSON token for a tool call, mirroring the replay shape in
+/// `acp.tool_call_line`: the arguments verbatim when they parse as JSON,
+/// otherwise the (truncated) `args_summary` as a JSON string. Pure.
+priv fn raw_input_json(call: wire.ToolCall) -> str {
+    let parsed: bool = try {
+        let _v: std.json.Value = std.json.decode<std.json.Value>(call.arguments.clone())?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if parsed {
+        call.arguments.clone()
+    } else {
+        agent.pjs(agent.args_summary(call.clone()))
+    }
+}
+
+/// Builds the live `tool_call` session update emitted before a client
+/// permission consult, with the same shape the post-turn replay in
+/// `acp.tool_call_line` produces (`title` = tool name, `kind` other,
+/// `status` in_progress, `rawInput` = parsed args or summary string),
+/// so a client sees the tool it is being asked to approve. Pure.
+pub fn agent.build_tool_call_update(session_id: str, call: wire.ToolCall) -> str {
+    let upd: str = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":"
+    upd.push(agent.pjs(call.id.clone()))
+    upd.push(",\"title\":")
+    upd.push(agent.pjs(call.name.clone()))
+    upd.push(",\"kind\":\"other\",\"status\":\"in_progress\",\"rawInput\":")
+    upd.push(agent.raw_input_json(call.clone()))
+    upd.push("}")
+    let out: str = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":"
+    out.push(agent.pjs(session_id.clone()))
+    out.push(",\"update\":")
+    out.push(upd.clone())
+    out.push("}}")
+    out
+}
+
 /// Builds the agent-to-client `session/request_permission` request for
 /// `id_token`, mirroring `acp.request_permission_line` and the official
 /// bridge (`packages/acp/acp/src/index.ts`): `sessionId`, a `toolCall`
-/// carrying only the call id, and the one-shot `allow-once` /
-/// `reject-once` options. The tool name and args summary travel in the
-/// consult, not the wire shape the official client expects.
+/// carrying the call id plus `title` (tool name) and `rawInput` (parsed
+/// args object when parseable, else the summary string) so the client
+/// approves with the tool and its arguments in view, and the one-shot
+/// `allow-once` / `reject-once` options.
 pub fn agent.build_permission_request(id_token: str, session_id: str, call: wire.ToolCall) -> str {
     let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
     out.push(agent.pjs(id_token.clone()))
@@ -314,6 +364,10 @@ pub fn agent.build_permission_request(id_token: str, session_id: str, call: wire
     out.push(agent.pjs(session_id.clone()))
     out.push(",\"toolCall\":{\"toolCallId\":")
     out.push(agent.pjs(call.id.clone()))
+    out.push(",\"title\":")
+    out.push(agent.pjs(call.name.clone()))
+    out.push(",\"rawInput\":")
+    out.push(agent.raw_input_json(call.clone()))
     out.push("},\"options\":[")
     out.push("{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},")
     out.push("{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}")
@@ -321,15 +375,32 @@ pub fn agent.build_permission_request(id_token: str, session_id: str, call: wire
     out
 }
 
-/// True when `line` is the `session/cancel` notification. Pure.
-pub fn agent.is_session_cancel(line: str) -> bool {
+/// True when `line` is the `session/cancel` notification addressed to
+/// `session_id`. The notification shape (as dispatched in acp) carries
+/// the id at `params.sessionId`. When the notification carries a
+/// sessionId and the policy has one, they must match; when either side
+/// omits it the historic any-session behavior is kept (backward compat).
+/// Pure.
+pub fn agent.is_session_cancel(line: str, session_id: str) -> bool {
     let root: Option<std.json.Value> = try {
         Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
     } catch {
         std.json.Bad { .. } => Option.None,
     }
     match root {
-        .Some(v) => agent.astr(v, "method") == "session/cancel",
+        .Some(v) => {
+            if agent.astr(v.clone(), "method") != "session/cancel" {
+                return false
+            }
+            let notified: str = match agent.aget(v.clone(), "params") {
+                .Some(params) => agent.astr(params, "sessionId"),
+                .None => "",
+            }
+            if notified.len() > 0u64 && session_id.len() > 0u64 && notified != session_id {
+                return false
+            }
+            true
+        },
         .None => false,
     }
 }
@@ -399,6 +470,16 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
         "client" => {
             let expected: str = "perm-${policy.next_request_id}"
             policy.next_request_id = policy.next_request_id + 1u64
+            // N1: show the tool BEFORE asking. Emit the live `tool_call`
+            // session update (title + rawInput, replay shape) first; a
+            // client that cannot receive it must not approve blind, so
+            // a write failure denies by default like a failed request.
+            let upd_line: str = agent.build_tool_call_update(policy.session_id.clone(), call.clone())
+            upd_line.push("\n")
+            match try std.sys.Stdio.write_out(upd_line.clone()) {
+                .Ok(_) => (),
+                .Err(_) => return (agent.Approval { allowed: false, reason: "cannot send tool_call update to client; denied by default" }, policy),
+            }
             let req: str = agent.build_permission_request(expected.clone(), policy.session_id.clone(), call.clone())
             let wire_line: str = req
             wire_line.push("\n")
@@ -411,7 +492,7 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
                 match first {
                     .Some(line) => {
                         policy.stdin_buf = rest.clone()
-                        if agent.is_session_cancel(line.clone()) {
+                        if agent.is_session_cancel(line.clone(), policy.session_id.clone()) {
                             policy.cancelled = true
                             return (agent.Approval { allowed: false, reason: "cancelled by client (session/cancel)" }, policy)
                         }
@@ -492,8 +573,10 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
 }
 
 /// Dispatch with the named allow-all policy (the pre-phase-4 behavior,
-/// kept for existing callers and tests). New paths should pass an
-/// explicit policy via `dispatch_with_policy`.
+/// kept for existing callers and tests). This is an EXPLICIT allow-all
+/// choice at this call site, not a default: ACP must use
+/// `client_policy` via `dispatch_with_policy`, and new callers must
+/// choose their policy explicitly there too.
 pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let (outcome, _pol): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), agent.allow_all_policy())
     outcome
@@ -501,7 +584,9 @@ pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome n
 
 /// Legacy unrooted entry point kept for compatibility: derives the
 /// workspace root from `$PWD`. When PWD is unset the rooted tools refuse
-/// with an error instead of running unconfined.
+/// with an error instead of running unconfined. Like `dispatch_in_root`
+/// it names `allow_all_policy()` explicitly; it is not a safe default
+/// for new callers (ACP uses `client_policy`).
 pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let root: str = match std.sys.Env.var("PWD") {
         .Some(p) => p,
@@ -751,11 +836,27 @@ priv fn system_data(msg_id: str, text: str) -> str fails { std.Malformed } {
     out
 }
 
+/// Failure of one `run_once_with_policy` turn, carried in the `Err` arm
+/// of its result so the evolved `ApprovalPolicy` can travel back to the
+/// caller on BOTH paths (N2): a failed turn must never roll the policy
+/// back to its pre-turn clone (that would reuse `perm-<n>` ids and
+/// resurrect already-consumed buffered stdin lines). The original
+/// error values ride along verbatim so existing callers keep their
+/// exact error mapping.
+pub enum agent.RunError {
+    Provider { error: deepseek.ProviderError },
+    Io { error: std.sys.IoError },
+    Malformed { error: std.Malformed },
+}
+
 /// Runs one prompt to completion under an explicit approval policy.
 /// Session events follow the loop order of SPEC-motor 2.1 minimum
-/// vocabulary. Returns the final assistant text plus the evolved policy
-/// (request-id counter, buffered stdin lines, cancel flag) for the
-/// caller to keep. A fresh turn always starts uncancelled: the flag is
+/// vocabulary. Returns `(result, evolved policy)` on BOTH the Ok and
+/// the Err path: `result` carries the final assistant text or the
+/// turn's `RunError`, and the policy always reflects everything the
+/// turn consumed (request-id counter, buffered stdin lines, cancel
+/// flag) for the caller to keep — never a pre-turn clone. A fresh turn
+/// always starts uncancelled: the flag is
 /// cleared on entry, so a between-prompts `session/cancel` (consumed by
 /// the ACP loop while no turn is in flight) has no effect on later
 /// prompts. Cancel windows inside a turn: the flag is checked at every
@@ -772,9 +873,11 @@ pub fn agent.run_once_with_policy(
     session_id: str,
     user_prompt: str,
     policy: agent.ApprovalPolicy,
-) -> (str, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let policy: agent.ApprovalPolicy = policy.clone()
     policy.cancelled = false
+    let result: Result<str, agent.RunError> = Result.Ok("")
+    try {
     let messages: Vec<wire.WireMessage> = Vec.new()
     messages.push(wire.WireMessage {
         role: "system",
@@ -868,12 +971,21 @@ pub fn agent.run_once_with_policy(
     }
     let reason_kind: str = if policy.cancelled { "cancelled" } else if finished { "completed" } else { "blocked" }
     writer.append("turn/end", agent.now_ms(), "{\"turn\":1,\"reason\":{\"kind\":\"${reason_kind}\"}}", false, Vec.new())?
-    (final_text, policy)
+    result = Result.Ok(final_text.clone())
+    } catch {
+        deepseek.ProviderError { kind, message, status, retry_after_ms } => result = Result.Err(agent.RunError.Provider { error: deepseek.ProviderError { kind, message, status, retry_after_ms } }),
+        std.sys.IoError { kind, path } => result = Result.Err(agent.RunError.Io { error: std.sys.IoError { kind, path } }),
+        std.Malformed { at } => result = Result.Err(agent.RunError.Malformed { error: std.Malformed { at } }),
+    }
+    (result, policy.clone())
 }
 
 /// Runs one prompt to completion with the allow-all policy (the CLI
-/// `print` behavior, named in app/main). Returns the final assistant
-/// text. Session events follow the loop order of SPEC-motor 2.1.
+/// `print` behavior, named in app/main) — an explicit allow-all choice
+/// at this legacy entry point; ACP must use `client_policy` via
+/// `run_once_with_policy`, and new callers must choose explicitly.
+/// Returns the final assistant text. Session events follow the loop
+/// order of SPEC-motor 2.1.
 pub fn agent.run_once(
     api_key: str,
     base_url: str,
@@ -883,8 +995,15 @@ pub fn agent.run_once(
     session_id: str,
     user_prompt: str,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
-    let (text, _policy): (str, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, session_root, session_id, user_prompt, agent.allow_all_policy())?
-    text
+    let (r, _policy): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, session_root, session_id, user_prompt, agent.allow_all_policy())
+    match r {
+        .Ok(t) => t,
+        .Err(e) => match e {
+            agent.RunError.Provider { error } => fail error,
+            agent.RunError.Io { error } => fail error,
+            agent.RunError.Malformed { error } => fail error,
+        },
+    }
 }
 
 test "tool argument parsing fills defaults and explicit fields" {
@@ -1152,11 +1271,19 @@ test "permission request builder shape, cancel detection, and summary truncation
     assert req.contains("\"method\":\"session/request_permission\"")
     assert req.contains("\"sessionId\":\"s-1\"")
     assert req.contains("\"toolCallId\":\"call-1\"")
+    // N1: the approver sees the tool name and its parsed arguments.
+    assert req.contains("\"title\":\"bash\"")
+    assert req.contains("\"rawInput\":{\"command\":\"ls\"}")
     assert req.contains("\"optionId\":\"allow-once\"")
     assert req.contains("\"optionId\":\"reject-once\"")
-    assert agent.is_session_cancel("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-1\"}}")
-    assert !agent.is_session_cancel(req.clone())
-    assert !agent.is_session_cancel("garbage")
+    assert agent.is_session_cancel("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-1\"}}", "s-1")
+    // Session-scoped cancel: another session's cancel does not match;
+    // a missing sessionId on either side keeps backward compat.
+    assert !agent.is_session_cancel("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-2\"}}", "s-1")
+    assert agent.is_session_cancel("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{}}", "s-1")
+    assert agent.is_session_cancel("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-2\"}}", "")
+    assert !agent.is_session_cancel(req.clone(), "s-1")
+    assert !agent.is_session_cancel("garbage", "s-1")
     let short: wire.ToolCall = wire.ToolCall { id: "c", name: "bash", arguments: "{\"command\":\"ls\"}" }
     assert agent.args_summary(short.clone()) == "{\"command\":\"ls\"}"
     let long_args: str = "{\"command\":\""
@@ -1168,4 +1295,94 @@ test "permission request builder shape, cancel detection, and summary truncation
     let summary: str = agent.args_summary(long_call.clone())
     assert summary.len() == 200u64
     assert summary.starts_with("{\"command\":\"")
+}
+
+test "tool_call update builder mirrors replay shape and precedes the permission request" {
+    let call: wire.ToolCall = wire.ToolCall { id: "call-9", name: "bash", arguments: "{\"command\":\"ls -la\"}" }
+    let upd: str = agent.build_tool_call_update("s-1", call.clone())
+    assert upd.contains("\"method\":\"session/update\"")
+    assert upd.contains("\"sessionId\":\"s-1\"")
+    assert upd.contains("\"sessionUpdate\":\"tool_call\"")
+    assert upd.contains("\"toolCallId\":\"call-9\"")
+    assert upd.contains("\"title\":\"bash\"")
+    assert upd.contains("\"kind\":\"other\"")
+    assert upd.contains("\"status\":\"in_progress\"")
+    assert upd.contains("\"rawInput\":{\"command\":\"ls -la\"}")
+    // Unparseable arguments stay opaque in the summary string (the
+    // args_summary path is wired in, not dead code).
+    let bad: wire.ToolCall = wire.ToolCall { id: "call-bad", name: "bash", arguments: "not json at all" }
+    let upd_bad: str = agent.build_tool_call_update("s-1", bad.clone())
+    assert upd_bad.contains("\"rawInput\":\"not json at all\"")
+    let req_bad: str = agent.build_permission_request("perm-1", "s-1", bad.clone())
+    assert req_bad.contains("\"title\":\"bash\"")
+    assert req_bad.contains("\"rawInput\":\"not json at all\"")
+    // Emission order in the consult is update first, request second;
+    // pin it on the composed wire lines (no stdout-capture seam exists
+    // in the unit harness, so this asserts the builders' contract).
+    let req: str = agent.build_permission_request("perm-1", "s-1", call.clone())
+    let both: str = upd.clone()
+    both.push("\n")
+    both.push(req.clone())
+    let upd_at: u64 = match try both.find("session/update") {
+        .Ok(i) => i,
+        .Err(_) => return,
+    }
+    let req_at: u64 = match try both.find("session/request_permission") {
+        .Ok(i) => i,
+        .Err(_) => return,
+    }
+    assert upd_at < req_at
+}
+
+test "ApprovalPolicy default is reject_all (fail-closed construction)" {
+    provide { std.sys.Host } {
+        let bare: agent.ApprovalPolicy = agent.ApprovalPolicy {}
+        assert bare.mode == "reject_all"
+        let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"touch nope.txt\",\"description\":\"must not run\"}" }
+        let (decision, _p): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(bare.clone(), call.clone())
+        assert !decision.allowed
+        // The named constructors still say what they mean.
+        assert agent.allow_all_policy().mode == "allow_all"
+        assert agent.client_policy("s-1").mode == "client"
+        assert agent.reject_all_policy("").mode == "reject_all"
+    }
+}
+
+test "failed turn keeps advanced policy: fresh perm id, buffered lines consumed once" {
+    provide { std.sys.Host } {
+        // Buffered stdin: perm-1 allow, perm-2 allow, then a pipelined
+        // line that must survive both consults untouched.
+        let buffered: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}\n"
+        buffered.push("{\"jsonrpc\":\"2.0\",\"id\":\"perm-2\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}\n")
+        buffered.push("pipelined-next\n")
+        let pol: agent.ApprovalPolicy = agent.client_policy("s-9")
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str(buffered.clone()))
+        let call1: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo one\",\"description\":\"first\"}" }
+        let (a1, p1): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(pol.clone(), call1.clone())
+        assert a1.allowed
+        assert p1.next_request_id == 2u64
+        // A turn that fails immediately (empty session root: session.open
+        // fails before any provider call) must return the ADVANCED
+        // policy on the Err path, never the pre-turn clone.
+        let (r, p2): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy("sk-test", "http://127.0.0.1:9", "deepseek-v4-flash", "/tmp", "", "sess-fail", "hi", p1.clone())
+        match r {
+            .Ok(_) => assert false,
+            .Err(agent.RunError.Io { .. }) => (),
+            .Err(_) => assert false,
+        }
+        assert p2.next_request_id == 2u64
+        assert p2.session_id == "s-9"
+        // Next consult uses a FRESH perm id (perm-2, answered from the
+        // buffer) instead of reusing perm-1, and the already-consumed
+        // perm-1 line is not re-dispatched.
+        let call2: wire.ToolCall = wire.ToolCall { id: "c2", name: "bash", arguments: "{\"command\":\"echo two\",\"description\":\"second\"}" }
+        let (a2, p3): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(p2.clone(), call2.clone())
+        assert a2.allowed
+        assert p3.next_request_id == 3u64
+        let (leftover, _rest): (Option<str>, std.bytes.Bytes) = agent.first_buffered_line(p3.stdin_buf.clone())
+        match leftover {
+            .Some(line) => assert line == "pipelined-next",
+            .None => assert false,
+        }
+    }
 }

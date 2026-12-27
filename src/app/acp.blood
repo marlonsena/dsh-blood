@@ -32,7 +32,11 @@
 ///   completion before the next top-level stdin line is dispatched.
 /// - Updates are committed events replayed from the session log after the
 ///   turn finishes, mirroring the bridge draining its output tail before
-///   settling `session/prompt` — never raw provider deltas.
+///   settling `session/prompt` — never raw provider deltas. One live
+///   exception: in client approval mode the loop emits the `tool_call`
+///   update (title + rawInput) BEFORE `session/request_permission`, so
+///   the client approves with the tool in view (N1); the replay still
+///   emits the full committed sequence after the turn.
 /// - Each prompt is a fresh agent run (no multi-turn history carryover yet);
 ///   MCP servers supplied to `session/new` are rejected, not mounted.
 /// - `session/list` covers sessions created on this connection only.
@@ -310,16 +314,23 @@ priv fn update_line(session_id: str, update_json: str) -> str {
 
 /// Builds the agent-to-client `session/request_permission` request with the
 /// same one-shot options the official bridge offers (`allow-once` /
-/// `reject-once`). The agent loop sends its own copy of this shape via
-/// `agent.build_permission_request` (the loop owns Stdio in client
-/// mode); this builder remains the framing reference pinned by tests.
-pub fn acp.request_permission_line(id_token: str, session_id: str, tool_call_id: str) -> str {
+/// `reject-once`); the `toolCall` object carries `toolCallId` plus
+/// `title` (tool name) and `rawInput` (already-encoded JSON token:
+/// parsed args object, or a JSON string summary). The agent loop sends
+/// its own copy of this shape via `agent.build_permission_request`
+/// (the loop owns Stdio in client mode); this builder remains the
+/// framing reference pinned by tests.
+pub fn acp.request_permission_line(id_token: str, session_id: str, tool_call_id: str, title: str, raw_input_json: str) -> str {
     let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
     out.push(id_token.clone())
     out.push(",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":")
     out.push(acp.js(session_id.clone()))
     out.push(",\"toolCall\":{\"toolCallId\":")
     out.push(acp.js(tool_call_id.clone()))
+    out.push(",\"title\":")
+    out.push(acp.js(title.clone()))
+    out.push(",\"rawInput\":")
+    out.push(raw_input_json.clone())
     out.push("},\"options\":[")
     out.push("{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},")
     out.push("{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}")
@@ -638,9 +649,12 @@ priv fn initialize_result() -> str {
 /// the server approval policy (client-mediated in ACP mode), replays
 /// committed updates, and appends the `session/prompt` result line.
 /// Returns the evolved policy so the caller keeps the request-id
-/// counter, the shared stdin buffer, and the cancel flag. A transport
-/// `Cancelled` failure settles the prompt as stopReason `cancelled`,
-/// not an error.
+/// counter, the shared stdin buffer, and the cancel flag. The policy
+/// returned by the loop is persisted on BOTH the Ok and the Err path
+/// (N2): a failed turn never rolls back to the pre-turn clone, so
+/// `perm-<n>` ids are never reused and already-consumed buffered lines
+/// are never re-dispatched. A transport `Cancelled` failure settles
+/// the prompt as stopReason `cancelled`, not an error.
 priv fn run_prompt(
     s: acp.Server,
     id_token: str,
@@ -664,29 +678,33 @@ priv fn run_prompt(
     let done_text: str = ""
     let err_msg: str = ""
     let cancelled_call: bool = false
-    try {
-        let (t, p2): (str, agent.ApprovalPolicy) = agent.run_once_with_policy(
-            s.api_key.clone(),
-            s.base_url.clone(),
-            rec.model.clone(),
-            rec.cwd.clone(),
-            s.root.clone(),
-            internal_id.clone(),
-            prompt.clone(),
-            pol.clone(),
-        )?
-        done_text = t.clone()
-        pol = p2.clone()
-    } catch {
-        deepseek.ProviderError { kind, message, .. } => {
-            if kind is deepseek.ErrKind.Cancelled {
-                cancelled_call = true
-            } else {
-                err_msg = message.clone()
-            }
+    // N2: the loop returns the advanced policy inside the same result
+    // on Ok and Err alike; persist it unconditionally (no pre-turn
+    // clone-restore on failure).
+    let (r, p2): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy(
+        s.api_key.clone(),
+        s.base_url.clone(),
+        rec.model.clone(),
+        rec.cwd.clone(),
+        s.root.clone(),
+        internal_id.clone(),
+        prompt.clone(),
+        pol.clone(),
+    )
+    pol = p2.clone()
+    match r {
+        .Ok(t) => done_text = t.clone(),
+        .Err(e) => match e {
+            agent.RunError.Provider { error } => {
+                if error.kind is deepseek.ErrKind.Cancelled {
+                    cancelled_call = true
+                } else {
+                    err_msg = error.message.clone()
+                }
+            },
+            agent.RunError.Io { .. } => err_msg = "session or file I/O failed",
+            agent.RunError.Malformed { .. } => err_msg = "internal JSON encoding failed",
         },
-        std.sys.IoError { .. } => err_msg = "session or file I/O failed",
-        std.Malformed { .. } => err_msg = "internal JSON encoding failed",
     }
     let _ = done_text.clone()
     if cancelled_call {
@@ -913,8 +931,18 @@ pub fn acp.Server.handle_line(
                     // dispatched here means no turn is in flight in the
                     // sequential loop, so the flag is recorded and then
                     // cleared when the next prompt starts.
-                    s.policy.cancelled = true
-                    std.sys.Stdio.eprintln("dsh-blood acp: session/cancel for ${acp.jstr(params.clone(), "sessionId")} (recorded; honored at permission waits and step/tool boundaries, not mid-stream)")
+                    // Session-scoped (low fix): when the notification
+                    // carries a sessionId and the policy already names
+                    // a session, a cancel for another session is
+                    // ignored; absent on either side keeps the historic
+                    // behavior. Same rule as `agent.is_session_cancel`.
+                    let cancel_sid: str = acp.jstr(params.clone(), "sessionId")
+                    if cancel_sid.len() > 0u64 && s.policy.session_id.len() > 0u64 && cancel_sid != s.policy.session_id {
+                        std.sys.Stdio.eprintln("dsh-blood acp: ignoring session/cancel for other session ${cancel_sid}")
+                    } else {
+                        s.policy.cancelled = true
+                        std.sys.Stdio.eprintln("dsh-blood acp: session/cancel for ${cancel_sid} (recorded; honored at permission waits and step/tool boundaries, not mid-stream)")
+                    }
                 },
                 _ => {
                     if acp.jhas(root.clone(), "id") {
@@ -1232,9 +1260,11 @@ test "permission policy never auto-approves and framing parses both outcomes" {
     assert acp.permission_decision("bash") == "cancelled"
     assert acp.permission_decision("read") == "cancelled"
     assert acp.permission_decision("") == "cancelled"
-    let req: str = acp.request_permission_line("42", "acp-1", "call-1")
+    let req: str = acp.request_permission_line("42", "acp-1", "call-1", "bash", "{\"command\":\"ls\"}")
     assert req.contains("\"method\":\"session/request_permission\"")
     assert req.contains("\"toolCallId\":\"call-1\"")
+    assert req.contains("\"title\":\"bash\"")
+    assert req.contains("\"rawInput\":{\"command\":\"ls\"}")
     assert req.contains("\"optionId\":\"allow-once\"")
     assert req.contains("\"optionId\":\"reject-once\"")
     let selected: str = "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}}"
@@ -1333,5 +1363,57 @@ test "server defaults to client-mediated approval; cancel sets flag and next pro
         assert (prompted.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY is not set")
         assert !srv.policy.cancelled
         assert srv.policy.session_id == sid
+    }
+}
+
+test "failed prompt persists the advanced policy (no perm-id reuse, buffer kept)" {
+    provide { std.sys.Host } {
+        // Empty session root makes session.open fail fast inside the
+        // turn (no network): the prompt settles as ERR_INTERNAL, and
+        // the policy the turn carried back must be the persisted one.
+        let srv: acp.Server = acp.new_server("sk-test", "http://127.0.0.1:9", "deepseek-v4-flash", "")
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert sid.len() > 0u64
+        // Simulate a policy already advanced by earlier turns: two
+        // permission requests consumed (next id 4... here 3 past two
+        // consults is represented directly), a pipelined line buffered,
+        // and a stale between-prompts cancel flag.
+        srv.policy.next_request_id = 4u64
+        srv.policy.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str("pipelined-next\n"))
+        srv.policy.cancelled = true
+        let prompted: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        assert prompted.len() == 1u64
+        assert (prompted.get_cloned(0u64) ?? "").contains("\"code\":-32603")
+        assert (prompted.get_cloned(0u64) ?? "").contains("session or file I/O failed")
+        // Err path persisted the returned policy: counter NOT rolled
+        // back, buffer NOT restored/re-dispatched, cancel cleared by
+        // the fresh turn, session id stamped.
+        assert srv.policy.next_request_id == 4u64
+        assert !srv.policy.cancelled
+        assert srv.policy.session_id == sid
+        let (lines, _rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(srv.policy.stdin_buf.clone())
+        assert lines.len() == 1u64
+        assert (lines.get_cloned(0u64) ?? "") == "pipelined-next"
+    }
+}
+
+test "session/cancel for another session is ignored once the policy names one" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert sid.len() > 0u64
+        // Stamp the policy session via a no-key prompt (existing path).
+        let prompted: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        assert (prompted.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY is not set")
+        assert srv.policy.session_id == sid
+        assert !srv.policy.cancelled
+        let other: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"some-other-session\"}}")
+        assert other.len() == 0u64
+        assert !srv.policy.cancelled
+        let own: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${sid}\"}}")
+        assert own.len() == 0u64
+        assert srv.policy.cancelled
     }
 }
