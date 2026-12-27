@@ -208,15 +208,18 @@ def density_round(n=20):
         "density_per_proc_mb": round((cum_vm[-1] if cum_vm else 0) / max(len(procs), 1), 2),
     }
 
-# Official equivalent: PROJECTION from the measured 269.6 MB web-idle
-# constant in benchmarks/RESULTS-engine-2026-12-26.md. Never spawned x20.
+# Official equivalent: MEASURED density of 20 isolated official ACP-profile
+# servers (benchmarks/measure_official_acp_density.py) parsed from
+# benchmarks/RESULTS-engine-2026-12-26.md measured section.
 eng = ROOT / "benchmarks" / "RESULTS-engine-2026-12-26.md"
 eng_text = eng.read_text(errors="ignore") if eng.exists() else ""
-m = re.search(r"web idle[^0-9]*(\d+\.\d+)\s*MB", eng_text) or re.search(r"(\d+\.\d+) MB per process", eng_text)
-official_idle = float(m.group(1)) if m else None
-if official_idle is None or official_idle < 50:
-    raise SystemExit("could not parse official web-idle RSS from RESULTS-engine-2026-12-26.md; refusing to guess")
-data["official_web_idle_mb"] = official_idle
+marker = "official density MEASURED"
+section = eng_text[eng_text.find(marker):] if marker in eng_text else ""
+m = re.search(r"\| 20 \| ([\d,]+\.\d) MB \| ([\d,]+\.\d) MB \|", section)
+if not m:
+    raise SystemExit("could not parse measured official ACP density (N=20 row) from RESULTS-engine; refusing to guess")
+data["official_vm20_mb"] = float(m.group(1).replace(",", ""))
+data["official_pss20_mb"] = float(m.group(2).replace(",", ""))
 
 # --- 5 ROUNDS of the whole measurement set ---
 rounds = []
@@ -261,7 +264,7 @@ finally:
 
 data["rounds"] = rounds
 data["density_n"] = rounds[0]["density_n"] if rounds else 20
-data["official_projected_mb"] = round(official_idle * max(data["density_n"], 1), 1)
+data["official_projected_mb"] = round(data["official_vm20_mb"] * max(data["density_n"], 1) / 20.0, 1)  # measured VmRSS at N=20, scaled if N differs
 data["bjq_matches"] = bjq_matches
 data["jq_matches"] = jq_matches
 bg_out = subprocess.run(["bgrep", "-c", "session", str(ROOT / "src")], capture_output=True).stdout
@@ -518,7 +521,7 @@ def grounded_rows():
         ("syscalls --version (strace -c)", sys_note_o, sys_note_b, sys_ratio),
         ("CPU user+sys --version", f"{cpu_o_s:.0f} ms", f"{cpu_b_s:.0f} ms", cpu_ratio),
         ("on-disk bytes (tree vs bin)", f"{tree_bytes:,} B" if tree_bytes else "?", f"{blood_bytes:,} B" if blood_bytes else "?", size_ratio),
-        ("20x acp blood memory", f"{D['official_projected_mb']:.0f} MB* proj", pss_txt, "" ),
+        ("20x acp memory (measured)", f"{D['official_vm20_mb']:.0f} MB VmRSS / {D['official_pss20_mb']:.0f} MB PSS", pss_txt, "" ),
     ], vm_txt
 
 grows, gvm = grounded_rows()
@@ -541,7 +544,7 @@ for i in range(int(9 * FPS)):
         d.text((84, 495), f"PSS fallback to VmRSS where smaps_rollup unreadable: {B['density_fallbacks']} pids", font=font(18), fill=MUT)
         d.text((84, 525), "syscalls: 3 runs each; blood identical x3, official = median (varies).", font=font(18), fill=MUT)
         d.text((84, 555), "CPU from /usr/bin/time -v (centisecond timer: blood 0 ms = <10 ms).", font=font(18), fill=MUT)
-        d.text((84, 585), "* official = projected VmRSS (not PSS). Tree = installed @deepseek-ai/dsh.", font=font(18), fill=MUT)
+        d.text((84, 585), "* official density = MEASURED 20x ACP-profile servers (VmRSS+PSS). Tree = installed @deepseek-ai/dsh.", font=font(18), fill=MUT)
     push(img)
 
 # --- 5 DENSITY (best round, count up to 20 + PSS line)
@@ -550,7 +553,7 @@ n_tot = D["density_n"]
 for step in range(n_tot + 4):
     for _ in range(int(0.4 * FPS)):
         img, d = base("PARALLEL DENSITY: 20x dsh-blood acp (best)", SUB)
-        col(d, 60, OFF, "OFFICIAL DSH", "projected (see below)")
+        col(d, 60, OFF, "OFFICIAL DSH", "measured ACP x20 (below)")
         col(d, 668, BLO, "DSH-BLOOD acp x N", "")
         shown = min(step, n_tot)
         total = cum[shown - 1] if shown else 0.0
@@ -559,15 +562,15 @@ for step in range(n_tot + 4):
         d.text((696, 250), f"sum VmRSS: {total:.1f} MB", font=font(34, True), fill=BLO)
         d.text((696, 300), f"sum PSS:   {total_pss:.1f} MB", font=font(27, True), fill=BLO)
         d.text((696, 345), f"per process: ~{B['density_per_proc_mb']:.2f} MB VmRSS", font=F_SM, fill=MUT)
-        d.text((88, 205), "not spawned x20 here", font=F_MED, fill=TXT)
-        d.text((88, 250), f"projected: {D['official_projected_mb']:.1f} MB", font=font(34, True), fill=OFF)
-        d.text((88, 305), f"= {n_tot} x {D['official_web_idle_mb']:.1f} MB measured web idle", font=F_SM, fill=MUT)
-        d.text((88, 345), "PROJECTED from measured idle, not measured", font=font(18), fill=OFF)
+        d.text((88, 205), "20 real servers measured", font=F_MED, fill=TXT)
+        d.text((88, 250), f"measured: {D['official_vm20_mb']:.1f} MB", font=font(34, True), fill=OFF)
+        d.text((88, 305), f"= 20 x ACP-profile servers (VmRSS), PSS {D['official_pss20_mb']:.1f} MB", font=F_SM, fill=MUT)
+        d.text((88, 345), "MEASURED spawned servers (measure_official_acp_density.py)", font=font(18), fill=OFF)
         bar(d, 696, 400, 480, shown / max(n_tot, 1), BLO)
         bar(d, 88, 400, 480, 1.0, OFF)
         if step >= n_tot:
             d.text((696, 460), f"20x PSS {total_pss:.1f} MB (fallback {B['density_fallbacks']})", font=F_MED, fill=BLO)
-            d.text((88, 460), f"20x would project to {D['official_projected_mb']:.0f} MB", font=F_MED, fill=OFF)
+            d.text((88, 460), f"20x measured: {D['official_vm20_mb']:.0f} MB VmRSS / {D['official_pss20_mb']:.0f} MB PSS", font=F_MED, fill=OFF)
         push(img)
 
 # --- 6 TOOL RACES (best of 5 rounds, 6s each)
@@ -606,8 +609,8 @@ for i in range(int(7 * FPS)):
     rows = [
         ("startup --version", f"{om:.1f} ms", f"{bm:.1f} ms", f"{om/max(bm,0.01):.0f}x"),
         ("RSS --version", f"{ro:.1f} MB", f"{rb:.1f} MB", f"{ro/max(rb,0.01):.1f}x"),
-        (f"{n_tot}x acp (official proj.*)", f"{D['official_projected_mb']:.0f} MB*", f"{B['density_total_mb']:.1f} MB VmRSS", f"{D['official_projected_mb']/max(B['density_total_mb'],0.01):.0f}x*"),
-        (f"20x acp PSS (blood, grounded)", f"n/a (proj. VmRSS*)", f"{B['density_pss_total_mb']:.1f} MB PSS", ""),
+        (f"{n_tot}x acp (official measured)", f"{D['official_vm20_mb']:.0f} MB VmRSS", f"{B['density_total_mb']:.1f} MB VmRSS", f"{D['official_vm20_mb']/max(B['density_total_mb'],0.01):.0f}x"),
+        (f"20x acp PSS (measured)", f"{D['official_pss20_mb']:.0f} MB PSS", f"{B['density_pss_total_mb']:.1f} MB PSS", f"{D['official_pss20_mb']/max(B['density_pss_total_mb'],0.01):.0f}x"),
         ("repo search", f"{B['search_other_ms']:.1f} ms", f"{B['search_blood_ms']:.1f} ms", f"{B['search_other_ms']/max(B['search_blood_ms'],0.01):.2f}x"),
         ("bjq vs jq NDJSON", f"{B['jq_ms']:.1f} ms", f"{B['bjq_ms']:.1f} ms", f"{B['jq_ms']/max(B['bjq_ms'],0.01):.2f}x"),
         ("syscalls --version (strace -c)", f"{syso:,}" if syso else "n/a", f"{sysb:,}" if sysb else "n/a", sys_ratio_sb),
@@ -622,7 +625,7 @@ for i in range(int(7 * FPS)):
         d.text((x1, y), a, font=font(19), fill=TXT)
         d.text((x2, y), b, font=font(19, True), fill=BLO)
         d.text((x3, y), ratio, font=font(19), fill=TXT)
-    d.text((60, 595), "* official density = projected from measured 269.6 MB web idle x20, not spawned. PSS is blood-only grounded.", font=font(17), fill=OFF)
+    d.text((60, 595), "official density = MEASURED 20x ACP-profile servers VmRSS+PSS (measure_official_acp_density.py).", font=font(17), fill=OFF)
     d.text((60, 628), f"dsh-blood {blood_bytes:,} B. Re-record: bash benchmarks/demo/demo.sh", font=font(17), fill=MUT)
     push(img)
 
