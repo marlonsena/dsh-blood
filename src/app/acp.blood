@@ -13,20 +13,37 @@
 /// and waits for the client's answer on stdin before executing; only a
 /// selected `allow-once` executes, everything else (reject-once,
 /// cancelled, error, malformed, EOF) becomes a tool error result and
-/// the model continues. There is no timeout read on the Stdio seam, so
-/// a client that never answers blocks the consult until EOF.
+/// the model continues. Lines read during the wait that are not the
+/// pending answer (a pipelined prompt, a notification, garbage) are
+/// preserved: they are re-queued into `policy.stdin_buf` and this
+/// loop dispatches them after the turn, in order, exactly once, so
+/// pipelining during a prompt no longer loses requests. The wait
+/// has a deadline (`DSH_BLOOD_PERMISSION_TIMEOUT_S`, default 120s,
+/// 0 = wait forever) checked at read boundaries, after which the
+/// consult denies and the turn continues. Remaining window: Stdio
+/// has no timed read, so a client that sends nothing at all blocks
+/// in `read_in` until its first byte or EOF (polling fd 0 would
+/// need the `std.sys.Poll` service, outside this package's caps).
 /// Cancel windows that work in this sequential loop: a
-/// `session/cancel` line consumed while a permission consult waits on
-/// stdin (including pipelined lines already in the shared stdin
-/// buffer), the cancel checks at step/tool boundaries, and the
-/// transport token checked before spawn, between retries, and at curl
-/// chunk boundaries. A cancel arriving while a provider stream or a
-/// bash tool is running is NOT seen until the current step yields
-/// (next permission wait or step end); there is no concurrent stdin
-/// reader (Blood `fork` would need a shareable Stdio service). Lines
-/// buffered past a permission response stay in the policy buffer for
-/// the next prompt; unmatched lines drained during a consult wait are
-/// dropped, so clients must not pipeline requests during a prompt.
+/// `session/cancel` line consumed while a permission consult waits
+/// on stdin (including pipelined lines already in the shared stdin
+/// buffer), the cancel checks at step/tool boundaries, the
+/// transport token checked before spawn, between retries, in
+/// backoff-sleep slices, and at curl chunk boundaries, and the
+/// shared Atomic token polled between bash read slices (the bash
+/// runner aborts its process group within ~51ms of the flag being
+/// set; dispatch seeds it from the policy flag). Windows that
+/// remain, precisely: a cancel arriving while a provider stream
+/// runs is seen only at the next step boundary or consult (the
+/// transport token is a per-step snapshot); during bash it is
+/// honored only if a concurrent setter exists, and none does in
+/// production wiring yet. The concurrent stdin reader was probed
+/// (fork + the shareable Stdio service compiles and works
+/// standalone) but integrating it needs a `std.tasks.Tasks`
+/// needs-cascade into `app/main` (outside this batch's scope) plus
+/// sole-reader arbitration with the consult, so this build has no
+/// concurrent reader; the bash token seam and the step-boundary
+/// checks carry cancel until that lands.
 /// Other limits:
 /// - The loop is sequential: `session/prompt` runs the agent loop to
 ///   completion before the next top-level stdin line is dispatched.
@@ -37,7 +54,12 @@
 ///   update (title + rawInput) BEFORE `session/request_permission`, so
 ///   the client approves with the tool in view (N1); the replay still
 ///   emits the full committed sequence after the turn.
-/// - Each prompt is a fresh agent run (no multi-turn history carryover yet);
+/// - One session file per ACP session: the first prompt creates
+///   `session.v4.jsonl.zstd` for the session id, later prompts
+///   `open_append` the same file (torn-tail truncation + seq resume
+///   in `session.blood`), stamped as turns 1, 2, ...; replay emits
+///   only the current prompt's events. Each prompt is still a fresh
+///   agent run (no multi-turn history carryover yet);
 ///   MCP servers supplied to `session/new` are rejected, not mounted.
 /// - `session/list` covers sessions created on this connection only.
 namespace acp
@@ -312,32 +334,6 @@ priv fn update_line(session_id: str, update_json: str) -> str {
     out
 }
 
-/// Builds the agent-to-client `session/request_permission` request with the
-/// same one-shot options the official bridge offers (`allow-once` /
-/// `reject-once`); the `toolCall` object carries `toolCallId` plus
-/// `title` (tool name) and `rawInput` (already-encoded JSON token:
-/// parsed args object, or a JSON string summary). The agent loop sends
-/// its own copy of this shape via `agent.build_permission_request`
-/// (the loop owns Stdio in client mode); this builder remains the
-/// framing reference pinned by tests.
-pub fn acp.request_permission_line(id_token: str, session_id: str, tool_call_id: str, title: str, raw_input_json: str) -> str {
-    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
-    out.push(id_token.clone())
-    out.push(",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":")
-    out.push(acp.js(session_id.clone()))
-    out.push(",\"toolCall\":{\"toolCallId\":")
-    out.push(acp.js(tool_call_id.clone()))
-    out.push(",\"title\":")
-    out.push(acp.js(title.clone()))
-    out.push(",\"rawInput\":")
-    out.push(raw_input_json.clone())
-    out.push("},\"options\":[")
-    out.push("{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},")
-    out.push("{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}")
-    out.push("]}}")
-    out
-}
-
 /// Reads the client's `session/request_permission` response outcome:
 /// `selected`, `cancelled`, or `unknown` for anything else. Pure.
 pub fn acp.permission_outcome(response_line: str) -> str {
@@ -445,13 +441,32 @@ priv fn has_nonempty_list(v: std.json.Value, key: str) -> bool {
     }
 }
 
-/// Replays one finished prompt's committed session events as ACP updates,
-/// in log order, and derives the stop reason from the `turn/end` event.
+/// Line count of the existing session file for `id` (0 when absent or
+/// unreadable): the replay offset for the prompt about to append, so
+/// a multi-prompt session replays only the current prompt's events.
+priv fn existing_line_count(root: str, cwd: str, id: str) -> u64 needs { std.sys.Fs } {
+    let got: Option<Vec<str>> = try {
+        Option.Some { value: session.read_lines(session.session_path(root, cwd.clone(), id.clone()))? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match got {
+        .Some(lines) => lines.len(),
+        .None => 0u64,
+    }
+}
+
+/// Replays one finished prompt's committed session events (from log
+/// line `from_line`, the offset captured before the prompt appended)
+/// as ACP updates, in log order, and derives the stop reason from
+/// the `turn/end` event.
 priv fn updates_from_log(
     root: str,
     cwd: str,
     internal_id: str,
     session_id: str,
+    from_line: u64,
 ) -> (Vec<str>, str) needs { std.sys.Fs } {
     let lines: Vec<str> = Vec.new()
     let failed: bool = false
@@ -462,7 +477,7 @@ priv fn updates_from_log(
         std.Malformed { .. } => failed = true,
     }
     let _ = failed
-    acp.updates_from_lines(lines, session_id)
+    acp.updates_from_lines(lines, session_id, from_line)
 }
 
 /// Pure replay core over decoded log lines. Primary shapes are v4:
@@ -475,11 +490,16 @@ priv fn updates_from_log(
 /// Missing or malformed pieces skip that chunk; replay never fails.
 /// A `tool/call` event whose id was already emitted from a
 /// `tool-call-chunks` record is not emitted twice.
-priv fn updates_from_lines(lines: Vec<str>, session_id: str) -> (Vec<str>, str) {
+/// Lines before `from_line` belong to earlier prompts of the same
+/// session file and are skipped (the header is line 0).
+priv fn updates_from_lines(lines: Vec<str>, session_id: str, from_line: u64) -> (Vec<str>, str) {
     let out: Vec<str> = Vec.new()
     let stop_reason: str = "end_turn"
     let emitted_calls: Vec<str> = Vec.new()
     for li in 0u64..lines.len() {
+        if li < from_line {
+            continue
+        }
         let line: str = lines.get_cloned(li) ?? ""
         let root_v: Option<std.json.Value> = try {
             Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
@@ -654,7 +674,13 @@ priv fn initialize_result() -> str {
 /// (N2): a failed turn never rolls back to the pre-turn clone, so
 /// `perm-<n>` ids are never reused and already-consumed buffered lines
 /// are never re-dispatched. A transport `Cancelled` failure settles
-/// the prompt as stopReason `cancelled`, not an error.
+/// the prompt as stopReason `cancelled`, not an error. Session
+/// wiring: ONE file per ACP session — the session id itself is the
+/// session-file id; the first prompt creates
+/// `session.v4.jsonl.zstd` for it and every later prompt reopens the
+/// same file via `open_append` (torn-tail truncation + seq resume),
+/// stamped as turn `prompt_count + 1`. `session/list` and
+/// `session/resume` therefore keep mapping one record to one file.
 priv fn run_prompt(
     s: acp.Server,
     id_token: str,
@@ -674,14 +700,15 @@ priv fn run_prompt(
         out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "prompt has no text content"))
         return (out, pol)
     }
-    let internal_id: str = "${rec.session_id}-p${rec.prompt_count + 1u64}"
+    let internal_id: str = rec.session_id.clone()
+    let from_line: u64 = acp.existing_line_count(s.root.clone(), rec.cwd.clone(), internal_id.clone())
     let done_text: str = ""
     let err_msg: str = ""
     let cancelled_call: bool = false
     // N2: the loop returns the advanced policy inside the same result
     // on Ok and Err alike; persist it unconditionally (no pre-turn
     // clone-restore on failure).
-    let (r, p2): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy(
+    let (r, p2): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending(
         s.api_key.clone(),
         s.base_url.clone(),
         rec.model.clone(),
@@ -690,6 +717,7 @@ priv fn run_prompt(
         internal_id.clone(),
         prompt.clone(),
         pol.clone(),
+        rec.prompt_count + 1u64,
     )
     pol = p2.clone()
     match r {
@@ -720,6 +748,7 @@ priv fn run_prompt(
         rec.cwd.clone(),
         internal_id.clone(),
         rec.session_id.clone(),
+        from_line,
     )
     for line in updates {
         out.push(line.clone())
@@ -1260,7 +1289,10 @@ test "permission policy never auto-approves and framing parses both outcomes" {
     assert acp.permission_decision("bash") == "cancelled"
     assert acp.permission_decision("read") == "cancelled"
     assert acp.permission_decision("") == "cancelled"
-    let req: str = acp.request_permission_line("42", "acp-1", "call-1", "bash", "{\"command\":\"ls\"}")
+    // The dead ACP mirror builder is gone: framing tests pin the
+    // single production builder in agent.blood instead.
+    let call: wire.ToolCall = wire.ToolCall { id: "call-1", name: "bash", arguments: "{\"command\":\"ls\"}" }
+    let req: str = agent.build_permission_request("42", "acp-1", call.clone())
     assert req.contains("\"method\":\"session/request_permission\"")
     assert req.contains("\"toolCallId\":\"call-1\"")
     assert req.contains("\"title\":\"bash\"")
@@ -1293,7 +1325,7 @@ test "v4 replay: chunks, tool lifecycle with dedup, result status, blocked stop 
     lines.push("{\"type\":\"tool/call\",\"seq\":7,\"time\":1008,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"call-2\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}")
     lines.push("{\"type\":\"tool/result\",\"seq\":8,\"time\":1009,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"msg-tool-call-2\",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":\"call-2\"},\"toolCallId\":\"call-2\",\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}}}")
     lines.push("{\"type\":\"turn/end\",\"seq\":9,\"time\":1010,\"data\":{\"turn\":1,\"reason\":{\"kind\":\"blocked\"}}}")
-    let (out, stop_reason): (Vec<str>, str) = acp.updates_from_lines(lines, "acp-1")
+    let (out, stop_reason): (Vec<str>, str) = acp.updates_from_lines(lines, "acp-1", 0u64)
     assert out.len() == 7u64
     assert (out.get_cloned(0u64) ?? "").contains("\"sessionUpdate\":\"agent_thought_chunk\"")
     assert (out.get_cloned(0u64) ?? "").contains("\"messageId\":\"msg-asst-1\"")
@@ -1330,7 +1362,7 @@ test "replay stays graceful on legacy shapes, missing fields and content fallbac
     lines.push("{\"type\":\"tool/result\",\"seq\":5,\"time\":5,\"data\":{\"turn\":1,\"step\":4,\"isError\":true,\"message\":{\"tool_call_id\":\"c9\",\"content\":\"old err\"}}}")
     lines.push("{\"type\":\"tool/result\",\"seq\":6,\"time\":6,\"data\":{\"turn\":1,\"step\":4,\"message\":{\"id\":\"msg-tool-x\",\"role\":\"tool\",\"content\":[{\"type\":\"text\",\"text\":\"orphan\"}],\"isError\":true}}}")
     lines.push("{\"type\":\"turn/end\",\"seq\":7,\"time\":7,\"data\":{\"turn\":1,\"reason\":\"max-turns\"}}")
-    let (out, stop_reason): (Vec<str>, str) = acp.updates_from_lines(lines, "acp-2")
+    let (out, stop_reason): (Vec<str>, str) = acp.updates_from_lines(lines, "acp-2", 0u64)
     assert out.len() == 4u64
     assert (out.get_cloned(0u64) ?? "").contains("\"sessionUpdate\":\"agent_thought_chunk\"")
     assert (out.get_cloned(0u64) ?? "").contains("\"messageId\":\"m2\"")
@@ -1415,5 +1447,146 @@ test "session/cancel for another session is ignored once the policy names one" {
         let own: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${sid}\"}}")
         assert own.len() == 0u64
         assert srv.policy.cancelled
+    }
+}
+
+/// Extracts the `seq` of one decoded session log line (u64::MAX when
+/// absent or malformed). Test helper.
+priv fn line_seq(line: str) -> u64 {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    let seq_text: str = match root {
+        .Some(v) => acp.jnum_text(v, "seq"),
+        .None => "",
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(seq_text.clone())? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        .Some(n) => n,
+        .None => 18446744073709551615u64,
+    }
+}
+
+test "three ACP prompts append to exactly one session file with contiguous seq" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-acp-append")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let cwd: str = td.path()
+        // bogus:// base_url fails the transport's pre-spawn scheme
+        // gate (non-retryable, immediate) AFTER the session events
+        // of the turn are written: the prompts settle as internal
+        // errors, but the file wiring under test is fully exercised.
+        let srv: acp.Server = acp.new_server("sk-test", "bogus://x", "deepseek-v4-flash", root.clone())
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${cwd}\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert sid.len() > 0u64
+        for id in 10u64..13u64 {
+            let prompted: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi ${id}\"}]}}")
+            assert prompted.len() == 1u64
+            assert (prompted.get_cloned(0u64) ?? "").contains("\"code\":-32603")
+        }
+        assert srv.sessions.len() == 1u64
+        let rec: acp.SessionRec = srv.sessions.get_cloned(0u64) ?? acp.SessionRec {}
+        assert rec.prompt_count == 3u64
+        // Exactly one session artifact under the project dir, named
+        // for the ACP session id itself (no -p<n> per-prompt files).
+        let dir: str = std.path.join(root.clone(), session.project_key(cwd.clone()))
+        let sid_dir: str = std.path.join(dir.clone(), session.encode_segment(sid.clone()))
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(sid_dir.clone())?
+        let artifact_count: u64 = 0u64
+        for entry in entries.clone() {
+            if entry.name == "session.v4.jsonl.zstd" {
+                artifact_count = artifact_count + 1u64
+            }
+            assert !entry.name.contains("-p1")
+            assert !entry.name.contains("-p2")
+            assert !entry.name.contains("-p3")
+        }
+        assert artifact_count == 1u64
+        let legacy: bool = match try std.sys.Fs.exists(session.session_path(root.clone(), cwd.clone(), "${sid}-p1")) {
+            .Ok(b) => b,
+            .Err(_) => true,
+        }
+        assert !legacy
+        // Header + per-prompt events (turn/start, step/start,
+        // user/message, request/header, plus the system head on
+        // prompt 1 only) = 14 lines, seq 0..12 contiguous across
+        // prompt boundaries, turns stamped 1, 2, 3 at lines 1, 6, 10.
+        let path: str = session.session_path(root.clone(), cwd.clone(), sid.clone())
+        let lines: Vec<str> = session.read_lines(path.clone())?
+        assert lines.len() == 14u64
+        assert (lines.get_cloned(0u64) ?? "").contains("\"id\":\"${sid}\"")
+        for i in 1u64..lines.len() {
+            assert acp.line_seq(lines.get_cloned(i) ?? "") == i - 1u64
+        }
+        assert (lines.get_cloned(1u64) ?? "").contains("\"turn\":1")
+        assert (lines.get_cloned(6u64) ?? "").contains("\"turn\":2")
+        assert (lines.get_cloned(10u64) ?? "").contains("\"turn\":3")
+        let system_heads: u64 = 0u64
+        for i in 0u64..lines.len() {
+            if (lines.get_cloned(i) ?? "").contains("system/message") {
+                system_heads = system_heads + 1u64
+            }
+        }
+        assert system_heads == 1u64
+        // session/list still maps the one record to the one file.
+        let listed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/list\",\"params\":{}}")
+        assert (listed.get_cloned(0u64) ?? "").contains("\"sessionId\":\"${sid}\"")
+    }
+}
+
+test "ACP prompt via open_append recovers a torn-tail session file" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-acp-torn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let cwd: str = td.path()
+        let srv: acp.Server = acp.new_server("sk-test", "bogus://x", "deepseek-v4-flash", root.clone())
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${cwd}\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert sid.len() > 0u64
+        let path: str = session.session_path(root.clone(), cwd.clone(), sid.clone())
+        // Seed a session with one good event plus a doomed second
+        // event, then tear the tail frame short like a crash would.
+        {
+            let w: session.Writer = session.open(root.clone(), cwd.clone(), sid.clone(), 1700000000000u64)?
+            defer w.close_quiet()
+            w.append("turn/start", 1700000000001u64, "{\"turn\":1}", false, Vec.new())?
+            w.append("user/message", 1700000000002u64, "{\"id\":\"lost\"}", true, Vec.new())?
+        }
+        let raw: Vec<u8> = std.sys.Fs.read(path.clone())?
+        let cut: u64 = raw.len() - 4u64
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, cut)?
+        }
+        // A fresh ACP prompt reopens the SAME file through the
+        // append entrypoint: the torn frame is truncated and the
+        // new turn's events resume at the correct seq.
+        let prompted: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"after crash\"}]}}")
+        assert prompted.len() == 1u64
+        assert (prompted.get_cloned(0u64) ?? "").contains("\"code\":-32603")
+        let lines: Vec<str> = session.read_lines(path.clone())?
+        // header + surviving turn/start + new turn/start, step/start,
+        // system/message, user/message, request/header (5 new events;
+        // the prompt is turn 1 of this connection): the torn
+        // user/message is gone for good.
+        assert lines.len() == 7u64
+        for i in 1u64..lines.len() {
+            assert acp.line_seq(lines.get_cloned(i) ?? "") == i - 1u64
+        }
+        assert (lines.get_cloned(1u64) ?? "").contains("turn/start")
+        assert (lines.get_cloned(2u64) ?? "").contains("turn/start")
+        assert !(lines.get_cloned(2u64) ?? "").contains("lost")
+        assert (lines.get_cloned(6u64) ?? "").contains("request/header")
     }
 }

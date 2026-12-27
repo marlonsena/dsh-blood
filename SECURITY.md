@@ -31,11 +31,17 @@ report.
   reaches bash children.
 - Cancellation is partial: `session/cancel` takes effect between
   steps, before dispatch, and while waiting for a permission answer.
-  It does not interrupt an in-flight provider stream mid-chunk, the
-  retry backoff sleep, or a running bash command (up to its timeout).
-  A permission wait has no timeout and blocks until the client
-  answers or closes stdin; do not pipeline unrelated requests during
-  a prompt, as unrelated lines received during the wait are discarded.
+  The retry backoff sleep is now sliced and interruptible, and the
+  bash runner polls a shared cancel flag between output slices, but
+  no concurrent stdin reader is wired in production yet, so a cancel
+  arriving mid-provider-stream is only seen at the next step
+  boundary, and a cancel cannot reach a running bash command from
+  the client. A permission wait has a deadline
+  (`DSH_BLOOD_PERMISSION_TIMEOUT_S`, default 120s) checked at read
+  boundaries; a client that sends nothing can still block the wait
+  because stdio has no timed read in this build. Unrelated lines
+  received during a permission wait are preserved and dispatched
+  after the turn, in order.
 - In ACP (subprocess) mode, tool execution requires client approval:
   the engine first emits a `tool_call` session update and a
   `session/request_permission` carrying the tool title and raw input

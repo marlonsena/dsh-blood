@@ -14,8 +14,13 @@
 /// swallowed (main prints that error to stderr). Bounds (findings 12/25):
 /// idle timeout 300s between chunks (per-read), curl --max-time 600s per
 /// attempt, and a 64 MiB total cap on accumulated raw response bytes
-/// enforced incrementally in the read loop (abort on exceed). A slow-drip
-/// stream is therefore bounded by both the wall clock and the byte cap.
+/// enforced incrementally in the read loop (abort on exceed). Stress case
+/// 9 (valid-rate trickle) needs bounds the idle timeout cannot give, so
+/// one attempt also has a total stream duration cap (default 600s, env
+/// DSH_BLOOD_STREAM_MAX_S, 0 disables it leaving only curl --max-time) and
+/// a read-chunk count cap, both checked between chunks with the curl
+/// child aborted on exceed. A slow-drip stream is therefore bounded by
+/// the wall clock, the byte cap and the chunk cap.
 namespace deepseek
 
 pub const deepseek.STATUS_MARKER: str = "__DSH_BLOOD_HTTP__:";
@@ -28,14 +33,19 @@ pub struct deepseek.CurlTransport {
 /// Cooperative cancel token for one model call (phase 4). The agent loop
 /// owns the flag and snapshots it into a token per `complete_cancellable`
 /// call; the attempt loop checks it before spawning curl, before every
-/// retry, and at the top of every chunk-read iteration, aborting the curl
-/// child and failing with the distinct non-retryable `Cancelled` kind.
+/// retry, at the top of every chunk-read iteration, and between the
+/// <=100ms slices of the backoff sleep (a cancel during a retry wait of
+/// up to 10s aborts the sleep within one slice and fails with the
+/// distinct non-retryable `Cancelled` kind), aborting the curl child
+/// where one is running.
 /// Sequential limitation, stated plainly: in the current single-threaded
 /// ACP loop nothing can set the flag while the read loop is blocked in a
 /// chunk read, so the chunk-boundary check fires for flags set before the
-/// call (and between retries); a mid-stream client cancel is only seen
-/// once the loop yields to a stdin-reading point (permission wait) or the
-/// stream ends. See the agent approval policy docs.
+/// call (and between retries, now also mid-sleep at slice boundaries);
+/// a mid-stream client cancel is only seen once the loop yields to a
+/// stdin-reading point (permission wait) or the stream ends, and a
+/// cancel during a bash tool call is not seen at all (bash takes no
+/// token). See the agent approval policy docs.
 pub struct deepseek.CancelToken {
     pub cancelled: bool = false,
 }
@@ -55,6 +65,86 @@ pub const deepseek.MAX_RESPONSE_BYTES: u64 = 67108864u64;
 /// True once the accumulated raw response exceeds MAX_RESPONSE_BYTES.
 pub fn deepseek.response_over_cap(total: u64) -> bool {
     total > deepseek.MAX_RESPONSE_BYTES
+}
+
+/// Total stream duration cap per attempt, in seconds (default 600, the
+/// same value as curl --max-time: the transport cap exists so a trickle
+/// of valid chunks is cut between chunks with a clean Timeout error and
+/// the child aborted, not only when curl's own clock runs out).
+/// DSH_BLOOD_STREAM_MAX_S overrides it; 0 disables the transport cap
+/// (curl --max-time 600 remains the only wall-clock bound).
+pub const deepseek.DEFAULT_STREAM_MAX_S: u64 = 600u64;
+
+/// Parses the DSH_BLOOD_STREAM_MAX_S override. Pure over the raw env
+/// value: unset, empty, unparseable or overflowing all fall back to
+/// DEFAULT_STREAM_MAX_S; "0" parses to 0 (cap disabled).
+pub fn deepseek.stream_max_s_from(raw: Option<str>) -> u64 {
+    match raw {
+        .Some(s) => {
+            let t: str = s.trim().clone()
+            if t.len() == 0u64 {
+                return deepseek.DEFAULT_STREAM_MAX_S
+            }
+            let v: u64 = try {
+                std.num.parse_u64(t)?
+            } catch {
+                std.Malformed { .. } => return deepseek.DEFAULT_STREAM_MAX_S,
+                std.Overflow { .. } => return deepseek.DEFAULT_STREAM_MAX_S,
+            }
+            v
+        },
+        .None => deepseek.DEFAULT_STREAM_MAX_S,
+    }
+}
+
+/// The effective total stream duration cap from the environment.
+pub fn deepseek.stream_max_s() -> u64 needs { std.sys.Env } {
+    deepseek.stream_max_s_from(std.sys.Env.var("DSH_BLOOD_STREAM_MAX_S"))
+}
+
+/// True once the attempt's stream has run for at least `max_s` seconds.
+/// Pure over injected monotonic-clock readings (std.sys.Clock.now, ns):
+/// max_s == 0 disables the cap, and a now at or before the start (clock
+/// did not advance) never trips. Second-granular by design: the check
+/// runs between chunks, not on a timer.
+pub fn deepseek.stream_deadline_exceeded(start_ns: u64, now_ns: u64, max_s: u64) -> bool {
+    if max_s == 0u64 || now_ns <= start_ns {
+        return false
+    }
+    (now_ns - start_ns) / 1000000000u64 >= max_s
+}
+
+/// Read-chunk count cap per attempt: at most this many successful pipe
+/// reads (chunks delivered by curl) per attempt. A peer trickling tiny
+/// valid chunks forever hits this (or the duration cap) with the child
+/// aborted, instead of looping until curl --max-time with unbounded
+/// iterations; the byte cap alone does not bound tiny chunks.
+pub const deepseek.MAX_STREAM_CHUNKS: u64 = 2000000u64;
+
+/// True once the per-attempt chunk count exceeds MAX_STREAM_CHUNKS.
+pub fn deepseek.stream_chunks_over_cap(count: u64) -> bool {
+    count > deepseek.MAX_STREAM_CHUNKS
+}
+
+/// Interruptible backoff sleep: sleeps `delay_ms` (at most
+/// MAX_DELAY_MS by policy) in slices of at most BACKOFF_SLICE_MS,
+/// re-checking the cancel token between slices. Returns true when the
+/// token was (or became) cancelled before the delay elapsed, so the
+/// caller fails `Cancelled` immediately instead of sleeping through
+/// the whole backoff. The token is a by-value snapshot, so in the
+/// sequential loop only a pre-set token trips this today; the slicing
+/// is what makes a future shared token effective mid-sleep.
+pub fn deepseek.sleep_backoff(delay_ms: u64, token: deepseek.CancelToken) -> bool needs { std.sys.Clock } {
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        if token.cancelled {
+            return true
+        }
+        let slice: u64 = deepseek.backoff_slice_ms(remaining)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        remaining = remaining - slice
+    }
+    token.cancelled
 }
 
 priv fn config_quote(s: str) -> str {
@@ -707,6 +797,16 @@ priv fn attempt_files(
         std.sys.IoError { path } => fail transport_fail("cannot spawn curl: ${path}"),
     }
     child.close_stdin()
+    // Total-duration and chunk-count bounds for this attempt (stress
+    // case 9): the start reading is taken right after spawn, and both
+    // caps are checked between chunks below with the child aborted on
+    // exceed (the read_err path kills it). The duration cap fails with
+    // Timeout, which retry.blood already treats as retryable (a fresh
+    // attempt may finish inside the cap); the chunk cap fails
+    // MalformedResponse, non-retryable like the byte cap.
+    let stream_start_ns: u64 = std.sys.Clock.now()
+    let stream_max_s: u64 = deepseek.stream_max_s()
+    let chunk_count: u64 = 0u64
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let parser: wire.SseParser = wire.SseParser.new()
     let assembler: wire.Assembler = wire.Assembler.new()
@@ -720,11 +820,20 @@ priv fn attempt_files(
             read_err = Option.Some { value: deepseek.cancelled_error() }
             break
         }
+        // Total duration cap (stress case 9): a trickle of valid-rate
+        // chunks resets the 300s idle timeout on every read, so only a
+        // wall-clock bound from attempt start stops it before curl's
+        // --max-time. Checked between chunks; exceeded aborts the child
+        // via the read_err path below.
+        if deepseek.stream_deadline_exceeded(stream_start_ns, std.sys.Clock.now(), stream_max_s) {
+            read_err = Option.Some { value: deepseek.ProviderError { kind: deepseek.ErrKind.Timeout, message: "stream duration exceeds ${stream_max_s}s cap (DSH_BLOOD_STREAM_MAX_S)" } }
+            break
+        }
         let before: u64 = raw.len()
         // Idle timeout: 300s between chunks (per read, resets on every
-        // chunk). Residual slow-drip risk is accepted and documented in
-        // the file header: a peer sending tiny chunks inside each window
-        // keeps one attempt alive indefinitely.
+        // chunk). A peer sending tiny chunks inside each window is now
+        // bounded by the total duration and chunk count caps above;
+        // with DSH_BLOOD_STREAM_MAX_S=0 only curl --max-time remains.
         let n: u64 = try {
             child.read_stdout_within(mut raw, 300_000_000_000u64)?
         } catch {
@@ -742,6 +851,15 @@ priv fn attempt_files(
             break
         }
         if n == 0u64 {
+            break
+        }
+        // Chunk count cap (stress case 9): bound the number of pipe
+        // reads per attempt alongside the byte cap below, so a stream
+        // of tiny chunks cannot loop unboundedly inside the duration
+        // cap either.
+        chunk_count = chunk_count + 1u64
+        if deepseek.stream_chunks_over_cap(chunk_count) {
+            read_err = Option.Some { value: deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "stream exceeds ${deepseek.MAX_STREAM_CHUNKS} chunk cap" } }
             break
         }
         // Total response cap (finding 12): checked incrementally on every
@@ -870,8 +988,9 @@ priv fn attempt_once(
 /// token. The transport streams chunk bytes into the wire parser
 /// incrementally; partial output is kept in the assembler even when a
 /// later read fails. A set token fails the call with `Cancelled`
-/// (non-retryable) before spawn, between retries, and at chunk
-/// boundaries (aborting the curl child).
+/// (non-retryable) before spawn, between retries, mid-backoff-sleep
+/// (interruptible slices), and at chunk boundaries (aborting the curl
+/// child).
 pub fn deepseek.complete_cancellable(
     t: deepseek.CurlTransport,
     api_key: str,
@@ -898,7 +1017,12 @@ pub fn deepseek.complete_cancellable(
                 if !decision.retry {
                     fail e
                 }
-                std.sys.Clock.sleep(std.time.millis(decision.delay_ms.to_i64()))
+                // Interruptible backoff: a cancel during the wait fails
+                // Cancelled within one <=100ms slice instead of after
+                // the full delay (up to 10s).
+                if deepseek.sleep_backoff(decision.delay_ms, token.clone()) {
+                    fail deepseek.cancelled_error()
+                }
                 attempt = attempt + 1u64
             },
         }
@@ -1093,5 +1217,65 @@ test "cancel token: pre-set token fails Cancelled before any spawn and never ret
         let unset: deepseek.CancelToken = deepseek.CancelToken {}
         assert !unset.cancelled
         assert deepseek.cancelled_error().kind is deepseek.ErrKind.Cancelled
+    }
+}
+
+test "stream duration cap: deadline predicate over injected clock readings" {
+    // Default mirrors curl --max-time and Timeout stays retryable.
+    assert deepseek.DEFAULT_STREAM_MAX_S == 600u64
+    assert deepseek.is_retryable(deepseek.ErrKind.Timeout)
+    let start: u64 = 1000000000000u64
+    assert !deepseek.stream_deadline_exceeded(start, start, 600u64)
+    assert !deepseek.stream_deadline_exceeded(start, start + 599000000000u64, 600u64)
+    assert !deepseek.stream_deadline_exceeded(start, start + 599999999999u64, 600u64)
+    assert deepseek.stream_deadline_exceeded(start, start + 600000000000u64, 600u64)
+    assert deepseek.stream_deadline_exceeded(start, start + 600000000001u64, 600u64)
+    // Small caps used by operators/tests: boundary is exact at 1s.
+    assert !deepseek.stream_deadline_exceeded(start, start + 999999999u64, 1u64)
+    assert deepseek.stream_deadline_exceeded(start, start + 1000000000u64, 1u64)
+    // 0 disables the transport cap entirely (curl --max-time remains).
+    assert !deepseek.stream_deadline_exceeded(start, start + 999999999999999u64, 0u64)
+    // Clock not advancing (or going backwards) never trips.
+    assert !deepseek.stream_deadline_exceeded(start, start - 1u64, 1u64)
+}
+
+test "stream duration cap: DSH_BLOOD_STREAM_MAX_S parsing falls back to default" {
+    assert deepseek.stream_max_s_from(Option.None) == 600u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "" }) == 600u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "  " }) == 600u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "45" }) == 45u64
+    assert deepseek.stream_max_s_from(Option.Some { value: " 30 " }) == 30u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "0" }) == 0u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "abc" }) == 600u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "-5" }) == 600u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "1.5" }) == 600u64
+    assert deepseek.stream_max_s_from(Option.Some { value: "99999999999999999999999999" }) == 600u64
+}
+
+test "stream chunk cap: predicate boundary at 2000000 chunks" {
+    assert deepseek.MAX_STREAM_CHUNKS == 2000000u64
+    assert !deepseek.stream_chunks_over_cap(0u64)
+    assert !deepseek.stream_chunks_over_cap(deepseek.MAX_STREAM_CHUNKS - 1u64)
+    assert !deepseek.stream_chunks_over_cap(deepseek.MAX_STREAM_CHUNKS)
+    assert deepseek.stream_chunks_over_cap(deepseek.MAX_STREAM_CHUNKS + 1u64)
+    // The chunk cap fails MalformedResponse, non-retryable like byte cap.
+    assert !deepseek.is_retryable(deepseek.ErrKind.MalformedResponse)
+}
+
+test "interruptible sleep: pre-set token returns cancelled without the full backoff" {
+    provide { std.sys.Host } {
+        // 10000ms is the maximum backoff: if the sleep were not
+        // interruptible this test alone would take the full 10s (and
+        // then still return false). Pre-set token must trip at the
+        // first slice check, before any sleeping.
+        let cancelled: deepseek.CancelToken = deepseek.CancelToken { cancelled: true }
+        assert deepseek.sleep_backoff(10000u64, cancelled.clone())
+        assert deepseek.sleep_backoff(0u64, cancelled.clone())
+        // Unset token: zero delay returns immediately, a 1ms delay
+        // sleeps its single slice and completes not-cancelled.
+        let unset: deepseek.CancelToken = deepseek.CancelToken {}
+        assert !deepseek.sleep_backoff(0u64, unset.clone())
+        assert !deepseek.sleep_backoff(1u64, unset.clone())
+        assert !deepseek.is_retryable(deepseek.cancelled_error().kind)
     }
 }

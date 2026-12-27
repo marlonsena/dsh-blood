@@ -22,6 +22,15 @@
 ///   `sleep 30 & wait` leaves no orphan behind.
 /// - Each captured stream is byte-capped while reading (head+tail kept,
 ///   middle counted and marked truncated), and `timeoutMs` is clamped.
+/// - Cancellation: `bash_cancellable` / `bash_in_root_cancellable` take a
+///   shared `std.sync.Atomic<bool>` token (the transport's by-value
+///   `CancelToken` shape, but shareable across tasks so a concurrent
+///   setter can trip it mid-run). The read loop polls it at the top of
+///   every slice (stdout slice is 50ms, stderr 1ms), so a flag set
+///   mid-run aborts the whole process group within ~51ms; a pre-set
+///   flag returns the cancelled outcome before anything is spawned.
+///   The legacy `bash` / `bash_in_root` entry points delegate with a
+///   never-set token (unchanged behavior).
 namespace tools
 
 pub const tools.BASH_DEFAULT_TIMEOUT_MS: u64 = 120000u64;
@@ -169,6 +178,7 @@ pub fn tools.render_bash(
     exit_code: i64,
     signal: u64,
     timed_out: bool,
+    cancelled: bool,
     timeout_ms: u64,
 ) -> str {
     let out: str = ""
@@ -192,6 +202,10 @@ pub fn tools.render_bash(
         out.push("[timed out after ${timeout_ms}ms]\n")
         return out
     }
+    if cancelled {
+        out.push("[cancelled by client]\n")
+        return out
+    }
     if signal > 0u64 {
         out.push("[killed by signal: ${signal}]\n")
     }
@@ -207,6 +221,7 @@ priv fn tools.bash_core(
     description: str,
     timeout_ms: u64,
     workdir: str,
+    cancel: std.sync.Atomic<bool>,
 ) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if command.len() == 0u64 {
         return tools.Outcome { text: "Error: command is required", is_error: true }
@@ -215,6 +230,12 @@ priv fn tools.bash_core(
         return tools.Outcome { text: "Error: description is required", is_error: true }
     }
     let limit_ms: u64 = tools.clamp_timeout_ms(timeout_ms)
+    // Pre-set cancel: never spawn. The outcome is the cancelled render
+    // of an empty run, flagged as an error so the model treats the
+    // missing side effect as a failure, not a silent success.
+    if std.sync.Atomic.load(cancel, std.sync.Ordering.Acquire) {
+        return tools.Outcome { text: tools.render_bash("", "", -1i64, 0u64, false, true, limit_ms), is_error: true }
+    }
     // Confined calls (root non-empty) run inside the workspace: an empty
     // workdir means the root itself, a given workdir must resolve inside it.
     let effective_workdir: str = if root.len() == 0u64 {
@@ -256,6 +277,7 @@ priv fn tools.bash_core(
     let total_err: u64 = 0u64
     let started: u64 = std.sys.Clock.now()
     let timed_out: bool = false
+    let cancelled: bool = false
     let infra_error: bool = false
     let exit_code: i64 = -1i64
     let signal: u64 = 0u64
@@ -265,6 +287,13 @@ priv fn tools.bash_core(
         let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
         if elapsed_ms > limit_ms {
             timed_out = true
+            break
+        }
+        // Cancel poll between slices: the stdout read below blocks at
+        // most 50ms and the stderr read 1ms, so a token set mid-run is
+        // honored within ~51ms of being set (budget: ~200ms).
+        if std.sync.Atomic.load(cancel, std.sync.Ordering.Acquire) {
+            cancelled = true
             break
         }
         let n_out: u64 = match try child.read_stdout_within(mut scratch_out, 50_000_000u64) {
@@ -320,7 +349,7 @@ priv fn tools.bash_core(
             },
         }
     }
-    if timed_out {
+    if timed_out || cancelled {
         child.abort()
     } else if infra_error {
         child.abort()
@@ -369,8 +398,8 @@ priv fn tools.bash_core(
     let stdout: str = tools.materialize_stream(head_out.clone(), tail_out.clone(), total_out)
     let stderr: str = tools.materialize_stream(head_err.clone(), tail_err.clone(), total_err)
     tools.Outcome {
-        text: tools.render_bash(stdout, stderr, exit_code, signal, timed_out, limit_ms),
-        is_error: false,
+        text: tools.render_bash(stdout, stderr, exit_code, signal, timed_out, cancelled, limit_ms),
+        is_error: cancelled,
     }
 }
 
@@ -380,7 +409,21 @@ pub fn tools.bash(
     timeout_ms: u64,
     workdir: str,
 ) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    tools.bash_core("".clone(), command.clone(), description.clone(), timeout_ms, workdir.clone())
+    tools.bash_core("".clone(), command.clone(), description.clone(), timeout_ms, workdir.clone(), std.sync.Atomic.new<bool>(false))
+}
+
+/// Cancellable bash: `cancel` is a shared token any concurrent task may
+/// set; the read loop aborts the process group within ~51ms of the flag
+/// landing and reports the cancelled outcome (error) with whatever
+/// partial output was captured.
+pub fn tools.bash_cancellable(
+    command: str,
+    description: str,
+    timeout_ms: u64,
+    workdir: str,
+    cancel: std.sync.Atomic<bool>,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    tools.bash_core("".clone(), command.clone(), description.clone(), timeout_ms, workdir.clone(), cancel)
 }
 
 /// Confined bash: runs with cwd at the resolved workdir inside `root`
@@ -395,16 +438,35 @@ pub fn tools.bash_in_root(
     if root.trim().len() == 0u64 {
         return tools.Outcome { text: "Error: workspace root is required", is_error: true }
     }
-    tools.bash_core(root.clone(), command.clone(), description.clone(), timeout_ms, workdir.clone())
+    tools.bash_core(root.clone(), command.clone(), description.clone(), timeout_ms, workdir.clone(), std.sync.Atomic.new<bool>(false))
+}
+
+/// Confined cancellable bash (see `bash_cancellable`): the agent loop
+/// passes the approval policy's cancel state here so a cancel landing
+/// while the command runs kills the process group between read slices.
+pub fn tools.bash_in_root_cancellable(
+    root: str,
+    command: str,
+    description: str,
+    timeout_ms: u64,
+    workdir: str,
+    cancel: std.sync.Atomic<bool>,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if root.trim().len() == 0u64 {
+        return tools.Outcome { text: "Error: workspace root is required", is_error: true }
+    }
+    tools.bash_core(root.clone(), command.clone(), description.clone(), timeout_ms, workdir.clone(), cancel)
 }
 
 test "render_bash puts stdout first stderr block then exit marker last" {
-    let r: str = tools.render_bash("hello\n", "warn\n", 3i64, 0u64, false, 1000u64)
+    let r: str = tools.render_bash("hello\n", "warn\n", 3i64, 0u64, false, false, 1000u64)
     assert r == "hello\n[stderr]\nwarn\n[exit code: 3]"
-    let quiet: str = tools.render_bash("", "", 0i64, 0u64, false, 1000u64)
+    let quiet: str = tools.render_bash("", "", 0i64, 0u64, false, false, 1000u64)
     assert quiet == "(no output)\n"
-    let slow: str = tools.render_bash("part", "", -1i64, 0u64, true, 250u64)
+    let slow: str = tools.render_bash("part", "", -1i64, 0u64, true, false, 250u64)
     assert slow == "part\n[timed out after 250ms]\n"
+    let cancelled: str = tools.render_bash("part", "", -1i64, 0u64, false, true, 60000u64)
+    assert cancelled == "part\n[cancelled by client]\n"
 }
 
 test "clamp_timeout_ms defaults zero and caps at max" {
@@ -618,6 +680,81 @@ test "bash caps captured output with head tail truncation marker" {
         assert !mid.is_error
         assert !mid.text.contains("[truncated:")
         assert mid.text.len() == 40001u64
+    }
+}
+
+test "bash with pre-set cancel token spawns nothing and returns cancelled quickly" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let started: u64 = std.sys.Clock.now()
+        let out: tools.Outcome = tools.bash_cancellable("sleep 30", "pre-cancelled sleep", 60000u64, "", std.sync.Atomic.new<bool>(true))
+        let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000u64
+        assert out.is_error
+        assert out.text.contains("[cancelled by client]")
+        assert elapsed_ms < 5000u64
+    }
+}
+
+/// Forked setter for the cancel test: trips the shared token after
+/// a short delay, like a concurrent stdin reader would on
+/// `session/cancel`. (Under Tasks.Deterministic the setter fiber
+/// may complete before the spawn, exercising the pre-set path; the
+/// loop-top poll between slices is what honors a flag set truly
+/// mid-run once a PoolTasks-capable wiring exists.)
+priv fn tools.cancel_setter(flag: std.sync.Atomic<bool>) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(300i64))
+    std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+    7u64
+}
+
+test "bash cancel token set by forked task returns cancelled quickly and leaves no orphan sleep" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let flag: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            scope {
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { tools.cancel_setter(flag) };
+                let started: u64 = std.sys.Clock.now()
+                let out: tools.Outcome = tools.bash_cancellable("sleep 30 & echo GC:$!; wait", "background grandchild", 60000u64, "", flag)
+                let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000u64
+                assert out.is_error
+                assert out.text.contains("[cancelled by client]")
+                assert !out.text.contains("[timed out")
+                // Setter tripped at ~300ms; the abort must land well
+                // inside the bash timeout (60s) budget.
+                assert elapsed_ms < 10000u64
+                let joined: u64 = match t.join() {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64,
+                }
+                assert joined == 7u64
+                // Under Tasks.Deterministic the setter fiber may run
+                // to completion before the spawn (the pre-set path:
+                // nothing spawned, trivially no orphan). If the
+                // command did spawn, its background grandchild pid
+                // must be gone once the run returns.
+                let idx: u64 = match try out.text.find("GC:") {
+                    .Ok(i) => i,
+                    .Err(_) => return,
+                }
+                let rest: str = out.text[idx + 3u64..out.text.len()].clone()
+                let first_line: str = rest.lines().get_cloned(0u64) ?? ""
+                let pid: u64 = try {
+                    std.num.parse_u64(first_line.trim())?
+                } catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+                assert pid > 0u64
+                let turn: u64 = 0u64
+                while turn < 500u64 {
+                    if tools.pid_gone(pid) {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+                    turn = turn + 1u64
+                }
+                assert tools.pid_gone(pid)
+            }
+        }
     }
 }
 

@@ -7,6 +7,31 @@ pub const deepseek.MAX_ATTEMPTS: u64 = 5u64;
 pub const deepseek.BASE_DELAY_MS: u64 = 500u64;
 pub const deepseek.MAX_DELAY_MS: u64 = 10000u64;
 
+/// Backoff sleep is sliced into pieces of at most this many ms so the
+/// cancel token is re-checked between slices (transport.sleep_backoff):
+/// a cancel landing during a backoff of up to MAX_DELAY_MS is seen
+/// within one slice instead of after the full delay.
+pub const deepseek.BACKOFF_SLICE_MS: u64 = 100u64;
+
+/// Number of sleep slices for `delay_ms`: ceil(delay / BACKOFF_SLICE_MS),
+/// 0 for a zero delay. Pure policy, unit-tested without sleeping.
+pub fn deepseek.backoff_sleep_steps(delay_ms: u64) -> u64 {
+    if delay_ms == 0u64 {
+        return 0u64
+    }
+    (delay_ms - 1u64) / deepseek.BACKOFF_SLICE_MS + 1u64
+}
+
+/// Length of the next sleep slice given the remaining delay: the slice
+/// cap, or the remainder on the last piece.
+pub fn deepseek.backoff_slice_ms(remaining_ms: u64) -> u64 {
+    if remaining_ms > deepseek.BACKOFF_SLICE_MS {
+        deepseek.BACKOFF_SLICE_MS
+    } else {
+        remaining_ms
+    }
+}
+
 pub struct deepseek.RetryDecision {
     pub retry: bool = false,
     pub delay_ms: u64 = 0u64,
@@ -17,6 +42,9 @@ pub fn deepseek.is_retryable(kind: deepseek.ErrKind) -> bool {
         deepseek.ErrKind.EmptyResponse => true,
         deepseek.ErrKind.RateLimit => true,
         deepseek.ErrKind.Server => true,
+        // Timeout covers both the per-read idle timeout and the total
+        // stream duration cap (DSH_BLOOD_STREAM_MAX_S) in the transport:
+        // a fresh attempt may well finish inside the cap, so both retry.
         deepseek.ErrKind.Timeout => true,
         deepseek.ErrKind.Transport => true,
         _ => false,
@@ -117,4 +145,25 @@ test "retry-after wins up to cap and gives up above it" {
     assert inside.retry && inside.delay_ms == 3000u64
     let above: deepseek.RetryDecision = deepseek.retry_decision(0u64, deepseek.ErrKind.RateLimit, Option.Some { value: 60000u64 }, 0.0)
     assert !above.retry
+}
+
+test "backoff sleep slices are at most 100ms and cover the full delay" {
+    assert deepseek.BACKOFF_SLICE_MS == 100u64
+    assert deepseek.backoff_sleep_steps(0u64) == 0u64
+    assert deepseek.backoff_sleep_steps(1u64) == 1u64
+    assert deepseek.backoff_sleep_steps(100u64) == 1u64
+    assert deepseek.backoff_sleep_steps(101u64) == 2u64
+    assert deepseek.backoff_sleep_steps(500u64) == 5u64
+    assert deepseek.backoff_sleep_steps(10000u64) == 100u64
+    // Walking the slices with backoff_slice_ms lands exactly on the delay.
+    let remaining: u64 = 250u64
+    let steps: u64 = 0u64
+    while remaining > 0u64 {
+        let slice: u64 = deepseek.backoff_slice_ms(remaining)
+        assert slice <= deepseek.BACKOFF_SLICE_MS
+        remaining = remaining - slice
+        steps = steps + 1u64
+    }
+    assert steps == deepseek.backoff_sleep_steps(250u64)
+    assert deepseek.backoff_slice_ms(0u64) == 0u64
 }

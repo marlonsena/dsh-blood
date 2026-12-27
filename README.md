@@ -64,12 +64,15 @@ product. See `docs/ARCHITECTURE.md`.
    as a child agent, and this engine can spawn its own children.
 
 Known limitations (see `SECURITY.md` for the full list): cancellation
-takes effect only between steps and at permission waits, not
-mid-stream or inside a running bash command; ACP permission waits
-have no timeout; CLI `print` mode is allow-all by explicit constant;
-there is no OS sandbox. A live end-to-end run against the real
-DeepSeek endpoint is still pending an API key in the environment
-(mock-engine evidence exists in `benchmarks/RESULTS-live-2026-12-26.md`).
+is partial (step boundaries, permission waits, interruptible retry
+sleep; a client cancel cannot yet reach a mid-stream provider read
+or a running bash command); ACP permission waits have a deadline
+but no timed stdin read; CLI `print` mode is allow-all by explicit
+constant; there is no OS sandbox. Live-verified on Muse Ember 1.1
+via OpenCode Zen (`benchmarks/RESULTS-live-2026-12-26.md`); the Zen
+endpoint returns no reasoning_content for this model, so reasoning
+replay remains exercised only by unit tests
+(`benchmarks/RESULTS-live-reasoning.md`).
 
 Out of scope: the React GUI, the Cordis/npm plugin ecosystem, and sandboxing
 (Blood has no OS sandbox today; children run under the same privileges as the
