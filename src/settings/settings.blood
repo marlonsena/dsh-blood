@@ -99,6 +99,8 @@ pub struct settings.Settings {
     pub session_root: str = "",
     pub compression: str = "zstd",
     pub sandbox_cmd: str = "",
+    /// Goal round cap override (0 = unset: goal_start uses the 256 default).
+    pub goal_max_rounds: u64 = 0u64,
     pub sources: Vec<(str, str)> = Vec.new(),
     pub credentials: Vec<(str, str)> = Vec.new(),
     pub presets: Vec<(str, settings.Preset)> = Vec.new(),
@@ -251,6 +253,7 @@ pub struct settings.Preset {
     pub session_root: Option<str> = Option.None,
     pub compression: Option<str> = Option.None,
     pub sandbox_cmd: Option<str> = Option.None,
+    pub goal_max_rounds: Option<u64> = Option.None,
 }
 
 /// One settings file layer before merging: every scalar optional,
@@ -265,6 +268,7 @@ pub struct settings.Layer {
     pub session_root: Option<str> = Option.None,
     pub compression: Option<str> = Option.None,
     pub sandbox_cmd: Option<str> = Option.None,
+    pub goal_max_rounds: Option<u64> = Option.None,
     pub credentials: Vec<(str, str)> = Vec.new(),
     pub presets: Vec<(str, settings.Preset)> = Vec.new(),
     pub hooks: Vec<hooks.ExtHook> = Vec.new(),
@@ -316,6 +320,7 @@ pub fn settings.default() -> settings.Settings {
         session_root: "".clone(),
         compression: settings.DEFAULT_COMPRESSION.clone(),
         sandbox_cmd: "".clone(),
+        goal_max_rounds: 0u64,
         sources: Vec.new(),
         credentials: Vec.new(),
         presets: Vec.new(),
@@ -331,6 +336,7 @@ pub fn settings.default() -> settings.Settings {
     let s: settings.Settings = settings.with_source(move s, "session_root", "default")
     let s: settings.Settings = settings.with_source(move s, "compression", "default")
     let s: settings.Settings = settings.with_source(move s, "sandbox_cmd", "default")
+    let s: settings.Settings = settings.with_source(move s, "goal_max_rounds", "default")
     let s: settings.Settings = settings.with_source(move s, "hooks", "default")
     settings.with_source(move s, "mcp_servers", "default")
 }
@@ -383,7 +389,7 @@ pub fn settings.summary(s: settings.Settings) -> str {
         }
         presets.push(pair.0.clone())
     }
-    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()} mcp_servers=${s.mcp_servers.len()}"
+    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) goal_max_rounds=${s.goal_max_rounds} credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()} mcp_servers=${s.mcp_servers.len()}"
 }
 
 /// User settings path for a HOME value; "" when HOME is unset or
@@ -410,7 +416,7 @@ priv fn settings.aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
 
 priv fn settings.is_known_top_key(key: str) -> bool {
     match key {
-        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "credentials" | "presets" | "hooks" | "mcp_servers" => true,
+        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "credentials" | "presets" | "hooks" | "mcp_servers" => true,
         _ => false,
     }
 }
@@ -460,6 +466,7 @@ priv fn settings.parse_scalars(root: std.json.Value, path: str, label_prefix: st
         session_root: settings.opt_str_field(root.clone(), "session_root", "${label_prefix}session_root", path.clone())?,
         compression: settings.check_compression(settings.opt_str_field(root.clone(), "compression", "${label_prefix}compression", path.clone())?, "${label_prefix}compression", path.clone())?,
         sandbox_cmd: settings.opt_str_field(root.clone(), "sandbox_cmd", "${label_prefix}sandbox_cmd", path.clone())?,
+        goal_max_rounds: settings.opt_u64_field(root.clone(), "goal_max_rounds", "${label_prefix}goal_max_rounds", path.clone())?,
     }
     p
 }
@@ -697,6 +704,7 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
         session_root: scalars.session_root.clone(),
         compression: scalars.compression.clone(),
         sandbox_cmd: scalars.sandbox_cmd.clone(),
+        goal_max_rounds: scalars.goal_max_rounds.clone(),
         credentials: Vec.new(),
         presets: Vec.new(),
         hooks: Vec.new(),
@@ -737,7 +745,7 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
                                 for j in 0u64..pkeys.len() {
                                     let k: str = pkeys.get(j)
                                     match k.clone() {
-                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" => (),
+                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" => (),
                                         _ => fail settings.SettingsError.UnknownKey { path: path.clone(), key: "presets.${name}.${k}" },
                                     }
                                 }
@@ -864,6 +872,13 @@ priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, so
         },
         .None => (),
     }
+    match p.goal_max_rounds {
+        .Some(v) => {
+            s.goal_max_rounds = v
+            s = settings.with_source(move s, "goal_max_rounds", source_label.clone())
+        },
+        .None => (),
+    }
     s
 }
 
@@ -957,6 +972,7 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         session_root: layer.session_root.clone(),
         compression: layer.compression.clone(),
         sandbox_cmd: if trusted { layer.sandbox_cmd.clone() } else { Option.None },
+        goal_max_rounds: layer.goal_max_rounds.clone(),
     }
     let out: settings.Settings = settings.apply_scalars(move s.clone(), p, source_label.clone())
     if trusted {
@@ -1112,6 +1128,7 @@ priv fn settings.read_layer(path: str) -> settings.Layer needs { std.sys.Fs } fa
             session_root: Option.None,
             compression: Option.None,
             sandbox_cmd: Option.None,
+            goal_max_rounds: Option.None,
             credentials: Vec.new(),
             presets: Vec.new(),
             hooks: Vec.new(),
@@ -1362,6 +1379,28 @@ test "sandbox_cmd is a string scalar layered like the other fields" {
     assert settings.user_sandbox_cmd(sb.clone()) == "[\"firejail\",\"--noprofile\"]"
     let n: settings.Settings = settings.apply_layer(s.clone(), settings.parse_layer("{\"sandbox_cmd\":null}", "p.json")?, "user")
     assert n.sandbox_cmd == "[\"bwrap\",\"--\"]"
+}
+
+test "goal_max_rounds is an optional u64 scalar honored like stream_max_s" {
+    let s0: settings.Settings = settings.default()
+    assert s0.goal_max_rounds == 0u64
+    assert settings.source_of(s0.clone(), "goal_max_rounds") == "default"
+    // User layer sets it; project layer can override per field; a
+    // preset can carry it too.
+    let s: settings.Settings = settings.apply_layer(s0.clone(), settings.parse_layer("{\"goal_max_rounds\":42,\"presets\":{\"deep\":{\"goal_max_rounds\":100}}}", "u.json")?, "user")
+    assert s.goal_max_rounds == 42u64
+    assert settings.source_of(s.clone(), "goal_max_rounds") == "user"
+    let deep: settings.Settings = settings.with_preset(s.clone(), "deep")?
+    assert deep.goal_max_rounds == 100u64
+    assert settings.source_of(deep.clone(), "goal_max_rounds") == "preset:deep"
+    let n: settings.Settings = settings.apply_layer(s.clone(), settings.parse_layer("{\"goal_max_rounds\":null}", "p.json")?, "project")
+    assert n.goal_max_rounds == 42u64
+    // Wrong type / negative fail loud at parse.
+    let bad: bool = try {
+        let _ = settings.parse_layer("{\"goal_max_rounds\":-5}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "goal_max_rounds", e => fail e }
+    assert bad
 }
 
 test "trust rule: project sandbox_cmd and preset sandbox are ignored even when user silent" {

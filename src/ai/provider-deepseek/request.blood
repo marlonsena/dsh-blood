@@ -73,6 +73,10 @@ priv fn resolved_effort(cfg: deepseek.RequestConfig) -> str {
     }
 }
 
+/// DeepSeek flavor message shape. Image attachments are deliberately
+/// OMITTED here (v1 placeholder degradation, see flavors.blood header):
+/// the agent layer already appended `[image: <relpath> <mime> <bytes>]`
+/// lines to `content`, and no image field is emitted on this flavor.
 pub fn deepseek.message_json(m: wire.WireMessage) -> str fails { std.Malformed } {
     let out: str = "{\"role\":"
     out.push(wire.json_string(m.role)?)

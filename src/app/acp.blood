@@ -465,8 +465,73 @@ priv fn without_session(sessions: Vec<acp.SessionRec>, session_id: str) -> Vec<a
     out
 }
 
-/// Text of the `prompt` content blocks, joined with newlines. Non-text
-/// blocks contribute nothing (image prompting is not advertised).
+/// Per-image decoded byte cap for ACP inline images (5 MiB, v1).
+pub const acp.MAX_IMAGE_BYTES: u64 = 5242880u64;
+/// Per-prompt image count cap for ACP inline images (v1).
+pub const acp.MAX_IMAGES_PER_PROMPT: u64 = 10u64;
+
+/// Validates and hydrates the `prompt` image blocks
+/// (`{type:"image", data:"<base64>", mimeType}` — the ACP wire shape)
+/// into attachment refs: mime allowlist (png/jpeg/gif/webp), canonical
+/// standard base64 (strict decode plus re-encode equality, mirroring
+/// the upstream ACP codec), decoded size cap and count cap. Returns
+/// (refs, "") on success or ([], error) on the first violation; refs
+/// carry the hydrated `data` plus the precomputed sidecar relpath and
+/// parsed dimensions. Pure.
+priv fn prompt_attachments(params: std.json.Value) -> (Vec<wire.AttachmentRef>, str) {
+    let refs: Vec<wire.AttachmentRef> = Vec.new()
+    match acp.jget(params, "prompt") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let block: std.json.Value = acp.jat(acp.jget(params, "prompt") ?? std.json.Value.Null, i)
+                if acp.jstr(block.clone(), "type") != "image" {
+                    continue
+                }
+                if refs.len() >= acp.MAX_IMAGES_PER_PROMPT {
+                    return (Vec.new(), "too many images in prompt (max 10)")
+                }
+                let mime: str = acp.jstr(block.clone(), "mimeType")
+                if mime != "image/png" && mime != "image/jpeg" && mime != "image/gif" && mime != "image/webp" {
+                    return (Vec.new(), "image mimeType must be image/png, image/jpeg, image/gif, or image/webp")
+                }
+                let data: str = acp.jstr(block.clone(), "data")
+                if data.len() == 0u64 {
+                    return (Vec.new(), "image data must be canonical base64")
+                }
+                let raw: Vec<u8> = Vec.new()
+                let decoded: bool = false
+                try {
+                    raw = std.enc.base64_decode_vec_with(std.bytes.of_str(data.clone()), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+                    decoded = true
+                } catch {
+                    std.Malformed { .. } => decoded = false,
+                }
+                if !decoded || std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard) != data {
+                    return (Vec.new(), "image data must be canonical base64")
+                }
+                if raw.len() == 0u64 || raw.len() > acp.MAX_IMAGE_BYTES {
+                    return (Vec.new(), "image exceeds the 5MiB size cap")
+                }
+                let dims: (u64, u64) = session.image_dimensions(raw.clone(), mime.clone())
+                refs.push(wire.AttachmentRef {
+                    mime: mime.clone(),
+                    path: session.attachment_relpath(session.attachment_hash(raw.clone()), mime.clone()),
+                    data: data.clone(),
+                    bytes: raw.len(),
+                    width: dims.0,
+                    height: dims.1,
+                })
+            }
+        },
+        _ => (),
+    }
+    (refs, "".clone())
+}
+
+/// Text of the `prompt` content blocks, joined with newlines. Image
+/// blocks contribute no text here; they ride as attachment refs via
+/// [[acp.prompt_attachments]] and become placeholder lines in the
+/// agent layer.
 priv fn prompt_text(params: std.json.Value) -> str {
     let text: str = ""
     match acp.jget(params, "prompt") {
@@ -762,7 +827,7 @@ priv fn initialize_result() -> str {
     out.push(acp.js(acp.AGENT_NAME.clone()))
     out.push(",\"version\":")
     out.push(acp.js(app.VERSION.clone()))
-    out.push("},\"agentCapabilities\":{\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"sessionCapabilities\":{\"close\":{},\"list\":{},\"resume\":{}}},\"authMethods\":[]}")
+    out.push("},\"agentCapabilities\":{\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":false},\"sessionCapabilities\":{\"close\":{},\"list\":{},\"resume\":{}}},\"authMethods\":[]}")
     out
 }
 
@@ -798,7 +863,12 @@ priv fn run_prompt(
         return (out, pol)
     }
     let prompt: str = acp.prompt_text(params.clone())
-    if prompt.len() == 0u64 {
+    let (attachments, att_err): (Vec<wire.AttachmentRef>, str) = acp.prompt_attachments(params.clone())
+    if att_err.len() > 0u64 {
+        out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, att_err.clone()))
+        return (out, pol)
+    }
+    if prompt.len() == 0u64 && attachments.len() == 0u64 {
         out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "prompt has no text content"))
         return (out, pol)
     }
@@ -810,7 +880,7 @@ priv fn run_prompt(
     // N2: the loop returns the advanced policy inside the same result
     // on Ok and Err alike; persist it unconditionally (no pre-turn
     // clone-restore on failure).
-    let (r, p2): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending(
+    let (r, p2): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending_attachments(
         s.api_key.clone(),
         s.base_url.clone(),
         rec.model.clone(),
@@ -818,6 +888,7 @@ priv fn run_prompt(
         s.root.clone(),
         internal_id.clone(),
         prompt.clone(),
+        attachments.clone(),
         pol.clone(),
         rec.prompt_count + 1u64,
     )
@@ -1663,9 +1734,61 @@ test "initialize answers protocol version 1 and echoes numeric and string ids" {
         assert line.contains("\"protocolVersion\":1")
         assert line.contains("\"name\":\"dsh-blood-acp\"")
         assert line.contains("\"sessionCapabilities\"")
+        assert line.contains("\"promptCapabilities\":{\"image\":true,\"audio\":false")
         let out2: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"method\":\"initialize\",\"params\":{}}")
         assert out2.len() == 1u64
         assert (out2.get_cloned(0u64) ?? "").contains("\"id\":\"req-9\"")
+    }
+}
+
+test "prompt image ingest validates mime base64 and caps" {
+    provide { std.sys.Host } {
+        let parse: std.json.Value = std.json.decode<std.json.Value>("{\"prompt\":[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"image\",\"data\":\"AQID\",\"mimeType\":\"image/png\"}]}")?
+        let ok_pair: (Vec<wire.AttachmentRef>, str) = acp.prompt_attachments(parse)
+        assert ok_pair.1 == ""
+        assert ok_pair.0.len() == 1u64
+        let r0: wire.AttachmentRef = ok_pair.0.get_cloned(0u64) ?? wire.AttachmentRef {}
+        assert r0.mime == "image/png"
+        assert r0.bytes == 3u64
+        assert r0.data == "AQID"
+        assert r0.path.starts_with("attachments/")
+        assert r0.path.ends_with(".png")
+        // Bad mime, non-canonical base64 (padding bits set: AB== vs AQ==),
+        // whitespace and empty data are all invalid-params errors.
+        let bad_mime: std.json.Value = std.json.decode<std.json.Value>("{\"prompt\":[{\"type\":\"image\",\"data\":\"AQID\",\"mimeType\":\"image/tiff\"}]}")?
+        assert acp.prompt_attachments(bad_mime).1.contains("mimeType")
+        let bad_b64: std.json.Value = std.json.decode<std.json.Value>("{\"prompt\":[{\"type\":\"image\",\"data\":\"AB==\",\"mimeType\":\"image/png\"}]}")?
+        assert acp.prompt_attachments(bad_b64).1.contains("canonical base64")
+        let ws_b64: std.json.Value = std.json.decode<std.json.Value>("{\"prompt\":[{\"type\":\"image\",\"data\":\"AQ ID\",\"mimeType\":\"image/png\"}]}")?
+        assert acp.prompt_attachments(ws_b64).1.contains("canonical base64")
+        let empty_b64: std.json.Value = std.json.decode<std.json.Value>("{\"prompt\":[{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}]}")?
+        assert acp.prompt_attachments(empty_b64).1.contains("canonical base64")
+        // Count cap: 11 tiny images.
+        let many: str = "{\"prompt\":["
+        for i in 0u64..11u64 {
+            if i > 0u64 {
+                many.push(",")
+            }
+            many.push("{\"type\":\"image\",\"data\":\"AQ==\",\"mimeType\":\"image/gif\"}")
+        }
+        many.push("]}")
+        assert acp.prompt_attachments(std.json.decode<std.json.Value>(many)?).1.contains("too many images")
+        // Text-only prompts yield no refs and no error.
+        let text_only: std.json.Value = std.json.decode<std.json.Value>("{\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}")?
+        let tpair: (Vec<wire.AttachmentRef>, str) = acp.prompt_attachments(text_only)
+        assert tpair.1 == "" && tpair.0.len() == 0u64
+    }
+}
+
+test "prompt image ingest rejects decoded bytes over the 5MiB cap" {
+    provide { std.sys.Host } {
+        let data: str = ""
+        for _i in 0u64..1750000u64 {
+            data.push("AAAA")
+        }
+        let params: str = "{\"prompt\":[{\"type\":\"image\",\"data\":\"${data}\",\"mimeType\":\"image/png\"}]}"
+        let v: std.json.Value = std.json.decode<std.json.Value>(params)?
+        assert acp.prompt_attachments(v).1.contains("5MiB")
     }
 }
 

@@ -16,20 +16,29 @@
 /// only up to `max_rounds`, and the driver BLOCKS the goal
 /// (`code: round-limit`) instead of admitting round `max+1`.
 ///
-/// Deliberate Blood v1 divergences from upstream:
-/// - Default cap is 20 (upstream defaultMaxGoalRounds is 256).
-/// - Upstream phases include `paused` and a `clear` tombstone; Blood has
-///   neither. Upstream `create` therefore replaces only a complete goal
-///   (blocked must be cleared or resumed first). Here there is no
-///   clear/resume, so `start_goal` also replaces a blocked goal; blocked
-///   is terminal-ish until a new start. An ACTIVE goal always rejects
-///   `start_goal`, with any objective (upstream GOAL_ALREADY_EXISTS).
-/// - Upstream `complete` is allowed from active/paused/blocked; here it
-///   requires active (task contract).
-/// - Upstream tool policy refuses autonomous `blocked` before N
-///   consecutive rounds (`blockedAfterConsecutiveRounds`, default 3);
-///   the pure core omits that throttle: `block_goal` only requires
-///   active + a non-empty reason.
+/// Upstream parity (goal/src/fold.ts, goal/src/index.ts GoalService,
+/// tool-goal/src/index.ts, goal-round-driver/src/index.ts):
+/// - Default cap 256 (upstream `defaultMaxGoalRounds`); a settings
+///   `goal_max_rounds` may override it at goal_start (agent dispatch).
+/// - Phases none/active/paused/blocked/complete. `pause_goal` is
+///   active->paused; `resume_goal` is paused|blocked->active (blocked
+///   only while rounds < max_rounds, the upstream exhausted-budget
+///   check; upstream also resumes active-but-disarmed, which Blood
+///   cannot represent: no activation state, so active rejects resume);
+///   `clear_goal` is any existing goal -> none (objective/rounds reset).
+/// - `start_goal` (upstream `create`) rejects while active, paused OR
+///   blocked (GOAL_ALREADY_EXISTS; blocked must be resumed or cleared
+///   first, fold `create` accepts only no-goal or complete). Only
+///   none/complete are replaced.
+/// - `complete_goal` is allowed from active, paused and blocked
+///   (upstream fold `complete`: any non-complete phase).
+/// - Block throttle (tool-goal `blockedAfterConsecutiveRounds`, default
+///   3): the model-facing `run_block` rejects `blocked` while
+///   `rounds < 3` with the upstream threshold wording. Upstream applies
+///   it only under goal-round authority (a direct human turn may block
+///   immediately); Blood has no authority distinction, so the tool
+///   throttle is unconditional here. Pure `block_goal` stays
+///   active+reason only.
 /// - `evidence`/`reason` are validated non-empty and appended (escaped,
 ///   single line) to the tool Outcome text, but not stored in
 ///   `GoalState` (v1 has no such fields; the machine line carries the
@@ -47,16 +56,18 @@ namespace goal
 
 pub const goal.STATUS_NONE: str = "none";
 pub const goal.STATUS_ACTIVE: str = "active";
+pub const goal.STATUS_PAUSED: str = "paused";
 pub const goal.STATUS_COMPLETE: str = "complete";
 pub const goal.STATUS_BLOCKED: str = "blocked";
-pub const goal.DEFAULT_MAX_ROUNDS: u64 = 20u64;
+pub const goal.DEFAULT_MAX_ROUNDS: u64 = 256u64;
+pub const goal.DEFAULT_BLOCKED_AFTER_ROUNDS: u64 = 3u64;
 pub const goal.MACHINE_PREFIX: str = "goal-state|";
 
 pub struct goal.GoalState {
     pub objective: str = "",
     pub status: str = "none",
     pub rounds: u64 = 0u64,
-    pub max_rounds: u64 = 20u64,
+    pub max_rounds: u64 = 256u64,
 }
 
 priv fn goal.err_outcome(message: str) -> tools.Outcome {
@@ -125,6 +136,7 @@ priv fn goal.parse_u64_strict(s: str) -> Option<u64> {
 priv fn goal.valid_status(status: str) -> bool {
     status == goal.STATUS_NONE
         || status == goal.STATUS_ACTIVE
+        || status == goal.STATUS_PAUSED
         || status == goal.STATUS_COMPLETE
         || status == goal.STATUS_BLOCKED
 }
@@ -134,12 +146,13 @@ pub fn goal.equal(a: goal.GoalState, b: goal.GoalState) -> bool {
     a.objective == b.objective && a.status == b.status && a.rounds == b.rounds && a.max_rounds == b.max_rounds
 }
 
-/// Starts a new goal: requires no active goal (mirrors upstream
-/// GOAL_ALREADY_EXISTS: any active goal rejects, whatever the objective),
-/// a non-empty objective after trim (stored trimmed), and replaces a
-/// none/complete/blocked state (see header divergence on blocked).
-/// Round count resets to 0; the cap is `state.max_rounds` when positive,
-/// else the default 20. Use `start_goal_with_max` for an explicit cap.
+/// Starts a new goal: mirrors upstream `create`. While a goal is
+/// active, paused or blocked the start rejects (GOAL_ALREADY_EXISTS;
+/// blocked must be resumed or cleared first, fold `create`); only
+/// none/complete are replaced. Requires a non-empty objective after
+/// trim (stored trimmed). Round count resets to 0; the cap is
+/// `state.max_rounds` when positive, else the default 256. Use
+/// `start_goal_with_max` for an explicit cap.
 priv fn goal.start_goal(state: goal.GoalState, objective: str) -> Result<goal.GoalState, str> {
     let cap: u64 = if state.max_rounds > 0u64 { state.max_rounds } else { goal.DEFAULT_MAX_ROUNDS }
     goal.start_goal_with_max(state.clone(), objective.clone(), cap)
@@ -148,8 +161,11 @@ priv fn goal.start_goal(state: goal.GoalState, objective: str) -> Result<goal.Go
 /// Starts a new goal with an explicit positive round cap (upstream
 /// GOAL_INVALID_MAX_ROUNDS when the cap is not a positive integer).
 pub fn goal.start_goal_with_max(state: goal.GoalState, objective: str, max_rounds: u64) -> Result<goal.GoalState, str> {
-    if state.status == goal.STATUS_ACTIVE {
-        return Result.Err("Error: invalid goal transition: start_goal rejected: goal already exists with status 'active' (complete or block it first)")
+    if state.status == goal.STATUS_ACTIVE || state.status == goal.STATUS_PAUSED {
+        return Result.Err("Error: invalid goal transition: start_goal rejected: goal already exists with status '${state.status}' (complete, block or clear it first)")
+    }
+    if state.status == goal.STATUS_BLOCKED {
+        return Result.Err("Error: invalid goal transition: start_goal rejected: goal already exists with status 'blocked' (resume or clear it first)")
     }
     if !goal.valid_status(state.status.clone()) {
         return Result.Err("Error: invalid goal transition: start_goal requires a valid status (got '${state.status}')")
@@ -181,11 +197,13 @@ pub fn goal.record_round(state: goal.GoalState) -> Result<goal.GoalState, str> {
     Result.Ok(goal.GoalState { objective: state.objective.clone(), status: goal.STATUS_ACTIVE.clone(), rounds: state.rounds + 1u64, max_rounds: state.max_rounds })
 }
 
-/// Marks the active goal complete. `evidence` must be non-empty after
-/// trim (validated here; carried in the Outcome text, not in state).
+/// Marks the goal complete from active, paused or blocked (upstream
+/// fold `complete`: any non-complete phase). `evidence` must be
+/// non-empty after trim (validated here; carried in the Outcome text,
+/// not in state).
 pub fn goal.complete_goal(state: goal.GoalState, evidence: str) -> Result<goal.GoalState, str> {
-    if state.status != goal.STATUS_ACTIVE {
-        return Result.Err("Error: invalid goal transition: complete_goal requires status 'active' (got '${state.status}')")
+    if state.status != goal.STATUS_ACTIVE && state.status != goal.STATUS_PAUSED && state.status != goal.STATUS_BLOCKED {
+        return Result.Err("Error: invalid goal transition: complete_goal requires status 'active', 'paused' or 'blocked' (got '${state.status}')")
     }
     if evidence.trim().len() == 0u64 {
         return Result.Err("Error: invalid goal completion: `evidence` must be a non-empty string")
@@ -193,9 +211,8 @@ pub fn goal.complete_goal(state: goal.GoalState, evidence: str) -> Result<goal.G
     Result.Ok(goal.GoalState { objective: state.objective.clone(), status: goal.STATUS_COMPLETE.clone(), rounds: state.rounds, max_rounds: state.max_rounds })
 }
 
-/// Marks the active goal blocked (terminal-ish: only a new `start_goal`
-/// replaces it). `reason` must be non-empty after trim (validated here;
-/// carried in the Outcome text, not in state).
+/// Marks the active goal blocked. `reason` must be non-empty after
+/// trim (validated here; carried in the Outcome text, not in state).
 pub fn goal.block_goal(state: goal.GoalState, reason: str) -> Result<goal.GoalState, str> {
     if state.status != goal.STATUS_ACTIVE {
         return Result.Err("Error: invalid goal transition: block_goal requires status 'active' (got '${state.status}')")
@@ -204,6 +221,54 @@ pub fn goal.block_goal(state: goal.GoalState, reason: str) -> Result<goal.GoalSt
         return Result.Err("Error: invalid goal block: `reason` must be a non-empty string")
     }
     Result.Ok(goal.GoalState { objective: state.objective.clone(), status: goal.STATUS_BLOCKED.clone(), rounds: state.rounds, max_rounds: state.max_rounds })
+}
+
+/// `block_goal` plus the upstream tool-goal throttle
+/// (`blockedAfterConsecutiveRounds`, default 3): rejects while
+/// `rounds < blocked_after` with the upstream threshold wording.
+/// A `blocked_after` of 0 disables the throttle.
+pub fn goal.block_goal_with_threshold(state: goal.GoalState, reason: str, blocked_after: u64) -> Result<goal.GoalState, str> {
+    match goal.block_goal(state.clone(), reason.clone()) {
+        .Err(message) => Result.Err(message),
+        .Ok(_) => {
+            if blocked_after > 0u64 && state.rounds < blocked_after {
+                return Result.Err("Error: invalid goal block: blocked requires at least ${blocked_after} consecutive goal rounds; current round is ${state.rounds}")
+            }
+            Result.Ok(goal.GoalState { objective: state.objective.clone(), status: goal.STATUS_BLOCKED.clone(), rounds: state.rounds, max_rounds: state.max_rounds })
+        },
+    }
+}
+
+/// Pauses the active goal (upstream fold `pause`: active->paused).
+pub fn goal.pause_goal(state: goal.GoalState) -> Result<goal.GoalState, str> {
+    if state.status != goal.STATUS_ACTIVE {
+        return Result.Err("Error: invalid goal transition: pause_goal requires status 'active' (got '${state.status}')")
+    }
+    Result.Ok(goal.GoalState { objective: state.objective.clone(), status: goal.STATUS_PAUSED.clone(), rounds: state.rounds, max_rounds: state.max_rounds })
+}
+
+/// Resumes a paused or blocked goal to active (upstream fold `resume`:
+/// paused|blocked->active). A blocked goal whose round budget is
+/// exhausted (`rounds >= max_rounds`, e.g. blocked by the cap) cannot
+/// resume; clear it first. Active rejects: upstream resumes an active
+/// goal only when disarmed, and Blood has no activation state.
+pub fn goal.resume_goal(state: goal.GoalState) -> Result<goal.GoalState, str> {
+    if state.status == goal.STATUS_BLOCKED && state.rounds >= state.max_rounds {
+        return Result.Err("Error: invalid goal transition: resume_goal rejected: goal exhausted ${state.max_rounds} goal rounds; increase max_rounds or clear it first")
+    }
+    if state.status != goal.STATUS_PAUSED && state.status != goal.STATUS_BLOCKED {
+        return Result.Err("Error: invalid goal transition: resume_goal requires status 'paused' or 'blocked' (got '${state.status}')")
+    }
+    Result.Ok(goal.GoalState { objective: state.objective.clone(), status: goal.STATUS_ACTIVE.clone(), rounds: state.rounds, max_rounds: state.max_rounds })
+}
+
+/// Clears any existing goal back to none (upstream `clear` tombstone):
+/// objective and rounds reset, cap back to the default.
+pub fn goal.clear_goal(state: goal.GoalState) -> Result<goal.GoalState, str> {
+    if !goal.valid_status(state.status.clone()) || state.status == goal.STATUS_NONE {
+        return Result.Err("Error: invalid goal transition: clear_goal requires an existing goal (got '${state.status}')")
+    }
+    Result.Ok(goal.GoalState {})
 }
 
 /// Renders a state: machine line first, then a human-readable status line
@@ -260,8 +325,8 @@ priv fn goal.parse_machine_line(line: str) -> Option<goal.GoalState> {
 
 /// Folds a sequence of tool RESULT texts into the current goal state: the
 /// last machine line wins; results without one are ignored. Defaults to
-/// no goal (status none, empty objective, 0 rounds, cap 20) before any
-/// goal tool ran.
+/// no goal (status none, empty objective, 0 rounds, cap 256) before any
+/// goal tool ran. `paused` serializes in the same machine-line format.
 pub fn goal.derive_from_results(results: Vec<str>) -> goal.GoalState {
     let current: goal.GoalState = goal.GoalState {}
     for result in results.clone() {
@@ -287,8 +352,9 @@ pub fn goal.rounds_left(state: goal.GoalState) -> u64 {
 
 /// Continuation reminder for the next request while a goal is active:
 /// objective, rounds used/left, and the continue-or-finish instruction.
-/// Empty for none/complete/blocked, so the loop injects it only when
-/// non-empty.
+/// Empty for none/paused/complete/blocked (upstream driver continues
+/// only active+armed goals; paused goals get no reminder), so the loop
+/// injects it only when non-empty.
 pub fn goal.system_reminder(state: goal.GoalState) -> str {
     if state.status != goal.STATUS_ACTIVE {
         return "".clone()
@@ -333,16 +399,42 @@ pub fn goal.run_complete(state: goal.GoalState, evidence: str) -> (tools.Outcome
     }
 }
 
-/// Tool wrapper for `goal_block`: (Outcome, next state). The reason is
-/// appended escaped on one indented line after the machine render (see
-/// `run_complete`).
+/// Tool wrapper for `goal_block`: (Outcome, next state). Applies the
+/// upstream tool-goal throttle (default 3 consecutive rounds) via
+/// `block_goal_with_threshold`. The reason is appended escaped on one
+/// indented line after the machine render (see `run_complete`).
 pub fn goal.run_block(state: goal.GoalState, reason: str) -> (tools.Outcome, goal.GoalState) {
-    match goal.block_goal(state.clone(), reason.clone()) {
+    match goal.block_goal_with_threshold(state.clone(), reason.clone(), goal.DEFAULT_BLOCKED_AFTER_ROUNDS) {
         .Err(message) => (goal.err_outcome(message), state.clone()),
         .Ok(next) => {
             let out: tools.Outcome = goal.ok_outcome(next.clone())
             (tools.Outcome { text: "${out.text}\n  Blocked: ${goal.escape_text(reason.trim().clone())}".clone(), is_error: false }, next)
         },
+    }
+}
+
+/// Tool wrapper for `goal_pause`: (Outcome, next state).
+pub fn goal.run_pause(state: goal.GoalState) -> (tools.Outcome, goal.GoalState) {
+    match goal.pause_goal(state.clone()) {
+        .Err(message) => (goal.err_outcome(message), state.clone()),
+        .Ok(next) => (goal.ok_outcome(next.clone()), next),
+    }
+}
+
+/// Tool wrapper for `goal_resume`: (Outcome, next state).
+pub fn goal.run_resume(state: goal.GoalState) -> (tools.Outcome, goal.GoalState) {
+    match goal.resume_goal(state.clone()) {
+        .Err(message) => (goal.err_outcome(message), state.clone()),
+        .Ok(next) => (goal.ok_outcome(next.clone()), next),
+    }
+}
+
+/// Tool wrapper for `goal_clear`: (Outcome, next state). The cleared
+/// (none) state renders a machine line, so derivation sees the reset.
+pub fn goal.run_clear(state: goal.GoalState) -> (tools.Outcome, goal.GoalState) {
+    match goal.clear_goal(state.clone()) {
+        .Err(message) => (goal.err_outcome(message), state.clone()),
+        .Ok(next) => (goal.ok_outcome(next.clone()), next),
     }
 }
 
@@ -414,18 +506,27 @@ pub fn goal.parse_max_rounds(arguments: str, fallback: u64) -> Result<u64, str> 
     }
 }
 
-/// One-call dispatch entry for `goal_start`: parse raw arguments JSON,
-/// then transition. Parse errors are error Outcomes, state unchanged.
-pub fn goal.run_start_arguments(state: goal.GoalState, arguments: str) -> (tools.Outcome, goal.GoalState) {
+/// One-call dispatch entry for `goal_start` with an explicit fallback
+/// cap (settings `goal_max_rounds`, else the 256 default), used when
+/// the tool arguments omit `max_rounds`. Parse errors are error
+/// Outcomes, state unchanged.
+pub fn goal.run_start_arguments_with_fallback(state: goal.GoalState, arguments: str, fallback: u64) -> (tools.Outcome, goal.GoalState) {
     let objective: str = match goal.parse_objective(arguments.clone()) {
         .Ok(v) => v,
         .Err(message) => return (goal.err_outcome(message), state.clone()),
     }
-    let cap: u64 = match goal.parse_max_rounds(arguments.clone(), state.max_rounds) {
+    let cap: u64 = match goal.parse_max_rounds(arguments.clone(), fallback) {
         .Ok(v) => v,
         .Err(message) => return (goal.err_outcome(message), state.clone()),
     }
     goal.run_start_with_max(state.clone(), objective.clone(), cap)
+}
+
+/// One-call dispatch entry for `goal_start`: parse raw arguments JSON,
+/// then transition. The fallback cap is the 256 default (upstream
+/// `defaultMaxGoalRounds`), never the replaced goal's cap.
+pub fn goal.run_start_arguments(state: goal.GoalState, arguments: str) -> (tools.Outcome, goal.GoalState) {
+    goal.run_start_arguments_with_fallback(state.clone(), arguments.clone(), goal.DEFAULT_MAX_ROUNDS)
 }
 
 /// One-call dispatch entry for `goal_complete`.
@@ -444,11 +545,35 @@ pub fn goal.run_block_arguments(state: goal.GoalState, arguments: str) -> (tools
     }
 }
 
+/// One-call dispatch entry for `goal_pause` ({} arguments).
+pub fn goal.run_pause_arguments(state: goal.GoalState, arguments: str) -> (tools.Outcome, goal.GoalState) {
+    match goal.root_object(arguments, "goal_pause".clone()) {
+        .Ok(_) => goal.run_pause(state.clone()),
+        .Err(message) => (goal.err_outcome(message), state.clone()),
+    }
+}
+
+/// One-call dispatch entry for `goal_resume` ({} arguments).
+pub fn goal.run_resume_arguments(state: goal.GoalState, arguments: str) -> (tools.Outcome, goal.GoalState) {
+    match goal.root_object(arguments, "goal_resume".clone()) {
+        .Ok(_) => goal.run_resume(state.clone()),
+        .Err(message) => (goal.err_outcome(message), state.clone()),
+    }
+}
+
+/// One-call dispatch entry for `goal_clear` ({} arguments).
+pub fn goal.run_clear_arguments(state: goal.GoalState, arguments: str) -> (tools.Outcome, goal.GoalState) {
+    match goal.root_object(arguments, "goal_clear".clone()) {
+        .Ok(_) => goal.run_clear(state.clone()),
+        .Err(message) => (goal.err_outcome(message), state.clone()),
+    }
+}
+
 /// Model-visible spec for `goal_start`. Registered (appended) by tools.specs().
 pub fn goal.start_spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "goal_start",
-        description: "Start one persisted completion goal for a long-running objective that should continue across autonomous goal rounds. Rejects while another goal is active; call goal_complete or goal_block first. Do not use for trivial single-turn work.",
+        description: "Start one persisted completion goal for a long-running objective that should continue across autonomous goal rounds. Rejects while another goal is active, paused or blocked; complete it, resume it, or goal_clear it first. Do not use for trivial single-turn work.",
         parameters: "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"max_rounds\":{\"type\":\"integer\"}},\"required\":[\"objective\"],\"additionalProperties\":false}",
     }
 }
@@ -466,8 +591,35 @@ pub fn goal.complete_spec() -> wire.ToolSpec {
 pub fn goal.block_spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "goal_block",
-        description: "Mark the active goal blocked, reporting the concrete blocking condition that prevents further progress and what you tried. Difficulty, uncertainty, or remaining work is not blocked; keep going instead.",
+        description: "Mark the active goal blocked, reporting the concrete blocking condition that prevents further progress and what you tried. Requires at least 3 consecutive goal rounds; difficulty, uncertainty, or remaining work is not blocked; keep going instead.",
         parameters: "{\"type\":\"object\",\"properties\":{\"reason\":{\"type\":\"string\"}},\"required\":[\"reason\"],\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for `goal_pause`. Registered (appended) by tools.specs().
+pub fn goal.pause_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "goal_pause",
+        description: "Pause the active goal: stop automatic continuation rounds without losing the objective or round count. Resume it later with goal_resume.",
+        parameters: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for `goal_resume`. Registered (appended) by tools.specs().
+pub fn goal.resume_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "goal_resume",
+        description: "Resume a paused or blocked goal back to active so continuation rounds resume. A blocked goal whose round budget is exhausted cannot resume; clear it with goal_clear instead.",
+        parameters: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for `goal_clear`. Registered (appended) by tools.specs().
+pub fn goal.clear_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "goal_clear",
+        description: "Clear the current goal (any status) back to no goal, resetting objective and rounds. Required before starting a new goal while a blocked or paused goal exists.",
+        parameters: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
     }
 }
 
@@ -476,14 +628,14 @@ test "goal transitions enforce the state machine" {
     assert start.status == "none"
     assert start.objective == ""
     assert start.rounds == 0u64
-    assert start.max_rounds == 20u64
+    assert start.max_rounds == 256u64
     // record / complete / block are invalid from none.
     match goal.record_round(start.clone()) {
         .Err(message) => assert message.contains("record_round requires status 'active' (got 'none')"),
         .Ok(_) => assert false,
     }
     match goal.complete_goal(start.clone(), "done".clone()) {
-        .Err(message) => assert message.contains("complete_goal requires status 'active' (got 'none')"),
+        .Err(message) => assert message.contains("complete_goal requires status 'active', 'paused' or 'blocked' (got 'none')"),
         .Ok(_) => assert false,
     }
     match goal.block_goal(start.clone(), "stuck".clone()) {
@@ -502,7 +654,7 @@ test "goal transitions enforce the state machine" {
     assert active.status == "active"
     assert active.objective == "ship the thing"
     assert active.rounds == 0u64
-    assert active.max_rounds == 20u64
+    assert active.max_rounds == 256u64
     // An active goal rejects a new start with ANY objective (upstream
     // GOAL_ALREADY_EXISTS), including the same one.
     match goal.start_goal(active.clone(), "ship the thing".clone()) {
@@ -543,7 +695,7 @@ test "goal transitions enforce the state machine" {
         .Ok(_) => assert false,
     }
     match goal.complete_goal(done.clone(), "again".clone()) {
-        .Err(message) => assert message.contains("complete_goal requires status 'active' (got 'complete')"),
+        .Err(message) => assert message.contains("complete_goal requires status 'active', 'paused' or 'blocked' (got 'complete')"),
         .Ok(_) => assert false,
     }
     let replaced: goal.GoalState = match goal.start_goal(done.clone(), "next objective".clone()) {
@@ -553,8 +705,9 @@ test "goal transitions enforce the state machine" {
     assert replaced.status == "active"
     assert replaced.objective == "next objective"
     assert replaced.rounds == 0u64
-    // blocked is terminal-ish: record/complete/block error until a new
-    // start replaces it (Blood has no clear/resume; see header).
+    // blocked: record/block error and a new start rejects until the goal
+    // is resumed or cleared (upstream create); complete IS allowed from
+    // blocked (upstream fold complete).
     let stuck: goal.GoalState = match goal.block_goal(r1.clone(), "waiting on API key".clone()) {
         .Ok(s) => s,
         .Err(_) => goal.GoalState {},
@@ -569,7 +722,34 @@ test "goal transitions enforce the state machine" {
         .Err(message) => assert message.contains("block_goal requires status 'active' (got 'blocked')"),
         .Ok(_) => assert false,
     }
-    let restarted: goal.GoalState = match goal.start_goal(stuck.clone(), "retry objective".clone()) {
+    match goal.start_goal(stuck.clone(), "retry objective".clone()) {
+        .Err(message) => assert message.contains("goal already exists with status 'blocked' (resume or clear it first)"),
+        .Ok(_) => assert false,
+    }
+    let completed_from_blocked: goal.GoalState = match goal.complete_goal(stuck.clone(), "arrived late".clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    assert completed_from_blocked.status == "complete"
+    // Resume from blocked (budget remains) lands active; a following
+    // start therefore rejects again.
+    let resumed_blocked: goal.GoalState = match goal.resume_goal(stuck.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    assert resumed_blocked.status == "active"
+    assert resumed_blocked.rounds == 1u64
+    assert resumed_blocked.objective == "ship the thing"
+    // Clear from blocked resets to none; then a new start replaces.
+    let cleared_blocked: goal.GoalState = match goal.clear_goal(stuck.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    assert cleared_blocked.status == "none"
+    assert cleared_blocked.objective == ""
+    assert cleared_blocked.rounds == 0u64
+    assert cleared_blocked.max_rounds == 256u64
+    let restarted: goal.GoalState = match goal.start_goal(cleared_blocked.clone(), "retry objective".clone()) {
         .Ok(s) => s,
         .Err(_) => goal.GoalState {},
     }
@@ -623,8 +803,8 @@ test "goal render and derive round-trip through result history" {
     let start: goal.GoalState = goal.GoalState {}
     let (out1, active): (tools.Outcome, goal.GoalState) = goal.run_start(start.clone(), "ship it".clone())
     assert !out1.is_error
-    assert out1.text.contains("goal-state|active|0|20|ship it")
-    assert out1.text.contains("Goal: active (round 0 of 20)")
+    assert out1.text.contains("goal-state|active|0|256|ship it")
+    assert out1.text.contains("Goal: active (round 0 of 256)")
     // A rejected transition is an error Outcome and keeps the old state.
     let (bad, unchanged): (tools.Outcome, goal.GoalState) = goal.run_start(active.clone(), "other".clone())
     assert bad.is_error
@@ -651,8 +831,25 @@ test "goal render and derive round-trip through result history" {
     history2.push(out2.text.clone())
     history2.push(out3.text.clone())
     assert goal.equal(goal.derive_from_results(history2.clone()), done.clone())
-    // run_block appends the escaped reason after the render.
-    let (out4, stuck): (tools.Outcome, goal.GoalState) = goal.run_block(still.clone(), "no key|blocked".clone())
+    // run_block applies the upstream 3-round throttle, then appends the
+    // escaped reason after the render. Warm the rounds first.
+    let warm1: goal.GoalState = match goal.record_round(still.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    let warm2: goal.GoalState = match goal.record_round(warm1.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    let warm3: goal.GoalState = match goal.record_round(warm2.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    let (out_early, still_warming): (tools.Outcome, goal.GoalState) = goal.run_block(still.clone(), "no key|blocked".clone())
+    assert out_early.is_error
+    assert out_early.text.contains("blocked requires at least 3 consecutive goal rounds; current round is 0")
+    assert goal.equal(still_warming.clone(), still.clone())
+    let (out4, stuck): (tools.Outcome, goal.GoalState) = goal.run_block(warm3.clone(), "no key|blocked".clone())
     assert !out4.is_error
     assert stuck.status == "blocked"
     assert out4.text.contains("Blocked: no key|blocked")
@@ -664,8 +861,10 @@ test "goal render and derive round-trip through result history" {
 }
 
 test "goal system_reminder is empty unless active" {
-    // none / complete / blocked: no injection.
+    // none / paused / complete / blocked: no injection.
     assert goal.system_reminder(goal.GoalState {}) == ""
+    let paused: goal.GoalState = goal.GoalState { objective: "x".clone(), status: "paused".clone(), rounds: 1u64, max_rounds: 20u64 }
+    assert goal.system_reminder(paused.clone()) == ""
     let done: goal.GoalState = goal.GoalState { objective: "x".clone(), status: "complete".clone(), rounds: 1u64, max_rounds: 20u64 }
     assert goal.system_reminder(done.clone()) == ""
     let stuck: goal.GoalState = goal.GoalState { objective: "x".clone(), status: "blocked".clone(), rounds: 1u64, max_rounds: 20u64 }
@@ -730,7 +929,124 @@ test "goal parse helpers check raw JSON arguments" {
     assert out_block.is_error
     assert out_block.text.contains("`reason` must be a non-empty string")
     assert goal.equal(still_active.clone(), active.clone())
-    let (out_block2, stuck): (tools.Outcome, goal.GoalState) = goal.run_block_arguments(active.clone(), "{\"reason\":\"waiting on key\"}".clone())
+    // The tool throttle rejects blocked before 3 rounds (active here is
+    // at round 0); warming to round 3 lets the same call through.
+    let (out_early_block, still_active2): (tools.Outcome, goal.GoalState) = goal.run_block_arguments(active.clone(), "{\"reason\":\"waiting on key\"}".clone())
+    assert out_early_block.is_error
+    assert out_early_block.text.contains("blocked requires at least 3 consecutive goal rounds; current round is 0")
+    assert goal.equal(still_active2.clone(), active.clone())
+    let warm1: goal.GoalState = match goal.record_round(active.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    let warm2: goal.GoalState = match goal.record_round(warm1.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    let warm3: goal.GoalState = match goal.record_round(warm2.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    let (out_block2, stuck): (tools.Outcome, goal.GoalState) = goal.run_block_arguments(warm3.clone(), "{\"reason\":\"waiting on key\"}".clone())
     assert !out_block2.is_error
     assert stuck.status == "blocked"
+}
+
+test "goal pause resume clear transitions and derived round-trip" {
+    let start: goal.GoalState = goal.GoalState {}
+    // pause/resume/clear reject from none.
+    match goal.pause_goal(start.clone()) {
+        .Err(message) => assert message.contains("pause_goal requires status 'active' (got 'none')"),
+        .Ok(_) => assert false,
+    }
+    match goal.resume_goal(start.clone()) {
+        .Err(message) => assert message.contains("resume_goal requires status 'paused' or 'blocked' (got 'none')"),
+        .Ok(_) => assert false,
+    }
+    match goal.clear_goal(start.clone()) {
+        .Err(message) => assert message.contains("clear_goal requires an existing goal (got 'none')"),
+        .Ok(_) => assert false,
+    }
+    let active: goal.GoalState = match goal.start_goal_with_max(start.clone(), "paused objective".clone(), 2u64) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    // resume from active rejects (no disarmed-active state in Blood).
+    match goal.resume_goal(active.clone()) {
+        .Err(message) => assert message.contains("resume_goal requires status 'paused' or 'blocked' (got 'active')"),
+        .Ok(_) => assert false,
+    }
+    // pause: active -> paused, preserving objective/rounds/cap.
+    let paused: goal.GoalState = match goal.pause_goal(active.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    assert paused.status == "paused"
+    assert paused.objective == "paused objective"
+    assert paused.rounds == 0u64
+    assert paused.max_rounds == 2u64
+    // pause again and record_round reject from paused.
+    match goal.pause_goal(paused.clone()) {
+        .Err(message) => assert message.contains("pause_goal requires status 'active' (got 'paused')"),
+        .Ok(_) => assert false,
+    }
+    match goal.record_round(paused.clone()) {
+        .Err(message) => assert message.contains("record_round requires status 'active' (got 'paused')"),
+        .Ok(_) => assert false,
+    }
+    // start rejects while paused (GOAL_ALREADY_EXISTS).
+    match goal.start_goal(paused.clone(), "other".clone()) {
+        .Err(message) => assert message.contains("goal already exists with status 'paused'"),
+        .Ok(_) => assert false,
+    }
+    // paused serializes and derives back through result history.
+    let (out_paused, _p2): (tools.Outcome, goal.GoalState) = goal.run_pause(active.clone())
+    assert !out_paused.is_error
+    assert out_paused.text.contains("goal-state|paused|0|2|paused objective")
+    let history: Vec<str> = Vec.new()
+    history.push(out_paused.text.clone())
+    assert goal.equal(goal.derive_from_results(history.clone()), paused.clone())
+    // resume: paused -> active; rounds continue from where they stopped.
+    let resumed: goal.GoalState = match goal.resume_goal(paused.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    assert resumed.status == "active"
+    // complete is allowed from paused (upstream fold complete).
+    let completed_paused: goal.GoalState = match goal.complete_goal(paused.clone(), "done while paused".clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    assert completed_paused.status == "complete"
+    // resume from blocked with an exhausted budget rejects (upstream
+    // resume budget check): blocked at the cap must be cleared.
+    let exhausted: goal.GoalState = goal.GoalState { objective: "cap".clone(), status: "blocked".clone(), rounds: 2u64, max_rounds: 2u64 }
+    match goal.resume_goal(exhausted.clone()) {
+        .Err(message) => assert message.contains("goal exhausted 2 goal rounds"),
+        .Ok(_) => assert false,
+    }
+    // clear from any existing status (complete here) resets to none.
+    let cleared: goal.GoalState = match goal.clear_goal(completed_paused.clone()) {
+        .Ok(s) => s,
+        .Err(_) => goal.GoalState {},
+    }
+    assert cleared.status == "none"
+    assert cleared.objective == ""
+    assert cleared.rounds == 0u64
+    // run_*_arguments for the no-arg tools + settings-fallback start.
+    let (out_resume_bad, unchanged1): (tools.Outcome, goal.GoalState) = goal.run_resume_arguments(active.clone(), "{}".clone())
+    assert out_resume_bad.is_error
+    assert goal.equal(unchanged1.clone(), active.clone())
+    let (out_clear_bad, unchanged2): (tools.Outcome, goal.GoalState) = goal.run_clear_arguments(start.clone(), "{}".clone())
+    assert out_clear_bad.is_error
+    assert goal.equal(unchanged2.clone(), start.clone())
+    let (out_pause_bad, _u3): (tools.Outcome, goal.GoalState) = goal.run_pause_arguments(active.clone(), "not json".clone())
+    assert out_pause_bad.is_error
+    assert out_pause_bad.text.contains("goal_pause must be a JSON object")
+    let (out_fb, fb_active): (tools.Outcome, goal.GoalState) = goal.run_start_arguments_with_fallback(start.clone(), "{\"objective\":\"fb\"}".clone(), 7u64)
+    assert !out_fb.is_error
+    assert fb_active.max_rounds == 7u64
+    let (out_fb2, fb_active2): (tools.Outcome, goal.GoalState) = goal.run_start_arguments_with_fallback(start.clone(), "{\"objective\":\"fb\",\"max_rounds\":9}".clone(), 7u64)
+    assert !out_fb2.is_error
+    assert fb_active2.max_rounds == 9u64
 }

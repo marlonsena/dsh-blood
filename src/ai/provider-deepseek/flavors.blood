@@ -7,11 +7,28 @@
 /// builders and stateful translators producing wire.Chunk values for the
 /// neutral accumulator in src/wire/assembler.blood.
 ///
-/// Reasoning replay degradation (documented choice): stored reasoning
-/// carries no Anthropic signature and no Responses reasoning-item id,
-/// so anthropic/responses request builders OMIT reasoning on replay
-/// (text and tool calls are kept verbatim, tool-call ids preserved).
-/// DeepSeek replays reasoning_content exactly as today.
+/// Reasoning replay: the Anthropic signature (signature_delta) and the
+/// Responses reasoning-item id/encrypted_content (output_item.added/done)
+/// are captured into wire.Assembled/WireMessage and stored on the v4
+/// reasoning content block (signature / id / encrypted_content keys;
+/// reader-tolerance probed, see benchmarks/verify_reasoning_shape.mjs).
+/// Same-flavor replay re-emits them (anthropic thinking block with
+/// signature; responses reasoning item with id/encrypted_content).
+/// Cross-flavor replay drops reasoning: a signature is meaningless to
+/// responses and an item id to anthropic, so each builder requires its
+/// own metadata and omits the reasoning text otherwise (text and tool
+/// calls stay verbatim). DeepSeek replays reasoning_content exactly
+/// as today.
+///
+/// Image replay (v1): anthropic/openai/responses builders embed each
+/// attachment that carries hydrated base64 `data` (anthropic base64
+/// source block, openai `image_url` data URI, responses `input_image`
+/// data URI). The deepseek flavor OMITS images: its chat shape mapping
+/// for vision input is not proven here, so the user text keeps the
+/// `[image: <relpath> <mime> <bytes>]` placeholder the agent layer
+/// appended (placeholder degradation, like reasoning above). Refs with
+/// empty `data` (sidecar-only reference) are skipped by every builder:
+/// builders stay pure and never read the filesystem.
 namespace deepseek
 
 priv fn aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -171,8 +188,28 @@ pub fn deepseek.extract_system(messages: Vec<wire.WireMessage>) -> str {
     out
 }
 
+/// `data:<mime>;base64,<data>` URI for one hydrated attachment.
+priv fn deepseek.att_data_uri(a: wire.AttachmentRef) -> str {
+    "data:${a.mime};base64,${a.data}"
+}
+
+/// True when the message carries at least one hydrated image.
+priv fn deepseek.has_image_data(m: wire.WireMessage) -> bool {
+    for i in 0u64..m.attachments.len() {
+        let a: wire.AttachmentRef = m.attachments.get_cloned(i) ?? wire.AttachmentRef {}
+        if a.data.len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
 /// Generic openai-chat message shape: the deepseek shape minus
-/// reasoning_content (generic endpoints reject or ignore it).
+/// reasoning_content (generic endpoints reject or ignore it). With
+/// hydrated image attachments the content becomes a part array
+/// (text part when non-empty, then one `image_url` data-URI part per
+/// image); without images the historic plain-string content is kept
+/// byte-identical.
 pub fn deepseek.message_json_generic(m: wire.WireMessage) -> str fails { std.Malformed } {
     let out: str = "{\"role\":"
     out.push(wire.json_string(m.role)?)
@@ -185,8 +222,34 @@ pub fn deepseek.message_json_generic(m: wire.WireMessage) -> str fails { std.Mal
         out.push("}")
         return out
     }
-    out.push(",\"content\":")
-    out.push(wire.json_string(m.content)?)
+    if deepseek.has_image_data(m.clone()) {
+        out.push(",\"content\":[")
+        let first_part: bool = true
+        if m.content.len() > 0u64 {
+            out.push("{\"type\":\"text\",\"text\":")
+            out.push(wire.json_string(m.content)?)
+            out.push("}")
+            first_part = false
+        }
+        for i in 0u64..m.attachments.len() {
+            let a: wire.AttachmentRef = m.attachments.get_cloned(i) ?? wire.AttachmentRef {}
+            if a.data.len() == 0u64 {
+                continue
+            }
+            if !first_part {
+                out.push(",")
+            }
+            out.push("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+            out.push(wire.json_string(deepseek.att_data_uri(a))?)
+            out.push("}}")
+            first_part = false
+        }
+        let _ = first_part
+        out.push("]")
+    } else {
+        out.push(",\"content\":")
+        out.push(wire.json_string(m.content)?)
+    }
     if m.tool_calls.len() > 0u64 {
         out.push(",\"tool_calls\":[")
         for i in 0u64..m.tool_calls.len() {
@@ -370,7 +433,21 @@ pub fn deepseek.build_anthropic_request(
         if m.role == "assistant" {
             out.push("{\"role\":\"assistant\",\"content\":[")
             let first_block: bool = true
-            // Reasoning replay omitted (no signature stored): see header.
+            // Same-flavor reasoning replay: thinking block only with a
+            // stored signature (unsigned blocks are rejected upstream).
+            match m.reasoning.clone() {
+                .Some(rtext) => {
+                    if rtext.len() > 0u64 && m.reasoning_sig.len() > 0u64 {
+                        out.push("{\"type\":\"thinking\",\"thinking\":")
+                        out.push(wire.json_string(rtext)?)
+                        out.push(",\"signature\":")
+                        out.push(wire.json_string(m.reasoning_sig.clone())?)
+                        out.push("}")
+                        first_block = false
+                    }
+                },
+                .None => (),
+            }
             if m.content.len() > 0u64 {
                 out.push("{\"type\":\"text\",\"text\":")
                 out.push(wire.json_string(m.content)?)
@@ -396,6 +473,32 @@ pub fn deepseek.build_anthropic_request(
                 out.push(wire.json_string(m.content)?)
                 out.push("}")
             }
+            out.push("]}")
+        } else if deepseek.has_image_data(m.clone()) {
+            out.push("{\"role\":\"user\",\"content\":[")
+            let first_block: bool = true
+            if m.content.len() > 0u64 {
+                out.push("{\"type\":\"text\",\"text\":")
+                out.push(wire.json_string(m.content)?)
+                out.push("}")
+                first_block = false
+            }
+            for j in 0u64..m.attachments.len() {
+                let a: wire.AttachmentRef = m.attachments.get_cloned(j) ?? wire.AttachmentRef {}
+                if a.data.len() == 0u64 {
+                    continue
+                }
+                if !first_block {
+                    out.push(",")
+                }
+                out.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                out.push(wire.json_string(a.mime)?)
+                out.push(",\"data\":")
+                out.push(wire.json_string(a.data)?)
+                out.push("}}")
+                first_block = false
+            }
+            let _ = first_block
             out.push("]}")
         } else {
             out.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
@@ -474,7 +577,29 @@ pub fn deepseek.build_responses_request(
             out.push("}")
             first_item = false
         } else if m.role == "assistant" {
-            // Reasoning items omitted on replay (no item id stored): see header.
+            // Same-flavor reasoning replay: reasoning item only with a
+            // stored item id and/or encrypted_content (the pi-ai passback).
+            match m.reasoning.clone() {
+                .Some(rtext) => {
+                    if rtext.len() > 0u64 && (m.reasoning_id.len() > 0u64 || m.reasoning_encrypted.len() > 0u64) {
+                        if !first_item {
+                            out.push(",")
+                        }
+                        out.push("{\"type\":\"reasoning\"")
+                        if m.reasoning_id.len() > 0u64 {
+                            out.push(",\"id\":")
+                            out.push(wire.json_string(m.reasoning_id.clone())?)
+                        }
+                        if m.reasoning_encrypted.len() > 0u64 {
+                            out.push(",\"encrypted_content\":")
+                            out.push(wire.json_string(m.reasoning_encrypted.clone())?)
+                        }
+                        out.push(",\"summary\":[]}")
+                        first_item = false
+                    }
+                },
+                .None => (),
+            }
             if m.content.len() > 0u64 {
                 if !first_item {
                     out.push(",")
@@ -498,6 +623,34 @@ pub fn deepseek.build_responses_request(
                 out.push("}")
                 first_item = false
             }
+        } else if deepseek.has_image_data(m.clone()) {
+            if !first_item {
+                out.push(",")
+            }
+            out.push("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
+            let first_part: bool = true
+            if m.content.len() > 0u64 {
+                out.push("{\"type\":\"input_text\",\"text\":")
+                out.push(wire.json_string(m.content)?)
+                out.push("}")
+                first_part = false
+            }
+            for j in 0u64..m.attachments.len() {
+                let a: wire.AttachmentRef = m.attachments.get_cloned(j) ?? wire.AttachmentRef {}
+                if a.data.len() == 0u64 {
+                    continue
+                }
+                if !first_part {
+                    out.push(",")
+                }
+                out.push("{\"type\":\"input_image\",\"image_url\":")
+                out.push(wire.json_string(deepseek.att_data_uri(a))?)
+                out.push("}")
+                first_part = false
+            }
+            let _ = first_part
+            out.push("]}")
+            first_item = false
         } else {
             if !first_item {
                 out.push(",")
@@ -653,8 +806,12 @@ pub fn deepseek.AnthropicState.translate(mut st: deepseek.AnthropicState, payloa
                         .None => (),
                     }
                 } else if ctype == "thinking" {
+                    let sig_str: str = match deepseek.aopt_str(cb.clone(), "signature") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
                     match deepseek.aopt_str(cb, "thinking") {
-                        .Some(s) => chunks.push(wire.Chunk { kind: "reasoning", text: s }),
+                        .Some(s) => chunks.push(wire.Chunk { kind: "reasoning", text: s, signature: sig_str }),
                         .None => (),
                     }
                 }
@@ -834,6 +991,37 @@ pub fn deepseek.ResponsesState.translate(mut st: deepseek.ResponsesState, payloa
                     st.call_ids.push(call_id.clone())
                     st.call_names.push(name_str.clone())
                     chunks.push(wire.Chunk { kind: "tool_delta", tool_index: idx, tool_id: call_id, tool_name: name_str })
+                } else if itype == "reasoning" {
+                    let rid_str: str = match deepseek.aopt_str(item.clone(), "id") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    let enc_str: str = match deepseek.aopt_str(item, "encrypted_content") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    chunks.push(wire.Chunk { kind: "reasoning", reasoning_id: rid_str, encrypted_content: enc_str })
+                }
+            },
+            .None => (),
+        }
+    } else if typ == "response.output_item.done" {
+        match deepseek.aget(root.clone(), "item") {
+            .Some(item) => {
+                let itype: str = match deepseek.aopt_str(item.clone(), "type") {
+                    .Some(s) => s,
+                    .None => "".clone(),
+                }
+                if itype == "reasoning" {
+                    let rid_str: str = match deepseek.aopt_str(item.clone(), "id") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    let enc_str: str = match deepseek.aopt_str(item, "encrypted_content") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    chunks.push(wire.Chunk { kind: "reasoning", reasoning_id: rid_str, encrypted_content: enc_str })
                 }
             },
             .None => (),
@@ -933,7 +1121,7 @@ test "anthropic builder extracts system, groups tool results, defaults max_token
     assert !body.contains("\"role\":\"system\"")
     assert body.contains("\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}")
     assert body.contains("\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"file body\"")
-    // Reasoning is dropped on anthropic replay (no signature stored).
+    // Reasoning without a signature is dropped on anthropic replay.
     assert !body.contains("thinking text")
     assert body.contains("\"stream\":true")
 }
@@ -962,7 +1150,7 @@ test "responses builder extracts instructions and flattens tools" {
     assert body.contains("\"type\":\"function_call_output\",\"call_id\":\"call_9\",\"output\":\"out\"")
     assert body.contains("\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"description\":\"read files\",\"parameters\":{\"type\":\"object\"}}]")
     assert body.contains("\"reasoning\":{\"effort\":\"xhigh\"}")
-    // Reasoning items are dropped on responses replay (no item id stored).
+    // Reasoning without an item id/encrypted_content is dropped on responses replay.
     assert !body.contains("hidden")
 }
 
@@ -989,6 +1177,7 @@ test "anthropic translator assembles text thinking tool use and usage" {
     let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"why \"}}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"not\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-abc\"}}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_stop\",\"index\":0}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\"}}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}")?)?
@@ -999,6 +1188,7 @@ test "anthropic translator assembles text thinking tool use and usage" {
     assert st.terminal
     let done: wire.Assembled = a.finish()?
     assert done.reasoning == "why not"
+    assert done.reasoning_sig == "sig-abc"
     assert done.calls.len() == 1u64
     assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "toolu_1"
     assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).arguments == "{\"path\":\"a.blood\"}"
@@ -1015,6 +1205,7 @@ test "responses translator assembles reasoning text function call and usage" {
     let a: wire.Assembler = wire.Assembler.new()
     let _ = a.apply_chunks(st.translate("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"think\"}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc-xyz\"}}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_7\",\"name\":\"read\"}}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\"}")?)?
     let _ = a.apply_chunks(st.translate("{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"\\\"b.blood\\\"}\"}")?)?
@@ -1022,6 +1213,8 @@ test "responses translator assembles reasoning text function call and usage" {
     assert st.terminal
     let done: wire.Assembled = a.finish()?
     assert done.reasoning == "think"
+    assert done.reasoning_id == "rs_1"
+    assert done.reasoning_encrypted == "enc-xyz"
     assert done.calls.len() == 1u64
     assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "call_7"
     assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).name == "read"
@@ -1035,6 +1228,44 @@ test "responses translator assembles reasoning text function call and usage" {
     assert u.total_tokens == Option.Some { value: 92u64 }
 }
 
+test "image attachments render per flavor and deepseek omits them" {
+    let refs: Vec<wire.AttachmentRef> = Vec.new()
+    refs.push(wire.AttachmentRef { mime: "image/png", path: "attachments/abc.png", data: "AQID", bytes: 3u64, width: 1u64, height: 1u64 })
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "sys" })
+    msgs.push(wire.WireMessage { role: "user", content: "look\n[image: attachments/abc.png image/png 3]", attachments: refs.clone() })
+    let anth: str = deepseek.build_request_for(deepseek.RequestConfig { model: "claude-x", flavor: "anthropic" }, msgs.clone(), Vec.new())?
+    assert anth.contains("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AQID\"}}")
+    assert anth.contains("\"type\":\"text\",\"text\":\"look\\n[image: attachments/abc.png image/png 3]\"")
+    let oa: str = deepseek.build_request_for(deepseek.RequestConfig { model: "gpt-x", flavor: "openai" }, msgs.clone(), Vec.new())?
+    assert oa.contains("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AQID\"}}")
+    let resp: str = deepseek.build_request_for(deepseek.RequestConfig { model: "gpt-x", flavor: "responses" }, msgs.clone(), Vec.new())?
+    assert resp.contains("{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AQID\"}")
+    // Deepseek flavor: no image field, no inline data; placeholder text only.
+    let ds: str = deepseek.build_request_for(deepseek.RequestConfig { model: "deepseek-v4-flash", flavor: "deepseek" }, msgs.clone(), Vec.new())?
+    assert !ds.contains("image_url")
+    assert !ds.contains("input_image")
+    assert !ds.contains("AQID")
+    assert ds.contains("[image: attachments/abc.png image/png 3]")
+    // Sidecar-only refs (no hydrated data) are skipped everywhere, and
+    // imageless messages keep the historic shapes byte-identically.
+    let bare: Vec<wire.AttachmentRef> = Vec.new()
+    bare.push(wire.AttachmentRef { mime: "image/png", path: "attachments/abc.png", bytes: 3u64 })
+    let msgs2: Vec<wire.WireMessage> = Vec.new()
+    msgs2.push(wire.WireMessage { role: "user", content: "hi", attachments: bare })
+    let anth2: str = deepseek.build_request_for(deepseek.RequestConfig { model: "claude-x", flavor: "anthropic" }, msgs2.clone(), Vec.new())?
+    assert anth2.contains("\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]")
+    assert !anth2.contains("\"type\":\"image\"")
+    let oa2: str = deepseek.build_request_for(deepseek.RequestConfig { model: "gpt-x", flavor: "openai" }, msgs2, Vec.new())?
+    assert oa2.contains("\"content\":\"hi\"")
+    // Image-only user message (empty text): image part alone, no empty text part.
+    let msgs3: Vec<wire.WireMessage> = Vec.new()
+    msgs3.push(wire.WireMessage { role: "user", content: "", attachments: refs })
+    let resp3: str = deepseek.build_request_for(deepseek.RequestConfig { model: "gpt-x", flavor: "responses" }, msgs3, Vec.new())?
+    assert resp3.contains("\"content\":[{\"type\":\"input_image\"")
+    assert !resp3.contains("input_text")
+}
+
 test "anthropic and responses error events become error chunks" {
     let ast: deepseek.AnthropicState = deepseek.AnthropicState {}
     let ach: Vec<wire.Chunk> = ast.translate("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"too busy\"}}")?
@@ -1046,4 +1277,29 @@ test "anthropic and responses error events become error chunks" {
     assert rch.len() == 1u64
     assert (rch.get_cloned(0u64) ?? wire.Chunk {}).kind == "error"
     assert (rch.get_cloned(0u64) ?? wire.Chunk {}).text == "boom"
+}
+
+test "reasoning replay is same-flavor only: signature for anthropic, id/encrypted for responses" {
+    let anth_msg: wire.WireMessage = wire.WireMessage { role: "assistant", content: "hi", reasoning: Option.Some { value: "why not" }, reasoning_sig: "sig-abc" }
+    let resp_msg: wire.WireMessage = wire.WireMessage { role: "assistant", content: "hi", reasoning: Option.Some { value: "think" }, reasoning_id: "rs_1", reasoning_encrypted: "enc-xyz" }
+    let anth_cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "claude-x", flavor: "anthropic" }
+    let resp_cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "gpt-x", flavor: "responses" }
+    let anth_msgs: Vec<wire.WireMessage> = Vec.new()
+    anth_msgs.push(anth_msg.clone())
+    let resp_msgs: Vec<wire.WireMessage> = Vec.new()
+    resp_msgs.push(resp_msg.clone())
+    let anth_same: str = deepseek.build_request_for(anth_cfg.clone(), anth_msgs.clone(), Vec.new())?
+    assert anth_same.contains("{\"type\":\"thinking\",\"thinking\":\"why not\",\"signature\":\"sig-abc\"}")
+    let resp_same: str = deepseek.build_request_for(resp_cfg.clone(), resp_msgs.clone(), Vec.new())?
+    assert resp_same.contains("{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc-xyz\",\"summary\":[]}")
+    // Cross-flavor: each builder drops the other's reasoning metadata.
+    let anth_cross: str = deepseek.build_request_for(anth_cfg.clone(), resp_msgs.clone(), Vec.new())?
+    assert !anth_cross.contains("rs_1")
+    assert !anth_cross.contains("enc-xyz")
+    assert !anth_cross.contains("\"thinking\"")
+    assert anth_cross.contains("\"text\":\"hi\"")
+    let resp_cross: str = deepseek.build_request_for(resp_cfg.clone(), anth_msgs.clone(), Vec.new())?
+    assert !resp_cross.contains("sig-abc")
+    assert !resp_cross.contains("\"type\":\"reasoning\"")
+    assert resp_cross.contains("\"text\":\"hi\"")
 }

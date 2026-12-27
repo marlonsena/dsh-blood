@@ -60,6 +60,8 @@ pub struct wire.Chunk {
     pub tool_args_fragment: str = "",
     pub finish_reason: str = "",
     pub signature: str = "",
+    pub reasoning_id: str = "",
+    pub encrypted_content: str = "",
     pub input_tokens: u64 = 0u64,
     pub output_tokens: u64 = 0u64,
     pub cache_read_tokens: u64 = 0u64,
@@ -72,6 +74,8 @@ pub struct wire.Assembled {
     pub text: str = "",
     pub reasoning: str = "",
     pub reasoning_sig: str = "",
+    pub reasoning_id: str = "",
+    pub reasoning_encrypted: str = "",
     pub calls: Vec<wire.ToolCall> = Vec.new(),
     pub finish: wire.FinishKind = wire.FinishKind.Stop,
     pub usage: Option<wire.Usage> = Option.None,
@@ -95,12 +99,32 @@ pub fn wire.Assembler.new() -> wire.Assembler {
     wire.Assembler {}
 }
 
+/// One image attachment carried beside a user message's text (v1):
+/// `mime` is the allowlisted media type, `path` the session-relative
+/// sidecar path (`attachments/<sha256>.<ext>`), `data` the base64 bytes
+/// hydrated for request building ("" when only the sidecar reference is
+/// known), `bytes` the decoded length and `width`/`height` the intrinsic
+/// pixel dimensions (1 when unparsable). Flavor builders consume `data`
+/// when present; the deepseek flavor ignores images entirely.
+pub struct wire.AttachmentRef {
+    pub mime: str = "",
+    pub path: str = "",
+    pub data: str = "",
+    pub bytes: u64 = 0u64,
+    pub width: u64 = 1u64,
+    pub height: u64 = 1u64,
+}
+
 pub struct wire.WireMessage {
     pub role: str = "",
     pub content: str = "",
     pub reasoning: Option<str> = Option.None,
+    pub reasoning_sig: str = "",
+    pub reasoning_id: str = "",
+    pub reasoning_encrypted: str = "",
     pub tool_calls: Vec<wire.ToolCall> = Vec.new(),
     pub tool_call_id: str = "",
+    pub attachments: Vec<wire.AttachmentRef> = Vec.new(),
 }
 
 pub struct wire.ToolSpec {
@@ -331,6 +355,12 @@ priv fn process_chunks(mut a: wire.Assembler, chunks: Vec<wire.Chunk>, count_eac
         } else if c.kind == "reasoning" {
             if c.signature.len() > 0u64 {
                 a.acc.reasoning_sig = c.signature.clone()
+            }
+            if c.reasoning_id.len() > 0u64 {
+                a.acc.reasoning_id = c.reasoning_id.clone()
+            }
+            if c.encrypted_content.len() > 0u64 {
+                a.acc.reasoning_encrypted = c.encrypted_content.clone()
             }
             if c.text.len() > 0u64 {
                 a.acc.reasoning.push(c.text.clone())

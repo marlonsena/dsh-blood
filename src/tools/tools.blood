@@ -899,6 +899,9 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     specs.push(goal.start_spec())
     specs.push(goal.complete_spec())
     specs.push(goal.block_spec())
+    specs.push(goal.pause_spec())
+    specs.push(goal.resume_spec())
+    specs.push(goal.clear_spec())
     for sched_spec in schedule.specs().clone() {
         specs.push(sched_spec.clone())
     }
@@ -918,6 +921,10 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     // agent.blood.
     specs.push(session_query.search_spec())
     specs.push(session_query.export_spec())
+    // Terminal resize (stty injection), appended last. Spec body
+    // lives in terminal.blood (terminal.resize_spec()); dispatch
+    // in agent.blood via terminal.dispatch.
+    specs.push(terminal.resize_spec())
     specs
 }
 

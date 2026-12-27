@@ -2,7 +2,7 @@
 /// sessions the model creates, writes input to, reads incremental
 /// output from, lists and kills. Upstream names mirrored:
 /// `terminal_create`, `terminal_write`, `terminal_read`,
-/// `terminal_kill`, `terminal_list`.
+/// `terminal_kill`, `terminal_list`, `terminal_resize`.
 ///
 /// PTY path chosen, with probe evidence (2026-12-26, /tmp probes):
 /// - `pkg/pty` exists in the blood repo (`pty.Pty.spawn` with
@@ -75,11 +75,18 @@
 /// (`plan.blood` is outside this phase's write scope, so even
 /// `terminal_read`/`terminal_list` stay denied there; noted for
 /// the CTO). The read-only gate in agent dispatch additionally
-/// denies `terminal_create`/`terminal_write` (mutating);
-/// `terminal_read`/`terminal_list`/`terminal_kill` observe or
-/// stop sessions the caller already owns, mirroring job_poll/
-/// job_list/job_kill. No `terminal_resize`: `script` gives the
-/// child a fixed-size pty (no resize channel on the pipe seam).
+/// denies `terminal_create`/`terminal_write`/`terminal_resize`
+/// (mutating); `terminal_read`/`terminal_list`/`terminal_kill`
+/// observe or stop sessions the caller already owns, mirroring
+/// job_poll/job_list/job_kill. `terminal_resize` needs no ioctl
+/// resize channel: it injects `stty cols <c> rows <r>` into the
+/// session shell through the normal write path (plus a sentinel
+/// echo whose marker is consumed silently), and records the size
+/// in the session. On the `script` PTY path `stty size` then
+/// reports the new size. On the plain-pipe fallback there is no
+/// tty, `stty` fails inside the shell, but the sentinel still
+/// confirms and the recorded size still updates (documented
+/// degradation, same seam as above).
 /// This is NOT a sandbox beyond the confined creation workdir
 /// (same residual as the bash tools: written shell commands can
 /// `cd` anywhere).
@@ -98,6 +105,8 @@ pub struct terminal.Session {
     pub cwd: str = "",
     pub root: str = "",
     pub created_ms: u64 = 0u64,
+    pub cols: u64 = 80u64,
+    pub rows: u64 = 24u64,
     pub dead: bool = true,
     pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub base: u64 = 0u64,
@@ -134,7 +143,7 @@ priv fn terminal.now_ms() -> u64 needs { std.sys.Clock } {
 /// once by its owner (`close_all` at turn end, or the legacy
 /// dispatch delegate for sessions it created).
 pub fn terminal.close(move s: terminal.Session) needs { std.sys.Process } {
-    let terminal.Session { child, id: _id, cwd: _cwd, root: _root, created_ms: _created, dead: _dead, buf: _buf, base: _base, cursor: _cursor } = move s
+    let terminal.Session { child, id: _id, cwd: _cwd, root: _root, created_ms: _created, cols: _cols, rows: _rows, dead: _dead, buf: _buf, base: _base, cursor: _cursor } = move s
     match move child {
         .Some(c) => std.sys.IoChild.abort(move c),
         .None => (),
@@ -208,6 +217,42 @@ priv fn terminal.req_str(root: std.json.Value, key: str) -> Result<str, str> {
     }
 }
 
+/// Validates one present dimension value (a JSON non-negative
+/// integer in 1..1000); wrong type, fraction, overflow or range
+/// all name the field. Shared by the optional (create) and
+/// required (resize) parsers below.
+priv fn terminal.dim_value(v: std.json.Value, key: str) -> Result<u64, str> {
+    let n: u64 = match v.clone() {
+        .Number { value } => try {
+            std.num.parse_u64(value.text.clone())?
+        } catch {
+            std.Malformed { .. } => return Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+            std.Overflow { .. } => return Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+        },
+        _ => return Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+    }
+    if n < 1u64 || n > 1000u64 {
+        return Result.Err("Error: tool arguments: field '${key}' must be between 1 and 1000 (got ${n})")
+    }
+    Result.Ok(n)
+}
+
+/// Optional dimension field (`fallback` when absent).
+priv fn terminal.opt_dim(root: std.json.Value, key: str, fallback: u64) -> Result<u64, str> {
+    match terminal.jget(root.clone(), key.clone()) {
+        .Some(v) => terminal.dim_value(v.clone(), key.clone()),
+        .None => Result.Ok(fallback),
+    }
+}
+
+/// Required dimension field; missing names it.
+priv fn terminal.req_dim(root: std.json.Value, key: str) -> Result<u64, str> {
+    match terminal.jget(root.clone(), key.clone()) {
+        .Some(v) => terminal.dim_value(v.clone(), key.clone()),
+        .None => Result.Err("Error: tool arguments: missing required field '${key}'"),
+    }
+}
+
 /// Index of session `id` in the registry, or None. Index reads
 /// borrow elements in place (no clone, no Discard requirement).
 priv fn terminal.find_index(reg: Vec<terminal.Session>, id: str) -> Option<u64> {
@@ -234,6 +279,8 @@ priv fn terminal.take_at(mut reg: Vec<terminal.Session>, idx: u64) -> terminal.S
         cwd: reg[idx].cwd.clone(),
         root: reg[idx].root.clone(),
         created_ms: reg[idx].created_ms,
+        cols: reg[idx].cols,
+        rows: reg[idx].rows,
         dead: true,
         buf: std.bytes.Bytes.new(),
         // Empty buffer must pair with zero offsets: a copied
@@ -367,7 +414,7 @@ priv fn terminal.drain(mut c: std.sys.IoChild, mut buf: std.bytes.Bytes, budget_
 /// (buf, base, cursor) triple via the session fields pattern:
 /// callers pass and receive a Session-shaped bundle instead.
 priv fn terminal.cap_session(move s: terminal.Session) -> terminal.Session {
-    let terminal.Session { child, id, cwd, root, created_ms, dead, buf, base, cursor } = move s
+    let terminal.Session { child, id, cwd, root, created_ms, cols, rows, dead, buf, base, cursor } = move s
     let new_buf: std.bytes.Bytes = buf.clone()
     let new_base: u64 = base
     let new_cursor: u64 = cursor
@@ -379,7 +426,7 @@ priv fn terminal.cap_session(move s: terminal.Session) -> terminal.Session {
             new_cursor = new_base
         }
     }
-    terminal.Session { child, id, cwd, root, created_ms, dead, buf: new_buf, base: new_base, cursor: new_cursor }
+    terminal.Session { child, id, cwd, root, created_ms, cols, rows, dead, buf: new_buf, base: new_base, cursor: new_cursor }
 }
 
 /// Renders the unread slice [cursor, base+len) of a buffer,
@@ -439,7 +486,7 @@ priv fn terminal.script_supports_dash_c(script_path: str) -> bool needs { std.sy
 /// Spawns a fresh shell for terminal `id` in `resolved` (already
 /// confined to `root` by the caller). `script` path when found
 /// on PATH (real PTY), plain pipe bash otherwise (see header).
-priv fn terminal.spawn_shell(id: str, resolved: str, root: str) -> Result<terminal.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn terminal.spawn_shell(id: str, resolved: str, root: str, cols: u64, rows: u64) -> Result<terminal.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let env_pairs: Vec<str> = subprocess.scrubbed_child_env(std.sys.Env.vars())
     let has_term: bool = false
     for entry in env_pairs.clone() {
@@ -487,6 +534,8 @@ priv fn terminal.spawn_shell(id: str, resolved: str, root: str) -> Result<termin
             cwd: resolved.clone(),
             root: root.clone(),
             created_ms: terminal.now_ms(),
+            cols,
+            rows,
             dead: false,
             buf: std.bytes.Bytes.new(),
             base: 0u64,
@@ -496,18 +545,137 @@ priv fn terminal.spawn_shell(id: str, resolved: str, root: str) -> Result<termin
     }
 }
 
-/// `terminal_create {workdir?}`: spawns a shell in `workdir`
-/// (default: the workspace root; must resolve inside it).
+/// Applies a terminal size to one taken session by injecting
+/// `stty cols <c> rows <r>; echo <sentinel>` into its shell
+/// through the same write path as `terminal_write`, draining
+/// briefly, then advancing the cursor past everything drained
+/// so the command echo, the sentinel and the new prompt never
+/// surface in later reads. On success the returned outcome is
+/// the fixed confirmation text (not raw echo) and the session
+/// records the new size. A dead session or a shell that dies
+/// during the resize answers a named error with the (possibly
+/// dead) replacement session.
+priv fn terminal.do_resize(move s: terminal.Session, cols: u64, rows: u64) -> (tools.Outcome, terminal.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let terminal.Session { child, id, cwd, root: sess_root, created_ms, cols: _old_cols, rows: _old_rows, dead: _dead, buf, base, cursor } = move s
+    match move child {
+        .None => {
+            let ghost: terminal.Session = terminal.Session {
+                child: Option.None,
+                id: id.clone(),
+                cwd: cwd.clone(),
+                root: sess_root.clone(),
+                created_ms,
+                cols: _old_cols,
+                rows: _old_rows,
+                dead: true,
+                buf,
+                base,
+                cursor,
+            }
+            (terminal.dead_outcome(id.clone()), ghost)
+        },
+        .Some(c) => {
+            let work_buf: std.bytes.Bytes = buf.clone()
+            let payload: str = "stty cols ${cols} rows ${rows}; echo __dsh_term_resized__\n"
+            let write_failed: bool = try {
+                c.write_all(payload.clone())?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if write_failed {
+                std.sys.IoChild.abort(move c)
+                let died: terminal.Session = terminal.Session {
+                    child: Option.None,
+                    id: id.clone(),
+                    cwd: cwd.clone(),
+                    root: sess_root.clone(),
+                    created_ms,
+                    cols: _old_cols,
+                    rows: _old_rows,
+                    dead: true,
+                    buf: work_buf,
+                    base,
+                    cursor,
+                }
+                return (terminal.err_outcome("Error: terminal ${id} died (io error during resize); the session is dead"), died)
+            }
+            let (exited, infra): (bool, bool) = terminal.drain(mut c, mut work_buf, terminal.WRITE_POLL_BUDGET_MS)
+            if exited || infra {
+                std.sys.IoChild.abort(move c)
+                let died: terminal.Session = terminal.Session {
+                    child: Option.None,
+                    id: id.clone(),
+                    cwd: cwd.clone(),
+                    root: sess_root.clone(),
+                    created_ms,
+                    cols: _old_cols,
+                    rows: _old_rows,
+                    dead: true,
+                    buf: work_buf,
+                    base,
+                    cursor,
+                }
+                return (terminal.err_outcome("Error: terminal ${id} died (io error during resize); the session is dead"), died)
+            }
+            let kept: terminal.Session = terminal.Session {
+                child: Option.Some { value: c },
+                id: id.clone(),
+                cwd: cwd.clone(),
+                root: sess_root.clone(),
+                created_ms,
+                cols,
+                rows,
+                dead: false,
+                buf: work_buf,
+                base,
+                cursor,
+            }
+            let capped: terminal.Session = terminal.cap_session(move kept)
+            let terminal.Session { child: kept_child, id: did, cwd: dcwd, root: droot, created_ms: dcreated, cols: dcols, rows: drows, dead: _ddead, buf: dbuf, base: dbase, cursor: _dcursor } = move capped
+            let total: u64 = dbase + dbuf.len()
+            let done: terminal.Session = terminal.Session {
+                child: kept_child,
+                id: did,
+                cwd: dcwd,
+                root: droot,
+                created_ms: dcreated,
+                cols: dcols,
+                rows: drows,
+                dead: false,
+                buf: dbuf,
+                base: dbase,
+                cursor: total,
+            }
+            (tools.Outcome { text: "terminal ${id} resized to ${cols}x${rows}", is_error: false }, done)
+        },
+    }
+}
+
+/// `terminal_create {workdir?, cols?, rows?}`: spawns a shell
+/// in `workdir` (default: the workspace root; must resolve
+/// inside it). Optional `cols`/`rows` (defaults 80x24, validated
+/// 1..1000) are recorded on the session and applied at start via
+/// the same silent `stty` injection as `terminal_resize`.
 priv fn terminal.do_create(move reg: Vec<terminal.Session>, arguments: str, root: str) -> (tools.Outcome, Vec<terminal.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if root.trim().len() == 0u64 {
         return (terminal.err_outcome("Error: workspace root is required"), reg)
     }
-    let wanted: str = match terminal.parse_object(arguments.clone(), "terminal_create") {
+    let parsed: std.json.Value = match terminal.parse_object(arguments.clone(), "terminal_create") {
         .Err(message) => return (terminal.err_outcome(message.clone()), reg),
-        .Ok(v) => match terminal.opt_str(v.clone(), "workdir") {
-            .Err(message) => return (terminal.err_outcome(message.clone()), reg),
-            .Ok(w) => w,
-        },
+        .Ok(v) => v,
+    }
+    let wanted: str = match terminal.opt_str(parsed.clone(), "workdir") {
+        .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+        .Ok(w) => w,
+    }
+    let cols: u64 = match terminal.opt_dim(parsed.clone(), "cols", 80u64) {
+        .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+        .Ok(n) => n,
+    }
+    let rows: u64 = match terminal.opt_dim(parsed.clone(), "rows", 24u64) {
+        .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+        .Ok(n) => n,
     }
     let target: str = if wanted.len() > 0u64 { wanted.clone() } else { root.clone() }
     let resolved: str = match tools.resolve_rooted(root.clone(), target.clone()) {
@@ -515,11 +683,18 @@ priv fn terminal.do_create(move reg: Vec<terminal.Session>, arguments: str, root
         .Ok(p) => p,
     }
     let id: str = "term-${reg.len() + 1u64}"
-    match terminal.spawn_shell(id.clone(), resolved.clone(), root.clone()) {
+    match terminal.spawn_shell(id.clone(), resolved.clone(), root.clone(), cols, rows) {
         .Err(message) => (terminal.err_outcome(message.clone()), reg),
         .Ok(s) => {
+            let idx: u64 = reg.len()
             reg.push(move s)
-            (tools.Outcome { text: "Created terminal ${id} (cwd: ${resolved})", is_error: false }, reg)
+            let taken: terminal.Session = terminal.take_at(mut reg, idx)
+            let (resize_outcome, replacement): (tools.Outcome, terminal.Session) = terminal.do_resize(move taken, cols, rows)
+            terminal.put_back(mut reg, idx, move replacement)
+            if resize_outcome.is_error {
+                return (resize_outcome, reg)
+            }
+            (tools.Outcome { text: "Created terminal ${id} (cwd: ${resolved}, ${cols}x${rows})", is_error: false }, reg)
         },
     }
 }
@@ -535,7 +710,7 @@ priv fn terminal.do_list(move reg: Vec<terminal.Session>) -> (tools.Outcome, Vec
     while i < reg.len() {
         let state: str = if reg[i].dead { "dead" } else { "alive" }
         let age: u64 = if now > reg[i].created_ms { now - reg[i].created_ms } else { 0u64 }
-        out.push("${reg[i].id} cwd=${reg[i].cwd} state=${state} age_ms=${age}\n")
+        out.push("${reg[i].id} cwd=${reg[i].cwd} state=${state} age_ms=${age} size=${reg[i].cols}x${reg[i].rows}\n")
         i = i + 1u64
     }
     (tools.Outcome { text: out, is_error: false }, reg)
@@ -552,7 +727,7 @@ priv fn terminal.write_or_read(
     budget_ms: u64,
     root: str,
 ) -> (tools.Outcome, terminal.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let terminal.Session { child, id, cwd, root: sess_root, created_ms, dead: _dead, buf, base, cursor } = move s
+    let terminal.Session { child, id, cwd, root: sess_root, created_ms, cols, rows, dead: _dead, buf, base, cursor } = move s
     match move child {
         .None => {
             // Dead session: reads may still return the unread
@@ -565,6 +740,8 @@ priv fn terminal.write_or_read(
                     cwd: cwd.clone(),
                     root: sess_root.clone(),
                     created_ms,
+                    cols,
+                    rows,
                     dead: true,
                     buf,
                     base,
@@ -592,6 +769,8 @@ priv fn terminal.write_or_read(
                 cwd: cwd.clone(),
                 root: sess_root.clone(),
                 created_ms,
+                cols,
+                rows,
                 dead: true,
                 buf,
                 base,
@@ -621,6 +800,8 @@ priv fn terminal.write_or_read(
                         cwd: cwd.clone(),
                         root: sess_root.clone(),
                         created_ms,
+                        cols,
+                        rows,
                         dead: true,
                         buf: work_buf,
                         base,
@@ -637,6 +818,8 @@ priv fn terminal.write_or_read(
                 cwd: cwd.clone(),
                 root: sess_root.clone(),
                 created_ms,
+                cols,
+                rows,
                 dead: false,
                 buf: work_buf.clone(),
                 base,
@@ -650,6 +833,8 @@ priv fn terminal.write_or_read(
                     cwd: cwd.clone(),
                     root: sess_root.clone(),
                     created_ms,
+                    cols,
+                    rows,
                     dead: true,
                     buf: work_buf,
                     base,
@@ -679,7 +864,7 @@ priv fn terminal.write_or_read(
                     text.push("[terminal ${id} died: io error]\n")
                 }
                 let total: u64 = capped.base + capped.buf.len()
-                let terminal.Session { child: kept_child, id: did, cwd: dcwd, root: droot, created_ms: dcreated, dead: _ddead, buf: dbuf, base: dbase, cursor: _dcursor } = move capped
+                let terminal.Session { child: kept_child, id: did, cwd: dcwd, root: droot, created_ms: dcreated, cols: dcols, rows: drows, dead: _ddead, buf: dbuf, base: dbase, cursor: _dcursor } = move capped
                 match move kept_child {
                     .Some(cc) => std.sys.IoChild.abort(move cc),
                     .None => (),
@@ -690,6 +875,8 @@ priv fn terminal.write_or_read(
                     cwd: dcwd,
                     root: droot,
                     created_ms: dcreated,
+                    cols: dcols,
+                    rows: drows,
                     dead: true,
                     buf: dbuf,
                     base: dbase,
@@ -713,13 +900,15 @@ priv fn terminal.write_or_read(
                 }
             }
             let total: u64 = capped.base + capped.buf.len()
-            let terminal.Session { child: kept_child, id: did, cwd: dcwd, root: droot, created_ms: dcreated, dead: ddead, buf: dbuf, base: dbase, cursor: _dcursor } = move capped
+            let terminal.Session { child: kept_child, id: did, cwd: dcwd, root: droot, created_ms: dcreated, cols: dcols, rows: drows, dead: ddead, buf: dbuf, base: dbase, cursor: _dcursor } = move capped
             let done: terminal.Session = terminal.Session {
                 child: kept_child,
                 id: did,
                 cwd: dcwd,
                 root: droot,
                 created_ms: dcreated,
+                cols: dcols,
+                rows: drows,
                 dead: ddead,
                 buf: dbuf,
                 base: dbase,
@@ -730,7 +919,7 @@ priv fn terminal.write_or_read(
     }
 }
 
-/// Single dispatch entry for all five `terminal_*` tools:
+/// Single dispatch entry for all six `terminal_*` tools:
 /// parses `args_json`, runs the op against the move-threaded
 /// registry and returns (outcome, registry). Unknown ids and
 /// dead sessions answer named errors with the registry intact
@@ -750,7 +939,8 @@ pub fn terminal.dispatch(
     let is_write: bool = tool == "terminal_write"
     let is_read: bool = tool == "terminal_read"
     let is_kill: bool = tool == "terminal_kill"
-    if !is_write && !is_read && !is_kill {
+    let is_resize: bool = tool == "terminal_resize"
+    if !is_write && !is_read && !is_kill && !is_resize {
         return (terminal.err_outcome("Error: unknown terminal tool ${tool}"), reg)
     }
     let parsed: std.json.Value = match terminal.parse_object(arguments.clone(), tool.clone()) {
@@ -768,6 +958,22 @@ pub fn terminal.dispatch(
         }
     } else {
         "".clone()
+    }
+    let resize_cols: u64 = if is_resize {
+        match terminal.req_dim(parsed.clone(), "cols") {
+            .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+            .Ok(n) => n,
+        }
+    } else {
+        80u64
+    }
+    let resize_rows: u64 = if is_resize {
+        match terminal.req_dim(parsed.clone(), "rows") {
+            .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+            .Ok(n) => n,
+        }
+    } else {
+        24u64
     }
     let idx: u64 = match terminal.find_index(reg, id.clone()) {
         .None => return (terminal.err_outcome("Error: unknown terminal '${id}'; call terminal_list to see live terminal ids"), reg),
@@ -789,20 +995,26 @@ pub fn terminal.dispatch(
         }
         return (outcome, reg)
     }
+    if is_resize {
+        let (outcome, replacement): (tools.Outcome, terminal.Session) = terminal.do_resize(move taken, resize_cols, resize_rows)
+        terminal.put_back(mut reg, idx, move replacement)
+        return (outcome, reg)
+    }
     let budget: u64 = if is_write { terminal.WRITE_POLL_BUDGET_MS } else { terminal.READ_POLL_BUDGET_MS }
     let (outcome, replacement): (tools.Outcome, terminal.Session) = terminal.write_or_read(move taken, is_write, input.clone(), budget, root.clone())
     terminal.put_back(mut reg, idx, move replacement)
     (outcome, reg)
 }
 
-/// Model-visible specs for the five `terminal_*` tools, appended
-/// last in tools.specs() (dispatch in agent.blood).
+/// Model-visible specs for the `terminal_*` tools in
+/// tools.specs() (the resize spec is separate: `resize_spec`,
+/// appended at the very end of tools.specs()).
 pub fn terminal.specs() -> Vec<wire.ToolSpec> {
     let specs: Vec<wire.ToolSpec> = Vec.new()
     specs.push(wire.ToolSpec {
         name: "terminal_create",
-        description: "Create a long-lived terminal session running an interactive shell (real PTY when `script` is available) in workdir (default: workspace root; must be inside the workspace). Returns the terminal id (term-<n>). The shell keeps its cwd, exports and background jobs across writes. Use terminal_write to send input, terminal_read for more output, terminal_kill to end it.",
-        parameters: "{\"type\":\"object\",\"properties\":{\"workdir\":{\"type\":\"string\"}},\"required\":[]}",
+        description: "Create a long-lived terminal session running an interactive shell (real PTY when `script` is available) in workdir (default: workspace root; must be inside the workspace). Returns the terminal id (term-<n>). The shell keeps its cwd, exports and background jobs across writes. Optional cols/rows (integer 1..1000 each, defaults 80x24) set the initial terminal size. Use terminal_write to send input, terminal_read for more output, terminal_resize to change the size, terminal_kill to end it.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"workdir\":{\"type\":\"string\"},\"cols\":{\"type\":\"integer\"},\"rows\":{\"type\":\"integer\"}},\"required\":[]}",
     })
     specs.push(wire.ToolSpec {
         name: "terminal_write",
@@ -825,6 +1037,16 @@ pub fn terminal.specs() -> Vec<wire.ToolSpec> {
         parameters: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
     })
     specs
+}
+
+/// Model-visible spec for `terminal_resize`, registered at the
+/// very end of tools.specs() (after the session tools).
+pub fn terminal.resize_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "terminal_resize",
+        description: "Resize a terminal session to cols x rows (integer 1..1000 each). Applies the size to the shell via stty and confirms with the new size; the stty command echo is not returned. Verify with terminal_write running `stty size` (prints \"rows cols\").",
+        parameters: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"cols\":{\"type\":\"integer\"},\"rows\":{\"type\":\"integer\"}},\"required\":[\"id\",\"cols\",\"rows\"]}",
+    }
 }
 
 test "terminal create write and read round-trip a marker, cd persists" {
@@ -916,6 +1138,12 @@ test "terminal spec names and argument validation failures name fields" {
         assert specs[3].name == "terminal_kill"
         assert specs[4].name == "terminal_list"
         assert specs[1].parameters.contains("\"input\"")
+        assert specs[0].parameters.contains("\"cols\"")
+        assert specs[0].parameters.contains("\"rows\"")
+        let resize_spec: wire.ToolSpec = terminal.resize_spec()
+        assert resize_spec.name == "terminal_resize"
+        assert resize_spec.parameters.contains("\"cols\"")
+        assert resize_spec.parameters.contains("\"rows\"")
         let (no_id, _reg1): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_write", "{\"input\":\"echo x\"}".clone(), "/tmp".clone())
         assert no_id.is_error
         assert no_id.text.contains("missing required field 'id'")
@@ -927,5 +1155,67 @@ test "terminal spec names and argument validation failures name fields" {
         terminal.close_all(move _reg1)
         terminal.close_all(move _reg2)
         terminal.close_all(move _reg3)
+    }
+}
+
+test "terminal create with cols rows applies size and resize updates stty size" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-terminal-resize")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let (c1, reg1): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_create", "{\"cols\":132,\"rows\":43}".clone(), root.clone())
+        assert !c1.is_error
+        assert c1.text.contains("132x43")
+        assert reg1[0].cols == 132u64
+        assert reg1[0].rows == 43u64
+        let (w1, reg2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg1, "terminal_write", "{\"id\":\"term-1\",\"input\":\"stty size\"}".clone(), root.clone())
+        assert !w1.is_error
+        assert w1.text.contains("43 132")
+        assert !w1.text.contains("__dsh_term_resized__")
+        let (rz, reg3): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg2, "terminal_resize", "{\"id\":\"term-1\",\"cols\":90,\"rows\":31}".clone(), root.clone())
+        assert !rz.is_error
+        assert rz.text == "terminal term-1 resized to 90x31"
+        assert reg3[0].cols == 90u64
+        assert reg3[0].rows == 31u64
+        let (w2, reg4): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg3, "terminal_write", "{\"id\":\"term-1\",\"input\":\"stty size\"}".clone(), root.clone())
+        assert !w2.is_error
+        assert w2.text.contains("31 90")
+        assert !w2.text.contains("__dsh_term_resized__")
+        let (lst, reg5): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg4, "terminal_list", "{}".clone(), root.clone())
+        assert lst.text.contains("size=90x31")
+        // Invalid dimension values name the field; registry intact.
+        let (bad0, reg6): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg5, "terminal_resize", "{\"id\":\"term-1\",\"cols\":0,\"rows\":31}".clone(), root.clone())
+        assert bad0.is_error
+        assert bad0.text.contains("'cols'")
+        assert bad0.text.contains("between 1 and 1000")
+        let (badbig, reg7): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg6, "terminal_resize", "{\"id\":\"term-1\",\"cols\":90,\"rows\":10000}".clone(), root.clone())
+        assert badbig.is_error
+        assert badbig.text.contains("'rows'")
+        let (badtype, reg8): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg7, "terminal_resize", "{\"id\":\"term-1\",\"cols\":\"90\",\"rows\":31}".clone(), root.clone())
+        assert badtype.is_error
+        assert badtype.text.contains("'cols'")
+        let (badfrac, reg9): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg8, "terminal_resize", "{\"id\":\"term-1\",\"cols\":90.5,\"rows\":31}".clone(), root.clone())
+        assert badfrac.is_error
+        assert badfrac.text.contains("'cols'")
+        let (missing, reg10): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg9, "terminal_resize", "{\"id\":\"term-1\",\"cols\":90}".clone(), root.clone())
+        assert missing.is_error
+        assert missing.text.contains("missing required field 'rows'")
+        let (unknown, reg11): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg10, "terminal_resize", "{\"id\":\"term-99\",\"cols\":90,\"rows\":31}".clone(), root.clone())
+        assert unknown.is_error
+        assert unknown.text.contains("unknown terminal 'term-99'")
+        assert reg11[0].cols == 90u64
+        assert reg11[0].rows == 31u64
+        // Invalid create dimensions name the field and spawn nothing.
+        let (badcreate, reg12): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg11, "terminal_create", "{\"cols\":0}".clone(), root.clone())
+        assert badcreate.is_error
+        assert badcreate.text.contains("'cols'")
+        assert reg12.len() == 1u64
+        // Resize on a dead session names the death.
+        let (_k1, reg13): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg12, "terminal_kill", "{\"id\":\"term-1\"}".clone(), root.clone())
+        let (dead_rz, reg14): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg13, "terminal_resize", "{\"id\":\"term-1\",\"cols\":90,\"rows\":31}".clone(), root.clone())
+        assert dead_rz.is_error
+        assert dead_rz.text.contains("is dead")
+        terminal.close_all(move reg14)
     }
 }
