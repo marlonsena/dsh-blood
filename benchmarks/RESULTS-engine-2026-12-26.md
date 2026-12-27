@@ -38,3 +38,20 @@ official uses measured idle web RSS. Asymmetric bases, labeled as such.
   numbers are projections from a short-lived proxy process.
 - Re-run after Phase 2/3 with a real ACP subprocess idle measurement
   (official driver spawning dsh-blood) to replace the proxy.
+
+## Update: real ACP idle measurement (same day, Phase 4)
+
+Script `benchmarks/acp_idle_bench.py` spawns `dsh-blood acp`
+subprocesses (healthy after `initialize`), settles 1 s, sums VmRSS
+from /proc. This replaces the doctor proxy above with a genuine
+long-lived idle process.
+
+| Processes | dsh-blood idle sum RSS (measured) | Per process (median) |
+|---:|---:|---:|
+| 1 | 2.4 MB | 2.4 MB |
+| 5 | 12.2 MB | 2.4 MB |
+| 20 | 49.8 MB | 2.5 MB |
+
+All processes exited 0 on stdin EOF. Official references remain
+unmeasured in this run (no idle ACP server binary exposed by the
+official CLI): `--version` RSS 69.6 MB, web idle 269.6 MB.

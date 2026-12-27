@@ -12,6 +12,7 @@ pub enum deepseek.ErrKind {
     InvalidRequest,
     MalformedResponse,
     StreamClosed,
+    Cancelled,
     Other,
 }
 

@@ -91,6 +91,7 @@ test "retryable kinds are exactly the five spec codes" {
     assert !deepseek.is_retryable(deepseek.ErrKind.Auth)
     assert !deepseek.is_retryable(deepseek.ErrKind.InvalidRequest)
     assert !deepseek.is_retryable(deepseek.ErrKind.MalformedResponse)
+    assert !deepseek.is_retryable(deepseek.ErrKind.Cancelled)
 }
 
 test "backoff doubles from 500ms and caps at 10s" {

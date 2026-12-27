@@ -7,11 +7,29 @@
 /// committed `session/update` notifications, and `session/request_permission`
 /// requests from agent to client.
 ///
-/// Phase-2 limits (documented, not hidden):
-/// - The loop is sequential: `session/prompt` runs the phase-1 agent loop to
-///   completion before the next stdin line is read, so `session/cancel`
-///   cannot abort a curl call already in flight (the transport exposes no
-///   external cancel seam). A cancel line is still consumed and logged.
+/// Phase-4 governance (review finding 24): every tool call is gated by
+/// the agent approval policy, which in ACP mode is client-mediated
+/// (`agent.client_policy`): the loop emits `session/request_permission`
+/// and waits for the client's answer on stdin before executing; only a
+/// selected `allow-once` executes, everything else (reject-once,
+/// cancelled, error, malformed, EOF) becomes a tool error result and
+/// the model continues. There is no timeout read on the Stdio seam, so
+/// a client that never answers blocks the consult until EOF.
+/// Cancel windows that work in this sequential loop: a
+/// `session/cancel` line consumed while a permission consult waits on
+/// stdin (including pipelined lines already in the shared stdin
+/// buffer), the cancel checks at step/tool boundaries, and the
+/// transport token checked before spawn, between retries, and at curl
+/// chunk boundaries. A cancel arriving while a provider stream or a
+/// bash tool is running is NOT seen until the current step yields
+/// (next permission wait or step end); there is no concurrent stdin
+/// reader (Blood `fork` would need a shareable Stdio service). Lines
+/// buffered past a permission response stay in the policy buffer for
+/// the next prompt; unmatched lines drained during a consult wait are
+/// dropped, so clients must not pipeline requests during a prompt.
+/// Other limits:
+/// - The loop is sequential: `session/prompt` runs the agent loop to
+///   completion before the next top-level stdin line is dispatched.
 /// - Updates are committed events replayed from the session log after the
 ///   turn finishes, mirroring the bridge draining its output tail before
 ///   settling `session/prompt` — never raw provider deltas.
@@ -43,6 +61,7 @@ pub struct acp.Server {
     pub base_url: str,
     pub model: str,
     pub root: str,
+    pub policy: agent.ApprovalPolicy,
 }
 
 pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp.Server {
@@ -53,16 +72,16 @@ pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp
         base_url: base_url.clone(),
         model: model.clone(),
         root: root.clone(),
+        policy: agent.client_policy(""),
     }
 }
 
-/// Permission policy seam: the default (and only phase-2) policy answers every
-/// `session/request_permission` with the `cancelled` outcome. It never
-/// auto-approves, least of all `bash` tool calls. A future approval hook in
-/// the agent loop calls this before emitting the request built by
-/// [[acp.request_permission_line]]; the phase-1 loop has no approval hook, so
-/// no permission request is emitted yet and tools run unattended exactly as
-/// in `print` mode.
+/// Legacy pure permission vocabulary (phase 2): the default answer to a
+/// hypothetical permission request was always `cancelled`. Superseded in
+/// phase 4 by the agent approval policy (`agent.consult_approval`),
+/// which ACP wires in client mode; this helper remains only as the
+/// named deny-by-default outcome string for framing tests. Tools no
+/// longer run unattended in ACP mode: every call is consulted first.
 pub fn acp.permission_decision(tool_name: str) -> str {
     let _ = tool_name.clone()
     "cancelled"
@@ -79,6 +98,7 @@ pub fn acp.permission_decision(tool_name: str) -> str {
 pub fn acp.stop_reason_for_turn_end(reason: str) -> str {
     match reason.clone() {
         "completed" => "end_turn",
+        "cancelled" => "cancelled",
         "blocked" => "end_turn",
         "max-turns" => "max_turn_requests",
         _ => "end_turn",
@@ -290,7 +310,9 @@ priv fn update_line(session_id: str, update_json: str) -> str {
 
 /// Builds the agent-to-client `session/request_permission` request with the
 /// same one-shot options the official bridge offers (`allow-once` /
-/// `reject-once`). Phase 2 never sends it (see [[acp.permission_decision]]).
+/// `reject-once`). The agent loop sends its own copy of this shape via
+/// `agent.build_permission_request` (the loop owns Stdio in client
+/// mode); this builder remains the framing reference pinned by tests.
 pub fn acp.request_permission_line(id_token: str, session_id: str, tool_call_id: str) -> str {
     let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
     out.push(id_token.clone())
@@ -612,29 +634,38 @@ priv fn initialize_result() -> str {
     out
 }
 
-/// Handles one prompt request after validation: runs the agent loop, replays
+/// Handles one prompt request after validation: runs the agent loop under
+/// the server approval policy (client-mediated in ACP mode), replays
 /// committed updates, and appends the `session/prompt` result line.
+/// Returns the evolved policy so the caller keeps the request-id
+/// counter, the shared stdin buffer, and the cancel flag. A transport
+/// `Cancelled` failure settles the prompt as stopReason `cancelled`,
+/// not an error.
 priv fn run_prompt(
     s: acp.Server,
     id_token: str,
     rec: acp.SessionRec,
     params: std.json.Value,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+) -> (Vec<str>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let out: Vec<str> = Vec.new()
+    let pol: agent.ApprovalPolicy = s.policy.clone()
+    pol.session_id = rec.session_id.clone()
+    pol.cancelled = false
     if s.api_key.len() == 0u64 {
         out.push(acp.error_line(id_token, acp.ERR_INTERNAL, "DEEPSEEK_API_KEY is not set"))
-        return out
+        return (out, pol)
     }
     let prompt: str = acp.prompt_text(params.clone())
     if prompt.len() == 0u64 {
         out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "prompt has no text content"))
-        return out
+        return (out, pol)
     }
     let internal_id: str = "${rec.session_id}-p${rec.prompt_count + 1u64}"
     let done_text: str = ""
     let err_msg: str = ""
+    let cancelled_call: bool = false
     try {
-        done_text = agent.run_once(
+        let (t, p2): (str, agent.ApprovalPolicy) = agent.run_once_with_policy(
             s.api_key.clone(),
             s.base_url.clone(),
             rec.model.clone(),
@@ -642,16 +673,29 @@ priv fn run_prompt(
             s.root.clone(),
             internal_id.clone(),
             prompt.clone(),
+            pol.clone(),
         )?
+        done_text = t.clone()
+        pol = p2.clone()
     } catch {
-        deepseek.ProviderError { message, .. } => err_msg = message.clone(),
+        deepseek.ProviderError { kind, message, .. } => {
+            if kind is deepseek.ErrKind.Cancelled {
+                cancelled_call = true
+            } else {
+                err_msg = message.clone()
+            }
+        },
         std.sys.IoError { .. } => err_msg = "session or file I/O failed",
         std.Malformed { .. } => err_msg = "internal JSON encoding failed",
     }
     let _ = done_text.clone()
+    if cancelled_call {
+        out.push(acp.result_line(id_token, "{\"stopReason\":\"cancelled\"}"))
+        return (out, pol)
+    }
     if err_msg.len() > 0u64 {
         out.push(acp.error_line(id_token, acp.ERR_INTERNAL, err_msg.clone()))
-        return out
+        return (out, pol)
     }
     let (updates, stop_reason): (Vec<str>, str) = acp.updates_from_log(
         s.root.clone(),
@@ -666,7 +710,7 @@ priv fn run_prompt(
     result.push(acp.js(stop_reason.clone()))
     result.push("}")
     out.push(acp.result_line(id_token, result))
-    out
+    (out, pol)
 }
 
 /// Dispatches one NDJSON line and returns the protocol lines to write
@@ -698,8 +742,10 @@ pub fn acp.Server.handle_line(
                 .None => std.json.Value.Null,
             }
             if method.len() == 0u64 {
-                // A response to an agent-originated request (phase 2 sends
-                // none) or a malformed envelope: nothing to answer.
+                // A response to an agent-originated request is consumed
+                // inside the prompt turn by the approval consult, never
+                // here; a methodless line reaching dispatch is logged
+                // and ignored. Nothing to answer.
                 if acp.jhas(root.clone(), "id") {
                     std.sys.Stdio.eprintln("dsh-blood acp: ignoring message without method")
                 }
@@ -844,7 +890,8 @@ pub fn acp.Server.handle_line(
                             out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "unknown session: ${session_id}"))
                         },
                         .Some(rec) => {
-                            let lines: Vec<str> = acp.run_prompt(s.clone(), id_token.clone(), rec.clone(), params.clone())
+                            let (lines, pol): (Vec<str>, agent.ApprovalPolicy) = acp.run_prompt(s.clone(), id_token.clone(), rec.clone(), params.clone())
+                            s.policy = pol.clone()
                             for l in lines {
                                 out.push(l.clone())
                             }
@@ -859,11 +906,15 @@ pub fn acp.Server.handle_line(
                     }
                 },
                 "session/cancel" => {
-                    // Notification: never answered. Sequential loop means no
-                    // prompt is in flight while this line is read; the phase-1
-                    // transport has no cancel seam, so mid-curl abort is a
-                    // documented phase-2 limitation, not silent success.
-                    std.sys.Stdio.eprintln("dsh-blood acp: session/cancel for ${acp.jstr(params.clone(), "sessionId")} (no in-flight turn to abort)")
+                    // Notification: never answered. The flag is honored
+                    // mid-turn only at stdin-reading points (permission
+                    // waits consume cancel lines from the shared buffer
+                    // directly) and at step/tool boundaries; a cancel
+                    // dispatched here means no turn is in flight in the
+                    // sequential loop, so the flag is recorded and then
+                    // cleared when the next prompt starts.
+                    s.policy.cancelled = true
+                    std.sys.Stdio.eprintln("dsh-blood acp: session/cancel for ${acp.jstr(params.clone(), "sessionId")} (recorded; honored at permission waits and step/tool boundaries, not mid-stream)")
                 },
                 _ => {
                     if acp.jhas(root.clone(), "id") {
@@ -933,7 +984,12 @@ priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
 }
 
 /// Stdio NDJSON loop: reads stdin lines until EOF, writes only protocol
-/// lines to stdout, diagnostics to stderr. EOF (the driver's dispose tier 1)
+/// lines to stdout, diagnostics to stderr. The single shared stdin
+/// buffer lives in `srv.policy.stdin_buf`: this loop tops it up and
+/// dispatches one complete line at a time, and a prompt turn reads
+/// further lines from the same buffer during permission consults, so
+/// pipelined lines (a permission response or a cancel sent right after
+/// the prompt) are seen in order. EOF (the driver's dispose tier 1)
 /// exits cleanly with 0; SIGTERM default disposition terminates.
 pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let api_key: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
@@ -949,38 +1005,52 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
         .None => app.DEFAULT_MODEL.clone(),
     }
     let srv: acp.Server = acp.new_server(api_key, base_url, model, session.default_root())
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
-        let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
-            .Ok(v) => v,
-            .Err(_) => {
-                std.sys.Stdio.eprintln("dsh-blood acp: stdin read failed")
-                return 1u8
-            },
-        }
-        if n == 0u64 {
-            if buf.len() > 0u64 {
-                let tail: Vec<u8> = buf.view_of()[0u64..buf.len()].to_vec()
-                let line: str = std.text.from_utf8_lossy(tail.view_of())
-                for resp in srv.handle_line(line.clone()) {
-                    let wire_line: str = resp.clone()
-                    wire_line.push("\n")
-                    if !acp.write_line(wire_line) {
-                        return 1u8
+        let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(srv.policy.stdin_buf.clone())
+        if lines.len() == 0u64 {
+            let buf: std.bytes.Bytes = srv.policy.stdin_buf.clone()
+            let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("dsh-blood acp: stdin read failed")
+                    return 1u8
+                },
+            }
+            srv.policy.stdin_buf = buf.clone()
+            if n == 0u64 {
+                if buf.len() > 0u64 {
+                    let tail: Vec<u8> = buf.view_of()[0u64..buf.len()].to_vec()
+                    let line: str = std.text.from_utf8_lossy(tail.view_of())
+                    for resp in srv.handle_line(line.clone()) {
+                        let wire_line: str = resp.clone()
+                        wire_line.push("\n")
+                        if !acp.write_line(wire_line) {
+                            return 1u8
+                        }
                     }
                 }
+                return 0u8
             }
-            return 0u8
+            continue
         }
-        let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(buf.clone())
-        buf = rest
-        for line in lines {
-            for resp in srv.handle_line(line.clone()) {
-                let wire_line: str = resp.clone()
-                wire_line.push("\n")
-                if !acp.write_line(wire_line) {
-                    return 1u8
-                }
+        // Keep the partial tail plus every line after the first in the
+        // shared buffer, then dispatch exactly one line. A prompt turn
+        // may consume buffered lines (permission responses, cancels)
+        // before this loop reads the fd again.
+        let keep: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 1u64..lines.len() {
+            let kept: str = lines.get_cloned(i) ?? ""
+            kept.push("\n")
+            keep.push_bytes(std.bytes.of_str(kept.clone()).view_of())
+        }
+        keep.push_bytes(rest.view_of())
+        srv.policy.stdin_buf = keep.clone()
+        let first: str = lines.get_cloned(0u64) ?? ""
+        for resp in srv.handle_line(first.clone()) {
+            let wire_line: str = resp.clone()
+            wire_line.push("\n")
+            if !acp.write_line(wire_line) {
+                return 1u8
             }
         }
     }
@@ -1176,6 +1246,7 @@ test "permission policy never auto-approves and framing parses both outcomes" {
 
 test "stop reason codec mirrors the lossy wire mapping" {
     assert acp.stop_reason_for_turn_end("completed") == "end_turn"
+    assert acp.stop_reason_for_turn_end("cancelled") == "cancelled"
     assert acp.stop_reason_for_turn_end("max-tokens") == "end_turn"
     assert acp.stop_reason_for_turn_end("aborted") == "end_turn"
     assert acp.stop_reason_for_turn_end("interrupted") == "end_turn"
@@ -1242,4 +1313,25 @@ test "replay stays graceful on legacy shapes, missing fields and content fallbac
     assert (out.get_cloned(3u64) ?? "").contains("\"status\":\"failed\"")
     assert (out.get_cloned(3u64) ?? "").contains("old err")
     assert stop_reason == "max_turn_requests"
+}
+
+test "server defaults to client-mediated approval; cancel sets flag and next prompt clears it" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        assert srv.policy.mode == "client"
+        assert !srv.policy.cancelled
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert sid.len() > 0u64
+        let cancelled: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${sid}\"}}")
+        assert cancelled.len() == 0u64
+        assert srv.policy.cancelled
+        // The next prompt starts a fresh turn: the between-prompts flag
+        // is cleared on entry (no-key error path still returns the
+        // evolved policy), so a stale cancel cannot kill a later turn.
+        let prompted: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        assert (prompted.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY is not set")
+        assert !srv.policy.cancelled
+        assert srv.policy.session_id == sid
+    }
 }

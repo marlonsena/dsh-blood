@@ -8,6 +8,13 @@ pub const app.DEFAULT_MODEL: str = "deepseek-v4-flash";
 pub const app.DEFAULT_BASE_URL: str = "https://api.deepseek.com";
 pub const app.CURL_PATH: str = "/usr/bin/curl";
 
+/// CLI approval policy mode (phase 4, CTO decision): `print` keeps its
+/// historical behavior through this named permissive value. Every tool
+/// call is allowed without asking, exactly as before the approval hook
+/// existed. ACP mode does NOT use this: it wires the client-mediated
+/// policy (`agent.client_policy`) so the client approves each call.
+pub const app.PRINT_POLICY_MODE: str = "allow_all";
+
 pub fn app.version_string() -> str {
     "dsh-blood ${app.VERSION}"
 }
@@ -62,9 +69,14 @@ priv fn run_mapped(
     root: str,
     session_id: str,
     prompt: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    let pol: agent.ApprovalPolicy = match app.PRINT_POLICY_MODE.clone() {
+        "allow_all" => agent.allow_all_policy(),
+        other => agent.reject_all_policy("print policy mode '${other}' is not allow-all; denied by default"),
+    }
     try {
-        agent.run_once(api_key, base_url, model, cwd, root, session_id, prompt)?
+        let (text, _pol): (str, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, root, session_id, prompt, pol.clone())?
+        text
     } catch {
         std.sys.IoError { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "session or file I/O failed" },
         std.Malformed { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "internal JSON encoding failed" },
@@ -175,4 +187,6 @@ test "version and usage strings are stable" {
     assert app.version_string() == "dsh-blood 0.1.0"
     assert app.usage_string().contains("doctor")
     assert app.usage_string().contains("print <prompt>")
+    // Phase-4 CTO decision: CLI print runs the named permissive policy.
+    assert app.PRINT_POLICY_MODE == "allow_all"
 }

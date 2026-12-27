@@ -201,38 +201,308 @@ pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
     }
 }
 
-/// Dispatches one tool call confined to `root` (the session workspace):
-/// read/write/edit resolve inside it and bash runs with its cwd inside it.
-/// `run_once` passes its `cwd` parameter here, so the run_once signature
-/// is unchanged for existing callers (acp.blood).
-pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+/// --- Approval hook (phase 4, review finding 24) ---------------------------
+///
+/// Every tool call is consulted against an `ApprovalPolicy` BEFORE it
+/// executes. Modes:
+/// - `allow_all`: the explicit CLI `print` policy (named in app/main).
+///   Keeps the pre-phase-4 print behavior deliberately, not by omission.
+/// - `reject_all`: deny everything with `reject_reason` (tests, lockdown).
+/// - `client`: ACP mode. Emits one `session/request_permission` JSON-RPC
+///   request (string ids `perm-<n>`, counter in the policy), then reads
+///   stdin lines until the matching response arrives: selected
+///   `allow-once` allows; reject-once, `cancelled`, an error reply,
+///   malformed JSON, an id mismatch that never resolves, EOF/read
+///   failure all deny (default-deny). There is no timeout read on the
+///   Stdio seam, so a client that never answers blocks the consult;
+///   EOF is the only stream-end signal. A `session/cancel` notification
+///   consumed during the wait sets `cancelled` and denies.
+/// Unknown modes deny. A `cancelled` flag denies before any mode runs.
+/// Blood `fn` values cannot touch ambient services (checker:
+/// `service_wiring`), so the hook is this policy struct consulted by the
+/// loop itself, which owns Stdio in client mode; the stdin buffer lives
+/// in the policy so lines pipelined past a permission response survive
+/// into the next prompt.
+pub struct agent.Approval {
+    pub allowed: bool = false,
+    pub reason: str = "",
+}
+
+pub struct agent.ApprovalPolicy {
+    pub mode: str = "allow_all",
+    pub session_id: str = "",
+    pub reject_reason: str = "",
+    pub next_request_id: u64 = 1u64,
+    pub cancelled: bool = false,
+    pub stdin_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// CLI `print` policy: allow every tool call. Explicit CTO decision for
+/// phase 4: print keeps its historical behavior through this named value
+/// (wired in app/main), while ACP uses `client_policy`.
+pub fn agent.allow_all_policy() -> agent.ApprovalPolicy {
+    agent.ApprovalPolicy { mode: "allow_all" }
+}
+
+/// Deny-all policy with the given rejection reason ("" = default text).
+pub fn agent.reject_all_policy(reason: str) -> agent.ApprovalPolicy {
+    agent.ApprovalPolicy { mode: "reject_all", reject_reason: reason.clone() }
+}
+
+/// ACP client-mediated policy for one session.
+pub fn agent.client_policy(session_id: str) -> agent.ApprovalPolicy {
+    agent.ApprovalPolicy { mode: "client", session_id: session_id.clone() }
+}
+
+priv fn pjs(s: str) -> str {
+    match try wire.json_string(s) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"",
+    }
+}
+
+/// First complete `\n`-terminated line in `buf`, plus the remaining
+/// bytes; `None` when no complete line is buffered yet.
+priv fn first_buffered_line(buf: std.bytes.Bytes) -> (Option<str>, std.bytes.Bytes) {
+    let pos: u64 = buf.len()
+    let found: bool = false
+    for i in 0u64..buf.len() {
+        if buf.byte(i) == 10u8 {
+            found = true
+            pos = i
+            break
+        }
+    }
+    if !found {
+        return (Option.None, buf.clone())
+    }
+    let chunk: Vec<u8> = buf.view_of()[0u64..pos].to_vec()
+    let line: str = std.text.from_utf8_lossy(chunk.view_of())
+    if line.ends_with("\r") {
+        line = line[0u64..line.len() - 1u64].clone()
+    }
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    rest.push_bytes(buf.view_of()[pos + 1u64..buf.len()])
+    (Option.Some { value: line }, rest)
+}
+
+/// Args summary shown to the approver: the raw arguments JSON truncated
+/// to 200 bytes (display only; execution always uses the full string).
+pub fn agent.args_summary(call: wire.ToolCall) -> str {
+    let cap: u64 = 200u64
+    let n: u64 = if call.arguments.len() < cap { call.arguments.len() } else { cap }
+    if n == call.arguments.len() {
+        return call.arguments.clone()
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..n {
+        bytes.push_byte(call.arguments.byte(i))
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Builds the agent-to-client `session/request_permission` request for
+/// `id_token`, mirroring `acp.request_permission_line` and the official
+/// bridge (`packages/acp/acp/src/index.ts`): `sessionId`, a `toolCall`
+/// carrying only the call id, and the one-shot `allow-once` /
+/// `reject-once` options. The tool name and args summary travel in the
+/// consult, not the wire shape the official client expects.
+pub fn agent.build_permission_request(id_token: str, session_id: str, call: wire.ToolCall) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(agent.pjs(id_token.clone()))
+    out.push(",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":")
+    out.push(agent.pjs(session_id.clone()))
+    out.push(",\"toolCall\":{\"toolCallId\":")
+    out.push(agent.pjs(call.id.clone()))
+    out.push("},\"options\":[")
+    out.push("{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},")
+    out.push("{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}")
+    out.push("]}}")
+    out
+}
+
+/// True when `line` is the `session/cancel` notification. Pure.
+pub fn agent.is_session_cancel(line: str) -> bool {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .Some(v) => agent.astr(v, "method") == "session/cancel",
+        .None => false,
+    }
+}
+
+/// Parses a candidate permission response against the pending request
+/// id. Returns (matched, allowed): matched=false means "not the answer
+/// to this request, keep waiting"; matched=true with allowed=false is
+/// a definitive deny (reject-once, cancelled outcome, error reply, or
+/// a matched id with an unrecognizable outcome). Only a `selected`
+/// outcome with optionId `allow-once` allows. Pure.
+pub fn agent.parse_permission_response(line: str, expected_id: str) -> (bool, bool) {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .None => (false, false),
+        .Some(v) => {
+            let id_ok: bool = match agent.aget(v.clone(), "id") {
+                .Some(.Str { value }) => value == expected_id,
+                .Some(.Number { value }) => value.text.clone() == expected_id,
+                _ => false,
+            }
+            if !id_ok {
+                return (false, false)
+            }
+            if agent.aget(v.clone(), "error").clone() is Option.Some { .. } {
+                return (true, false)
+            }
+            match agent.aget(v.clone(), "result") {
+                .Some(result) => {
+                    match agent.aget(result, "outcome") {
+                        .Some(outcome) => {
+                            let kind: str = agent.astr(outcome.clone(), "outcome")
+                            if kind == "selected" {
+                                (true, agent.astr(outcome, "optionId") == "allow-once")
+                            } else {
+                                (true, false)
+                            }
+                        },
+                        .None => (true, false),
+                    }
+                },
+                .None => (true, false),
+            }
+        },
+    }
+}
+
+/// Consults the approval policy for one tool call and returns the
+/// decision plus the evolved policy (request-id counter, stdin buffer,
+/// cancel flag) for the caller to keep. Client mode performs the
+/// request/response exchange on Stdio (see the policy docs above); the
+/// other modes are pure.
+pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio } {
+    let policy: agent.ApprovalPolicy = policy.clone()
+    if policy.cancelled {
+        return (agent.Approval { allowed: false, reason: "cancelled by client" }, policy)
+    }
+    match policy.mode.clone() {
+        "allow_all" => (agent.Approval { allowed: true }, policy),
+        "reject_all" => {
+            let reason: str = if policy.reject_reason.len() > 0u64 { policy.reject_reason.clone() } else { "rejected by policy" }
+            (agent.Approval { allowed: false, reason }, policy)
+        },
+        "client" => {
+            let expected: str = "perm-${policy.next_request_id}"
+            policy.next_request_id = policy.next_request_id + 1u64
+            let req: str = agent.build_permission_request(expected.clone(), policy.session_id.clone(), call.clone())
+            let wire_line: str = req
+            wire_line.push("\n")
+            match try std.sys.Stdio.write_out(wire_line.clone()) {
+                .Ok(_) => (),
+                .Err(_) => return (agent.Approval { allowed: false, reason: "cannot send permission request to client; denied by default" }, policy),
+            }
+            loop {
+                let (first, rest): (Option<str>, std.bytes.Bytes) = agent.first_buffered_line(policy.stdin_buf.clone())
+                match first {
+                    .Some(line) => {
+                        policy.stdin_buf = rest.clone()
+                        if agent.is_session_cancel(line.clone()) {
+                            policy.cancelled = true
+                            return (agent.Approval { allowed: false, reason: "cancelled by client (session/cancel)" }, policy)
+                        }
+                        let (matched, allowed): (bool, bool) = agent.parse_permission_response(line.clone(), expected.clone())
+                        if matched {
+                            if allowed {
+                                return (agent.Approval { allowed: true }, policy)
+                            }
+                            return (agent.Approval { allowed: false, reason: "rejected by client" }, policy)
+                        }
+                        // Not the pending answer (another request, a
+                        // notification, garbage): drop the line and
+                        // keep waiting on the buffered remainder.
+                    },
+                    .None => {
+                        let buf: std.bytes.Bytes = policy.stdin_buf.clone()
+                        let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
+                            .Ok(v) => v,
+                            .Err(_) => {
+                                policy.stdin_buf = buf.clone()
+                                return (agent.Approval { allowed: false, reason: "permission response read failed; denied by default" }, policy)
+                            },
+                        }
+                        policy.stdin_buf = buf.clone()
+                        if n == 0u64 {
+                            return (agent.Approval { allowed: false, reason: "client closed the stream before answering the permission request; denied by default" }, policy)
+                        }
+                    },
+                }
+            }
+        },
+        other => (agent.Approval { allowed: false, reason: "unknown approval policy mode '${other}'; denied by default" }, policy),
+    }
+}
+
+/// Dispatches one tool call confined to `root` (the session workspace)
+/// and gated by `policy`: read/write/edit resolve inside it, bash runs
+/// with its cwd inside it, and the approval hook is consulted after
+/// validation, before any execution. Returns the outcome plus the
+/// evolved policy. Early validation failures return the policy
+/// unchanged (the hook is never consulted for a malformed call).
+pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let policy: agent.ApprovalPolicy = policy.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
     if call.id.len() == 0u64 {
-        return tools.Outcome { text: "Error: tool call id is required", is_error: true }
+        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy)
     }
     let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash"
     if !known {
-        return tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }
+        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy)
     }
     match agent.validate_args(call.name.clone(), call.arguments.clone()) {
-        .Err(message) => return tools.Outcome { text: message, is_error: true },
+        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
         .Ok(_) => (),
     }
+    // Approval hook (phase 4): consulted after validation, before any
+    // execution. A reject (or a cancel consumed earlier) becomes a tool
+    // error result so the model continues without the side effect.
+    if policy.cancelled {
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy)
+    }
+    let (decision, pol2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(policy.clone(), call.clone())
+    policy = pol2.clone()
+    if !decision.allowed {
+        let reason: str = if decision.reason.len() > 0u64 { decision.reason.clone() } else { "rejected by policy" }
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy)
+    }
     let args: agent.ParsedArgs = agent.parse_tool_args(call.arguments.clone())
-    match call.name.clone() {
+    let outcome: tools.Outcome = match call.name.clone() {
         "read" => tools.read_in_root(root.clone(), args.file_path.clone(), args.offset, args.limit),
         "write" => tools.write_in_root(root.clone(), args.file_path.clone(), args.content.clone()),
         "edit" => tools.edit_in_root(root.clone(), args.file_path.clone(), args.old_string.clone(), args.new_string.clone(), args.replace_all),
         "bash" => tools.bash_in_root(root.clone(), args.command.clone(), args.description.clone(), args.timeout_ms, args.workdir.clone()),
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
     }
+    (outcome, policy)
+}
+
+/// Dispatch with the named allow-all policy (the pre-phase-4 behavior,
+/// kept for existing callers and tests). New paths should pass an
+/// explicit policy via `dispatch_with_policy`.
+pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (outcome, _pol): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), agent.allow_all_policy())
+    outcome
 }
 
 /// Legacy unrooted entry point kept for compatibility: derives the
 /// workspace root from `$PWD`. When PWD is unset the rooted tools refuse
 /// with an error instead of running unconfined.
-pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let root: str = match std.sys.Env.var("PWD") {
         .Some(p) => p,
         .None => "".clone(),
@@ -481,9 +751,19 @@ priv fn system_data(msg_id: str, text: str) -> str fails { std.Malformed } {
     out
 }
 
-/// Runs one prompt to completion. Session events follow the loop order of
-/// SPEC-motor 2.1 minimum vocabulary. Returns the final assistant text.
-pub fn agent.run_once(
+/// Runs one prompt to completion under an explicit approval policy.
+/// Session events follow the loop order of SPEC-motor 2.1 minimum
+/// vocabulary. Returns the final assistant text plus the evolved policy
+/// (request-id counter, buffered stdin lines, cancel flag) for the
+/// caller to keep. A fresh turn always starts uncancelled: the flag is
+/// cleared on entry, so a between-prompts `session/cancel` (consumed by
+/// the ACP loop while no turn is in flight) has no effect on later
+/// prompts. Cancel windows inside a turn: the flag is checked at every
+/// step top and before every dispatch, and a cancel line consumed while
+/// a client-mode permission consult waits on stdin ends the turn; a
+/// cancel arriving during a provider stream or a bash run is only seen
+/// at the next step boundary (sequential loop, no concurrent reader).
+pub fn agent.run_once_with_policy(
     api_key: str,
     base_url: str,
     model: str,
@@ -491,7 +771,10 @@ pub fn agent.run_once(
     session_root: str,
     session_id: str,
     user_prompt: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
+    policy: agent.ApprovalPolicy,
+) -> (str, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
+    let policy: agent.ApprovalPolicy = policy.clone()
+    policy.cancelled = false
     let messages: Vec<wire.WireMessage> = Vec.new()
     messages.push(wire.WireMessage {
         role: "system",
@@ -517,6 +800,9 @@ pub fn agent.run_once(
     let final_text: str = ""
     let finished: bool = false
     for step in 0u64..agent.MAX_TURNS {
+        if policy.cancelled {
+            break
+        }
         let step1: u64 = step + 1u64
         writer.append("step/start", agent.now_ms(), "{\"turn\":1,\"step\":${step1}}", false, Vec.new())?
         // First surface events, inside the open step (SPEC-motor 2.1 loop
@@ -539,12 +825,13 @@ pub fn agent.run_once(
         // exactly what was attempted.
         let header_reason: str = if step == 0u64 { "initial" } else { "series" }
         writer.append("request/header", agent.now_ms(), agent.request_header_data(model.clone(), header_reason.clone(), effort_str.clone())?, false, Vec.new())?
-        let done: wire.Assembled = deepseek.complete(
+        let done: wire.Assembled = deepseek.complete_cancellable(
             transport.clone(),
             api_key.clone(),
             cfg.clone(),
             messages.clone(),
             tools.specs(),
+            deepseek.CancelToken { cancelled: policy.cancelled },
         )?
         final_text = done.text.clone()
         writer.append("assistant/message", agent.now_ms(), agent.assistant_data(step1, "msg-asst-${session_id}-${step1}", model.clone(), done.text.clone(), done.reasoning.clone(), done.clone())?, true, Vec.new())?
@@ -564,8 +851,10 @@ pub fn agent.run_once(
             let call_seq: u64 = writer.seq
             writer.append("tool/call", agent.now_ms(), agent.tool_call_data(step1, call.clone())?, false, Vec.new())?
             // cwd is the session workspace root: every tool dispatched for
-            // this prompt is confined to it (see dispatch_in_root).
-            let outcome: tools.Outcome = agent.dispatch_in_root(cwd.clone(), call.clone())
+            // this prompt is confined to it and gated by the approval
+            // policy (see dispatch_with_policy).
+            let (outcome, pol2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(cwd.clone(), call.clone(), policy.clone())
+            policy = pol2.clone()
             let cites: Vec<u64> = Vec.new()
             cites.push(call_seq)
             writer.append("tool/result", agent.now_ms(), agent.tool_result_data(step1, call.clone(), outcome.clone())?, true, cites)?
@@ -577,9 +866,25 @@ pub fn agent.run_once(
         }
         writer.append("step/end", agent.now_ms(), "{\"turn\":1,\"step\":${step1}}", false, Vec.new())?
     }
-    let reason_kind: str = if finished { "completed" } else { "blocked" }
+    let reason_kind: str = if policy.cancelled { "cancelled" } else if finished { "completed" } else { "blocked" }
     writer.append("turn/end", agent.now_ms(), "{\"turn\":1,\"reason\":{\"kind\":\"${reason_kind}\"}}", false, Vec.new())?
-    final_text
+    (final_text, policy)
+}
+
+/// Runs one prompt to completion with the allow-all policy (the CLI
+/// `print` behavior, named in app/main). Returns the final assistant
+/// text. Session events follow the loop order of SPEC-motor 2.1.
+pub fn agent.run_once(
+    api_key: str,
+    base_url: str,
+    model: str,
+    cwd: str,
+    session_root: str,
+    session_id: str,
+    user_prompt: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
+    let (text, _policy): (str, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, session_root, session_id, user_prompt, agent.allow_all_policy())?
+    text
 }
 
 test "tool argument parsing fills defaults and explicit fields" {
@@ -690,7 +995,7 @@ test "tool_result_data escapes provider supplied call id" {
 }
 
 test "dispatch_in_root confines read and bash workdir to the root" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-confine")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -711,7 +1016,7 @@ test "dispatch_in_root confines read and bash workdir to the root" {
 }
 
 test "dispatch rejects malformed tool arguments naming the field" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-args")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = td.path()
@@ -752,4 +1057,115 @@ test "dispatch rejects malformed tool arguments naming the field" {
         assert !o9.is_error
         assert o9.text.contains("hi")
     }
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(p.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+test "approval hook: reject prevents bash execution, allow executes, cancel preset prevents" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-approval")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let touch: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"touch rejected.txt\",\"description\":\"make rejected marker\"}" }
+        let reject_policy: agent.ApprovalPolicy = agent.reject_all_policy("nope not today")
+        let (o_reject, _rp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), touch.clone(), reject_policy.clone())
+        assert o_reject.is_error
+        assert o_reject.text.contains("rejected before execution")
+        assert o_reject.text.contains("nope not today")
+        assert !agent.path_exists(std.path.join(root.clone(), "rejected.txt"))
+        // Allow passes and the command really runs.
+        let allow_touch: wire.ToolCall = wire.ToolCall { id: "c2", name: "bash", arguments: "{\"command\":\"touch allowed.txt\",\"description\":\"make allowed marker\"}" }
+        let allow_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        let (o_allow, _ap): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), allow_touch.clone(), allow_policy.clone())
+        assert !o_allow.is_error
+        assert agent.path_exists(std.path.join(root.clone(), "allowed.txt"))
+        // Read-only tools are gated too: reject_all blocks a read.
+        std.sys.write_text(std.path.join(root.clone(), "a.txt"), "inside")?
+        let read_call: wire.ToolCall = wire.ToolCall { id: "c3", name: "read", arguments: "{\"file_path\":\"a.txt\"}" }
+        let (o_read, _rp2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), read_call.clone(), reject_policy.clone())
+        assert o_read.is_error
+        // A pre-set cancel flag denies before the mode runs.
+        let cancel_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        cancel_policy.cancelled = true
+        let cancel_touch: wire.ToolCall = wire.ToolCall { id: "c4", name: "bash", arguments: "{\"command\":\"touch cancelled.txt\",\"description\":\"make cancelled marker\"}" }
+        let (o_cancel, _cp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), cancel_touch.clone(), cancel_policy.clone())
+        assert o_cancel.is_error
+        assert o_cancel.text.contains("cancelled by client")
+        assert !agent.path_exists(std.path.join(root.clone(), "cancelled.txt"))
+    }
+}
+
+test "approval consult pure modes deny by default where required" {
+    provide { std.sys.Host } {
+        let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"ls\",\"description\":\"list\"}" }
+        let allow_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        let (a, _pa): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(allow_policy.clone(), call.clone())
+        assert a.allowed
+        let reject_default: agent.ApprovalPolicy = agent.reject_all_policy("")
+        let (r, _pr): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(reject_default.clone(), call.clone())
+        assert !r.allowed
+        assert r.reason.contains("rejected by policy")
+        let bogus: agent.ApprovalPolicy = agent.ApprovalPolicy { mode: "bogus" }
+        let (b, _pb): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(bogus.clone(), call.clone())
+        assert !b.allowed
+        assert b.reason.contains("unknown approval policy mode")
+        let cancelled: agent.ApprovalPolicy = agent.allow_all_policy()
+        cancelled.cancelled = true
+        let (c, _pc): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(cancelled.clone(), call.clone())
+        assert !c.allowed
+        assert c.reason.contains("cancelled")
+    }
+}
+
+test "permission response parsing maps scripted lines to allow/reject/cancel/malformed" {
+    let allow_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}"
+    let (m1, a1): (bool, bool) = agent.parse_permission_response(allow_line.clone(), "perm-3")
+    assert m1 && a1
+    let reject_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}}"
+    let (m2, a2): (bool, bool) = agent.parse_permission_response(reject_line.clone(), "perm-3")
+    assert m2 && !a2
+    let cancelled_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+    let (m3, a3): (bool, bool) = agent.parse_permission_response(cancelled_line.clone(), "perm-3")
+    assert m3 && !a3
+    let error_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"error\":{\"code\":-32603,\"message\":\"boom\"}}"
+    let (m4, a4): (bool, bool) = agent.parse_permission_response(error_line.clone(), "perm-3")
+    assert m4 && !a4
+    let wrong_id: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-9\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}"
+    let (m5, a5): (bool, bool) = agent.parse_permission_response(wrong_id.clone(), "perm-3")
+    assert !m5 && !a5
+    let (m6, a6): (bool, bool) = agent.parse_permission_response("not json at all", "perm-3")
+    assert !m6 && !a6
+    let no_option: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"result\":{\"outcome\":{\"outcome\":\"selected\"}}}"
+    let (m7, a7): (bool, bool) = agent.parse_permission_response(no_option.clone(), "perm-3")
+    assert m7 && !a7
+}
+
+test "permission request builder shape, cancel detection, and summary truncation" {
+    let call: wire.ToolCall = wire.ToolCall { id: "call-1", name: "bash", arguments: "{\"command\":\"ls\"}" }
+    let req: str = agent.build_permission_request("perm-7", "s-1", call.clone())
+    assert req.contains("\"id\":\"perm-7\"")
+    assert req.contains("\"method\":\"session/request_permission\"")
+    assert req.contains("\"sessionId\":\"s-1\"")
+    assert req.contains("\"toolCallId\":\"call-1\"")
+    assert req.contains("\"optionId\":\"allow-once\"")
+    assert req.contains("\"optionId\":\"reject-once\"")
+    assert agent.is_session_cancel("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-1\"}}")
+    assert !agent.is_session_cancel(req.clone())
+    assert !agent.is_session_cancel("garbage")
+    let short: wire.ToolCall = wire.ToolCall { id: "c", name: "bash", arguments: "{\"command\":\"ls\"}" }
+    assert agent.args_summary(short.clone()) == "{\"command\":\"ls\"}"
+    let long_args: str = "{\"command\":\""
+    for _i in 0u64..300u64 {
+        long_args.push("a")
+    }
+    long_args.push("\"}")
+    let long_call: wire.ToolCall = wire.ToolCall { id: "c", name: "bash", arguments: long_args }
+    let summary: str = agent.args_summary(long_call.clone())
+    assert summary.len() == 200u64
+    assert summary.starts_with("{\"command\":\"")
 }

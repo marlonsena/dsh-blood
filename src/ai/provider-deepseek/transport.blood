@@ -25,6 +25,28 @@ pub struct deepseek.CurlTransport {
     pub base_url: str = "https://api.deepseek.com",
 }
 
+/// Cooperative cancel token for one model call (phase 4). The agent loop
+/// owns the flag and snapshots it into a token per `complete_cancellable`
+/// call; the attempt loop checks it before spawning curl, before every
+/// retry, and at the top of every chunk-read iteration, aborting the curl
+/// child and failing with the distinct non-retryable `Cancelled` kind.
+/// Sequential limitation, stated plainly: in the current single-threaded
+/// ACP loop nothing can set the flag while the read loop is blocked in a
+/// chunk read, so the chunk-boundary check fires for flags set before the
+/// call (and between retries); a mid-stream client cancel is only seen
+/// once the loop yields to a stdin-reading point (permission wait) or the
+/// stream ends. See the agent approval policy docs.
+pub struct deepseek.CancelToken {
+    pub cancelled: bool = false,
+}
+
+/// The distinct error a cancelled attempt fails with. Non-retryable
+/// (`is_retryable` excludes it): retrying a cancelled call would defeat
+/// the cancellation.
+pub fn deepseek.cancelled_error() -> deepseek.ProviderError {
+    deepseek.ProviderError { kind: deepseek.ErrKind.Cancelled, message: "cancelled by client" }
+}
+
 /// Total accumulated response byte cap per attempt (64 MiB). Covers the
 /// SSE body, error bodies and the trailing status marker, all of which
 /// ride in the same raw buffer.
@@ -642,6 +664,7 @@ priv fn attempt_files(
     messages: Vec<wire.WireMessage>,
     tools: Vec<wire.ToolSpec>,
     dir: str,
+    token: deepseek.CancelToken,
 ) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
     let body: str = try {
         deepseek.build_request(cfg.clone(), messages.clone(), tools.clone())?
@@ -689,6 +712,14 @@ priv fn attempt_files(
     let assembler: wire.Assembler = wire.Assembler.new()
     let read_err: Option<deepseek.ProviderError> = Option.None
     while true {
+        // Cancel seam (phase 4): checked at every chunk boundary before
+        // the next read. In the sequential loop the flag can only have
+        // been set before this call; the check still aborts the curl
+        // child promptly instead of streaming a response nobody wants.
+        if token.cancelled {
+            read_err = Option.Some { value: deepseek.cancelled_error() }
+            break
+        }
         let before: u64 = raw.len()
         // Idle timeout: 300s between chunks (per read, resets on every
         // chunk). Residual slow-drip risk is accepted and documented in
@@ -795,7 +826,13 @@ priv fn attempt_once(
     cfg: deepseek.RequestConfig,
     messages: Vec<wire.WireMessage>,
     tools: Vec<wire.ToolSpec>,
+    token: deepseek.CancelToken,
 ) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    // Cancel gate first: a pre-set token fails before any temp file is
+    // written or any child is spawned.
+    if token.cancelled {
+        fail deepseek.cancelled_error()
+    }
     // Pre-spawn policy gate: scheme allowlist + CR/LF/control rejection
     // for api key, base_url and model. Runs before any temp file exists,
     // and fails non-retryable so misconfiguration cannot burn 5 attempts.
@@ -807,7 +844,7 @@ priv fn attempt_once(
     }
     let dir: str = deepseek.make_private_dir()?
     let done: wire.Assembled = try {
-        let d: wire.Assembled = deepseek.attempt_files(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone(), dir.clone())?
+        let d: wire.Assembled = deepseek.attempt_files(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone(), dir.clone(), token.clone())?
         // Success path: a cleanup failure still fails loudly (the error
         // reaches stderr via main) instead of silently leaving the
         // credential config on disk.
@@ -829,19 +866,26 @@ priv fn attempt_once(
     done
 }
 
-/// One model call with the bounded retry loop. The transport streams chunk
-/// bytes into the wire parser incrementally; partial output is kept in the
-/// assembler even when a later read fails.
-pub fn deepseek.complete(
+/// One model call with the bounded retry loop and an explicit cancel
+/// token. The transport streams chunk bytes into the wire parser
+/// incrementally; partial output is kept in the assembler even when a
+/// later read fails. A set token fails the call with `Cancelled`
+/// (non-retryable) before spawn, between retries, and at chunk
+/// boundaries (aborting the curl child).
+pub fn deepseek.complete_cancellable(
     t: deepseek.CurlTransport,
     api_key: str,
     cfg: deepseek.RequestConfig,
     messages: Vec<wire.WireMessage>,
     tools: Vec<wire.ToolSpec>,
+    token: deepseek.CancelToken,
 ) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
     let attempt: u64 = 0u64
     while true {
-        let r: Result<wire.Assembled, deepseek.ProviderError> = try deepseek.attempt_once(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone())
+        if token.cancelled {
+            fail deepseek.cancelled_error()
+        }
+        let r: Result<wire.Assembled, deepseek.ProviderError> = try deepseek.attempt_once(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone(), token.clone())
         match r {
             .Ok(done) => return done,
             .Err(e) => {
@@ -860,6 +904,20 @@ pub fn deepseek.complete(
         }
     }
     fail deepseek.ProviderError { kind: deepseek.ErrKind.Other, message: "unreachable" }
+}
+
+/// One model call with the bounded retry loop. The transport streams chunk
+/// bytes into the wire parser incrementally; partial output is kept in the
+/// assembler even when a later read fails. Delegates to
+/// `complete_cancellable` with a fresh unset token (the pre-phase-4 path).
+pub fn deepseek.complete(
+    t: deepseek.CurlTransport,
+    api_key: str,
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    deepseek.complete_cancellable(t, api_key, cfg, messages, tools, deepseek.CancelToken {})?
 }
 
 test "curl argv never contains the API key" {
@@ -1012,4 +1070,28 @@ test "http error kind mapping follows the spec table" {
     assert deepseek.http_error_kind(429u64) is deepseek.ErrKind.RateLimit
     assert deepseek.http_error_kind(503u64) is deepseek.ErrKind.Server
     assert deepseek.http_error_kind(302u64) is deepseek.ErrKind.Other
+}
+
+test "cancel token: pre-set token fails Cancelled before any spawn and never retries" {
+    provide { std.sys.Host } {
+        let t: deepseek.CurlTransport = deepseek.CurlTransport { base_url: "http://127.0.0.1:9" }
+        let cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "deepseek-v4-flash" }
+        let messages: Vec<wire.WireMessage> = Vec.new()
+        messages.push(wire.WireMessage { role: "user", content: "hi" })
+        let token: deepseek.CancelToken = deepseek.CancelToken { cancelled: true }
+        let r: Result<wire.Assembled, deepseek.ProviderError> = try deepseek.complete_cancellable(t.clone(), "sk-test", cfg.clone(), messages.clone(), tools.specs(), token.clone())
+        match r {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind is deepseek.ErrKind.Cancelled
+                assert !deepseek.is_retryable(e.kind)
+            },
+        }
+        // Unset token is the ordinary path (no network here: the base URL
+        // is unreachable loopback, so this asserts kind plumbing only via
+        // the cancelled_error constructor, not a live call).
+        let unset: deepseek.CancelToken = deepseek.CancelToken {}
+        assert !unset.cancelled
+        assert deepseek.cancelled_error().kind is deepseek.ErrKind.Cancelled
+    }
 }
