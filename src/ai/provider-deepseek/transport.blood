@@ -38,16 +38,37 @@ pub struct deepseek.CurlTransport {
 /// up to 10s aborts the sleep within one slice and fails with the
 /// distinct non-retryable `Cancelled` kind), aborting the curl child
 /// where one is running.
-/// Sequential limitation, stated plainly: in the current single-threaded
-/// ACP loop nothing can set the flag while the read loop is blocked in a
-/// chunk read, so the chunk-boundary check fires for flags set before the
-/// call (and between retries, now also mid-sleep at slice boundaries);
-/// a mid-stream client cancel is only seen once the loop yields to a
-/// stdin-reading point (permission wait) or the stream ends, and a
-/// cancel during a bash tool call is not seen at all (bash takes no
-/// token). See the agent approval policy docs.
+/// Concurrent-reader extension: `cancel_path` names a sentinel file a
+/// concurrent stdin reader thread creates the moment a `session/cancel`
+/// line arrives (ACP mode). Every token check also stats that path, so a
+/// mid-stream cancel aborts the curl child at the next chunk boundary
+/// (and the backoff sleep at the next slice) instead of waiting for the
+/// step boundary. Empty path (every non-ACP caller) keeps the plain
+/// snapshot semantics. A cancel during a bash tool call is still not
+/// seen by the transport (bash takes no token); see the agent approval
+/// policy docs for the exact residual windows.
 pub struct deepseek.CancelToken {
     pub cancelled: bool = false,
+    pub cancel_path: str = "",
+}
+
+/// Effective cancel state of a token: the snapshot flag, or the
+/// concurrent reader's sentinel file present. An `exists` failure
+/// (other than absence, which answers false) also reads as not
+/// cancelled: the snapshot flag remains the fail-closed path for
+/// pre-set cancels, and a transient stat error must not abort a
+/// healthy stream.
+pub fn deepseek.token_cancelled(token: deepseek.CancelToken) -> bool needs { std.sys.Fs } {
+    if token.cancelled {
+        return true
+    }
+    if token.cancel_path.len() == 0u64 {
+        return false
+    }
+    match try std.sys.Fs.exists(token.cancel_path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
 }
 
 /// The distinct error a cancelled attempt fails with. Non-retryable
@@ -134,17 +155,17 @@ pub fn deepseek.stream_chunks_over_cap(count: u64) -> bool {
 /// the whole backoff. The token is a by-value snapshot, so in the
 /// sequential loop only a pre-set token trips this today; the slicing
 /// is what makes a future shared token effective mid-sleep.
-pub fn deepseek.sleep_backoff(delay_ms: u64, token: deepseek.CancelToken) -> bool needs { std.sys.Clock } {
+pub fn deepseek.sleep_backoff(delay_ms: u64, token: deepseek.CancelToken) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let remaining: u64 = delay_ms
     while remaining > 0u64 {
-        if token.cancelled {
+        if deepseek.token_cancelled(token.clone()) {
             return true
         }
         let slice: u64 = deepseek.backoff_slice_ms(remaining)
         std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
         remaining = remaining - slice
     }
-    token.cancelled
+    deepseek.token_cancelled(token.clone())
 }
 
 priv fn config_quote(s: str) -> str {
@@ -822,10 +843,10 @@ priv fn attempt_files(
     let read_err: Option<deepseek.ProviderError> = Option.None
     while true {
         // Cancel seam (phase 4): checked at every chunk boundary before
-        // the next read. In the sequential loop the flag can only have
-        // been set before this call; the check still aborts the curl
-        // child promptly instead of streaming a response nobody wants.
-        if token.cancelled {
+        // the next read. With a concurrent reader the sentinel check
+        // also aborts the curl child promptly on a mid-stream cancel
+        // instead of streaming a response nobody wants.
+        if deepseek.token_cancelled(token.clone()) {
             read_err = Option.Some { value: deepseek.cancelled_error() }
             break
         }
@@ -1015,7 +1036,7 @@ priv fn attempt_once(
 ) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
     // Cancel gate first: a pre-set token fails before any temp file is
     // written or any child is spawned.
-    if token.cancelled {
+    if deepseek.token_cancelled(token.clone()) {
         fail deepseek.cancelled_error()
     }
     // Pre-spawn policy gate: scheme allowlist + CR/LF/control rejection
@@ -1068,7 +1089,7 @@ pub fn deepseek.complete_cancellable(
 ) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
     let attempt: u64 = 0u64
     while true {
-        if token.cancelled {
+        if deepseek.token_cancelled(token.clone()) {
             fail deepseek.cancelled_error()
         }
         let r: Result<wire.Assembled, deepseek.ProviderError> = try deepseek.attempt_once(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone(), token.clone())
@@ -1344,5 +1365,34 @@ test "interruptible sleep: pre-set token returns cancelled without the full back
         assert !deepseek.sleep_backoff(0u64, unset.clone())
         assert !deepseek.sleep_backoff(1u64, unset.clone())
         assert !deepseek.is_retryable(deepseek.cancelled_error().kind)
+    }
+}
+
+test "token_cancelled: cancel sentinel file trips an unset snapshot token" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/dsh-blood-token-cancel-test"
+        match try std.sys.Fs.make_dir_all(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let path: str = "${dir}/cancel"
+        match try std.sys.Fs.remove(path.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let token: deepseek.CancelToken = deepseek.CancelToken { cancel_path: path.clone() }
+        assert !deepseek.token_cancelled(token.clone())
+        match try std.sys.Fs.write(path.clone(), Vec.new<u8>()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert deepseek.token_cancelled(token.clone())
+        // Empty path stays snapshot-only, whatever the filesystem.
+        assert !deepseek.token_cancelled(deepseek.CancelToken {})
+        assert deepseek.token_cancelled(deepseek.CancelToken { cancelled: true })
+        match try std.sys.Fs.remove_tree(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
     }
 }

@@ -355,6 +355,24 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
         }
+    } else if tool == "session_search" {
+        match agent.req_string_arg(root.clone(), "query", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "limit", 20u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "session_export" {
+        match agent.req_string_arg(root.clone(), "session_id", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_string_arg(root.clone(), "format") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
     } else if tool == "job_start" {
         // Same required shape as `bash`: command + description.
         match agent.req_string_arg(root.clone(), "command", true) {
@@ -490,18 +508,14 @@ pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
 ///   Deadline: `DSH_BLOOD_PERMISSION_TIMEOUT_S` (default 120s, `0` =
 ///   wait forever for compat, unparseable = default, clamped to
 ///   86400s) is checked at every read boundary with the wall clock.
-///   Remaining window, stated plainly: `std.sys.Stdio` has no timed
-///   read (`read_in` blocks), and polling fd 0 would need the
-///   `std.sys.Poll` service, which is not in this package's caps and
-///   whose `needs` cascade reaches `app/main.blood` (outside this
-///   batch's write scope). So a client that sends nothing at all
-///   still blocks inside `read_in` until its first byte or EOF; the
-///   deadline fires as soon as any chunk arrives or is already
-///   buffered. A concurrent stdin reader (item 6 probe: compiles
-///   standalone with the shareable Stdio service, but integrating it
-///   needs the `std.tasks.Tasks` needs-cascade into `app/main` plus
-///   sole-reader arbitration with this consult) would close that
-///   window; until then it is the documented residual.
+///   In ACP mode a concurrent reader thread owns stdin (see the
+///   `line_dir` field docs): lines arrive as files this consult
+///   polls by cursor, so the deadline fires on schedule even when
+///   the client sends nothing, and a `session/cancel` seen by the
+///   reader sets a sentinel the step loop and the transport token
+///   (`cancel_path`) observe mid-stream and mid-backoff. Without a
+///   wired queue (`line_dir` empty: tests, print) the legacy direct
+///   `read_in` path above keeps its stated blocking window.
 /// Unknown modes deny. A `cancelled` flag denies before any mode runs.
 /// Blood `fn` values cannot touch ambient services (checker:
 /// `service_wiring`), so the hook is this policy struct consulted by the
@@ -531,6 +545,18 @@ pub struct agent.ApprovalPolicy {
     pub next_request_id: u64 = 1u64,
     pub cancelled: bool = false,
     pub stdin_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Concurrent stdin reader queue (ACP mode): when non-empty, a
+    /// reader thread owns stdin and publishes each line as
+    /// `<line_dir>/<seq>.line` (seq from 1), plus a `cancel` sentinel
+    /// when a `session/cancel` line arrives and an `eof` sentinel at
+    /// stdin EOF. Consult and the ACP loop poll this dir by cursor
+    /// instead of reading Stdio. Empty (default everywhere else:
+    /// print, gateway, tests) keeps the legacy direct-Stdio reads.
+    /// Plain scalar fields on purpose: a channel Receiver is linear
+    /// and cannot ride in this struct, which is cloned constantly
+    /// (probe: `std.Clone` is judged by the type's parts).
+    pub line_dir: str = "",
+    pub line_cursor: u64 = 1u64,
     /// Gateway-mode mailbox directory (phase 5 tail): when `mode` is
     /// "gateway", consult writes the approval request file
     /// `<mailbox_dir>/<event-id>.req.json` and polls for the matching
@@ -783,6 +809,104 @@ priv fn first_buffered_line(buf: std.bytes.Bytes) -> (Option<str>, std.bytes.Byt
     let rest: std.bytes.Bytes = std.bytes.Bytes.new()
     rest.push_bytes(buf.view_of()[pos + 1u64..buf.len()])
     (Option.Some { value: line }, rest)
+}
+
+/// Sentinel path a concurrent reader creates on `session/cancel`
+/// ("" when no reader queue is wired on this policy).
+priv fn agent.cancel_path_of(policy: agent.ApprovalPolicy) -> str {
+    if policy.line_dir.len() == 0u64 {
+        return ""
+    }
+    "${policy.line_dir}/cancel"
+}
+
+/// Effective cancel state: the snapshot flag, or the reader's cancel
+/// sentinel present. Callers that hold a policy copy across a long
+/// provider/tool window (step top, consult entry) sync through this
+/// instead of trusting the bool alone.
+priv fn agent.policy_cancel_seen(policy: agent.ApprovalPolicy) -> bool needs { std.sys.Fs } {
+    if policy.cancelled {
+        return true
+    }
+    let path: str = agent.cancel_path_of(policy.clone())
+    if path.len() == 0u64 {
+        return false
+    }
+    match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// Removes a stale cancel sentinel (turn entry: a between-prompts
+/// cancel has no effect on later prompts, matching the bool flag
+/// clearing). Best-effort: a leftover sentinel is re-cleared at the
+/// next turn entry, and a cancel arriving after entry re-creates it.
+priv fn agent.clear_cancel_sentinel(policy: agent.ApprovalPolicy) -> () needs { std.sys.Fs } {
+    let path: str = agent.cancel_path_of(policy.clone())
+    if path.len() == 0u64 {
+        return ()
+    }
+    match try std.sys.Fs.remove(path.clone()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// One non-blocking poll of the concurrent-reader line queue.
+/// Returns (evolved policy, kind): 0 = nothing new yet, 1 = one line
+/// appended to `stdin_buf` (with its newline), 2 = reader EOF (the
+/// `eof` sentinel exists and no line is pending), 3 = a present line
+/// file could not be read (fail-closed for consult). Consumed line
+/// files are removed; the cursor is the consumption state and rides
+/// in the policy (plain u64, cloned with it). Sibling-copy tolerance:
+/// if `<cursor>.line` is missing but `<cursor+1>.line` exists, the
+/// cursor file was already consumed by another policy copy (the
+/// single reader writes seqs strictly in order until it hits EOF),
+/// so the cursor advances without delivering a duplicate.
+pub fn agent.lineq_poll(policy: agent.ApprovalPolicy) -> (agent.ApprovalPolicy, u64) needs { std.sys.Fs } {
+    let policy: agent.ApprovalPolicy = policy.clone()
+    if policy.line_dir.len() == 0u64 {
+        return (policy, 0u64)
+    }
+    let path: str = "${policy.line_dir}/${policy.line_cursor}.line"
+    let here: bool = match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if here {
+        let bytes: Vec<u8> = match try std.sys.Fs.read(path.clone()) {
+            .Ok(b) => b,
+            .Err(_) => return (policy, 3u64),
+        }
+        match try std.sys.Fs.remove(path.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let text: str = std.text.from_utf8_lossy(bytes.view_of())
+        policy.line_cursor = policy.line_cursor + 1u64
+        policy.stdin_buf.push_bytes(std.bytes.of_str(text.clone()).view_of())
+        policy.stdin_buf.push_byte(10u8)
+        return (policy, 1u64)
+    }
+    let next_path: str = "${policy.line_dir}/${policy.line_cursor + 1u64}.line"
+    let next_exists: bool = match try std.sys.Fs.exists(next_path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if next_exists {
+        policy.line_cursor = policy.line_cursor + 1u64
+        return (policy, 0u64)
+    }
+    let eof_path: str = "${policy.line_dir}/eof"
+    let eof_seen: bool = match try std.sys.Fs.exists(eof_path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if eof_seen {
+        return (policy, 2u64)
+    }
+    (policy, 0u64)
 }
 
 /// Args summary shown to the approver: the raw arguments JSON truncated
@@ -1253,7 +1377,8 @@ pub fn agent.build_gateway_request_file_at(event_id: str, session_id: str, call:
 /// other modes are pure.
 pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
-    if policy.cancelled {
+    if agent.policy_cancel_seen(policy.clone()) {
+        policy.cancelled = true
         return (agent.Approval { allowed: false, reason: "cancelled by client" }, policy)
     }
     match policy.mode.clone() {
@@ -1428,19 +1553,42 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
                             policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
                             return (agent.Approval { allowed: false, reason: "permission response timed out after ${timeout_s}s; denied by default" }, policy)
                         }
-                        let buf: std.bytes.Bytes = policy.stdin_buf.clone()
-                        let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
-                            .Ok(v) => v,
-                            .Err(_) => {
-                                policy.stdin_buf = buf.clone()
+                        if policy.line_dir.len() > 0u64 {
+                            // Concurrent-reader mode: the reader thread
+                            // owns stdin, so this consult polls the line
+                            // queue instead of Stdio. Kind semantics and
+                            // exit paths mirror the direct-read branch
+                            // below (EOF and read failure deny with the
+                            // same reasons; the deadline check above runs
+                            // at every poll slice boundary).
+                            let (pol2, kind): (agent.ApprovalPolicy, u64) = agent.lineq_poll(policy.clone())
+                            policy = pol2
+                            if kind == 3u64 {
                                 policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
                                 return (agent.Approval { allowed: false, reason: "permission response read failed; denied by default" }, policy)
-                            },
-                        }
-                        policy.stdin_buf = buf.clone()
-                        if n == 0u64 {
-                            policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
-                            return (agent.Approval { allowed: false, reason: "client closed the stream before answering the permission request; denied by default" }, policy)
+                            }
+                            if kind == 2u64 {
+                                policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                                return (agent.Approval { allowed: false, reason: "client closed the stream before answering the permission request; denied by default" }, policy)
+                            }
+                            if kind == 0u64 {
+                                std.time.sleep(std.time.millis(10i64))
+                            }
+                        } else {
+                            let buf: std.bytes.Bytes = policy.stdin_buf.clone()
+                            let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
+                                .Ok(v) => v,
+                                .Err(_) => {
+                                    policy.stdin_buf = buf.clone()
+                                    policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                                    return (agent.Approval { allowed: false, reason: "permission response read failed; denied by default" }, policy)
+                                },
+                            }
+                            policy.stdin_buf = buf.clone()
+                            if n == 0u64 {
+                                policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                                return (agent.Approval { allowed: false, reason: "client closed the stream before answering the permission request; denied by default" }, policy)
+                            }
                         }
                     },
                 }
@@ -1647,6 +1795,7 @@ priv fn agent.merge_child_sequential(parent: agent.ApprovalPolicy, child: agent.
     merged.next_request_id = child.next_request_id
     merged.stdin_buf = child.stdin_buf.clone()
     merged.cancelled = child.cancelled
+    merged.line_cursor = child.line_cursor
     merged.subagent_counter = child.subagent_counter
     merged
 }
@@ -2160,7 +2309,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
     if call.id.len() == 0u64 {
         return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name.starts_with("mcp_")
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name == "session_search" || call.name == "session_export" || call.name.starts_with("mcp_")
     if !known {
         return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
@@ -2336,6 +2485,13 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         "todo" => todo.run_arguments(call.arguments.clone()),
         "web_fetch" => web.run_fetch_arguments(call.arguments.clone()),
         "web_search" => web.run_search_arguments(call.arguments.clone()),
+        // Session query/export (read-only): runners in
+        // session_query.blood resolve the session root themselves
+        // (session.default_root) and spill over-cap exports under
+        // the workspace root. Plan mode denies both by default
+        // (plan.allows, out of scope here); read-only sessions allow.
+        "session_search" => session_query.run_search_arguments(call.arguments.clone()),
+        "session_export" => session_query.run_export_arguments(call.arguments.clone(), root.clone()),
         "skill" => {
             let home: str = match std.sys.Env.var("HOME") {
                 .Some(h) => h,
@@ -2716,7 +2872,7 @@ priv const PROVIDER: str = "deepseek"
 /// System prompt sent as the first wire message and recorded once in the
 /// v4 system/message surface event (installed reader rejects the retired
 /// header.system field; see system_data).
-priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent. For task, agent_type \"acp\" spawns an external ACP agent process instead of an in-process subagent. Use the provided tools to answer and act accurately."
+priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent, session_search, session_export. For task, agent_type \"acp\" spawns an external ACP agent process instead of an in-process subagent. Use the provided tools to answer and act accurately."
 
 /// v4 `user/message` data is the whole UserMessage (SPEC-motor 2.1):
 /// `{id, role:"user", content:[{type:"text",text}], source:{kind:"user"}}`.
@@ -3004,6 +3160,7 @@ priv fn agent.run_once_impl(
 ) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
     policy.cancelled = false
+    agent.clear_cancel_sentinel(policy.clone())
     // External hooks (phase 5): when the caller did not preset
     // ext_hooks on the policy, load the USER-layer settings hooks
     // once, at turn start; dispatch then consults the cached list
@@ -3208,14 +3365,17 @@ priv fn agent.run_once_impl(
     // muse-ember-1.1 via responses), so they are now flavor-scoped
     // instead of wire-env-scoped. The credential value was resolved by
     // the caller; api_key_env is the env NAME the transport drops from
-    // the curl child environment.
-    let pcfg: provider.ProviderCfg = provider.cfg_for(
-        std.sys.Env.var("DSH_BLOOD_PROVIDER"),
-        std.sys.Env.var("DSH_BLOOD_WIRE"),
-        base_url.clone(),
-        model.clone(),
-        "DEEPSEEK_API_KEY",
-    )
+    // the curl child environment. Catalog default (src/ai/catalog.blood,
+    // generated from models.dev): when both envs are unset/empty, a
+    // catalog flavor for `model` wins ahead of the base_url heuristic
+    // inside provider.select_flavor; envs keep full precedence.
+    let provider_env: Option<str> = std.sys.Env.var("DSH_BLOOD_PROVIDER")
+    let wire_env: Option<str> = std.sys.Env.var("DSH_BLOOD_WIRE")
+    let catalog_flavor: Option<str> = catalog.flavor_when_env_unset(provider_env.clone(), wire_env.clone(), model.clone())
+    let pcfg: provider.ProviderCfg = match catalog_flavor.clone() {
+        .Some(f) => provider.cfg_for(Option.Some { value: f }, wire_env.clone(), base_url.clone(), model.clone(), "DEEPSEEK_API_KEY"),
+        .None => provider.cfg_for(provider_env.clone(), wire_env.clone(), base_url.clone(), model.clone(), "DEEPSEEK_API_KEY"),
+    }
     let cfg: deepseek.RequestConfig = provider.to_request_config(pcfg.clone())
     // The header snapshot must mirror the cfg actually sent (review 3,
     // #29 partial): derive the recorded reasoningEffort from cfg.effort
@@ -3243,6 +3403,9 @@ priv fn agent.run_once_impl(
     // dispatch_full, enabling the `task` arm to spawn subagents.
     let run_ctx: agent.RunCtx = agent.RunCtx { api_key: api_key.clone(), base_url: base_url.clone(), model: model.clone(), session_root: session_root.clone(), session_id: session_id.clone() }
     for step in 0u64..max_turns {
+        if agent.policy_cancel_seen(policy.clone()) {
+            policy.cancelled = true
+        }
         if policy.cancelled {
             break
         }
@@ -3276,7 +3439,7 @@ priv fn agent.run_once_impl(
                     sum_cfg.thinking = Option.None
                     sum_cfg.effort = Option.None
                     try {
-                        let sdone: wire.Assembled = deepseek.complete_cancellable(transport.clone(), api_key.clone(), sum_cfg.clone(), summary_msgs.clone(), Vec.new(), deepseek.CancelToken { cancelled: policy.cancelled })?
+                        let sdone: wire.Assembled = deepseek.complete_cancellable(transport.clone(), api_key.clone(), sum_cfg.clone(), summary_msgs.clone(), Vec.new(), deepseek.CancelToken { cancelled: policy.cancelled, cancel_path: agent.cancel_path_of(policy.clone()) })?
                         if sdone.text.trim().len() > 0u64 {
                             summary_text = sdone.text.clone()
                             summary_ok = true
@@ -3366,7 +3529,7 @@ priv fn agent.run_once_impl(
             cfg.clone(),
             messages.clone(),
             turn_specs.clone(),
-            deepseek.CancelToken { cancelled: policy.cancelled },
+            deepseek.CancelToken { cancelled: policy.cancelled, cancel_path: agent.cancel_path_of(policy.clone()) },
         )?
         final_text = done.text.clone()
         let asst_seq: u64 = writer.seq
@@ -4012,6 +4175,71 @@ test "consult with permission timeout env 0 keeps the wait-forever compat path" 
             let (a, p1): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(pol.clone(), call.clone())
             assert a.allowed
             assert p1.next_request_id == 2u64
+        }
+    }
+}
+
+test "line queue poll delivers reader lines by cursor, sees cancel sentinel and eof" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/dsh-blood-lineq-test"
+        match try std.sys.Fs.remove_tree(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        match try std.sys.Fs.make_dir_all(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let pol: agent.ApprovalPolicy = agent.client_policy("s-q")
+        pol.line_dir = dir.clone()
+        // Nothing published yet: wait kind, cursor holds at 1.
+        let (p1, k1): (agent.ApprovalPolicy, u64) = agent.lineq_poll(pol.clone())
+        assert k1 == 0u64 && p1.line_cursor == 1u64
+        assert !agent.policy_cancel_seen(p1.clone())
+        // Reader publishes the line file first, then the cancel
+        // sentinel (the order the reader thread guarantees).
+        let cancel_line: str = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-q\"}}"
+        match try std.sys.Fs.write("${dir}/1.line".clone(), std.bytes.of_str(cancel_line.clone()).view_of()[0u64..cancel_line.len()].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match try std.sys.Fs.write("${dir}/cancel".clone(), Vec.new<u8>()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert agent.policy_cancel_seen(p1.clone())
+        let (p2, k2): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p1.clone())
+        assert k2 == 1u64 && p2.line_cursor == 2u64
+        let (got_line, _rest): (Option<str>, std.bytes.Bytes) = agent.first_buffered_line(p2.stdin_buf.clone())
+        match got_line {
+            .Some(line) => assert line == cancel_line,
+            .None => assert false,
+        }
+        // Consumed file is gone; clearing the sentinel clears the
+        // effective cancel (turn-entry semantics).
+        agent.clear_cancel_sentinel(p2.clone())
+        assert !agent.policy_cancel_seen(p2.clone())
+        // Sibling-copy lookahead: seq 3 exists while seq 2 was
+        // consumed by another policy copy -> cursor advances past
+        // the gap, then delivers seq 3 exactly once.
+        match try std.sys.Fs.write("${dir}/3.line".clone(), std.bytes.of_str("third".clone()).view_of()[0u64..5u64].to_vec()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let (p3, k3): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p2.clone())
+        assert k3 == 0u64 && p3.line_cursor == 3u64
+        let (p4, k4): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p3.clone())
+        assert k4 == 1u64 && p4.line_cursor == 4u64
+        // EOF sentinel: kind 2, cursor unmoved.
+        match try std.sys.Fs.write("${dir}/eof".clone(), Vec.new<u8>()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let (p5, k5): (agent.ApprovalPolicy, u64) = agent.lineq_poll(p4.clone())
+        assert k5 == 2u64 && p5.line_cursor == 4u64
+        match try std.sys.Fs.remove_tree(dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
         }
     }
 }
@@ -4732,8 +4960,8 @@ test "task spec is appended after bash_persistent and named in the system prompt
         names.push(spec.name.clone())
         names.push(",")
     }
-    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,")
-    assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent.")
+    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,session_search,session_export,")
+    assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent, session_search, session_export.")
     assert SYSTEM_PROMPT.contains("agent_type \"acp\"")
 }
 

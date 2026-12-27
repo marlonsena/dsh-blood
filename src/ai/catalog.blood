@@ -1,0 +1,227 @@
+/// GENERATED FILE. Do not edit by hand.
+/// Regenerate: python3 benchmarks/gen_catalog.py
+/// (fetches the URL below fresh; `--file <api.json>` reuses a local copy).
+/// Source data: https://models.dev/api.json (models.dev catalog snapshot;
+/// generation date goes in the git commit message, never in this file,
+/// so regenerating from unchanged data produces an empty diff).
+///
+/// Provider model catalog (docs/SPIKE-providers.md section 4): one
+/// "provider|model|flavor|context" row per line in TABLE below, parsed
+/// at runtime by catalog.all(). Rows are ordered by provider priority
+/// (opencode, opencode-go, anthropic, openai, deepseek) then model id;
+/// that order decides bare-model lookups when several providers carry
+/// the same model id with different flavors. Flavor mapping rules live
+/// in benchmarks/gen_catalog.py (`map_flavor`): model `provider.npm`
+/// (else provider `npm`) "@ai-sdk/anthropic" -> anthropic,
+/// "@ai-sdk/openai" -> responses, native deepseek provider ->
+/// deepseek, everything else -> openai. Context is models.dev
+/// `limit.context`, or 0 when absent.
+namespace catalog
+
+priv const TABLE: str = "opencode|amazon-ergo-1.0|openai|1048576\nopencode|beam-free|openai|1048576\nopencode|big-pickle|openai|200000\nopencode|cat-jam-free|openai|1048576\nopencode|claude-3-5-haiku|anthropic|200000\nopencode|claude-fable-5|anthropic|1000000\nopencode|claude-fable-5-1|anthropic|1000000\nopencode|claude-fable-5-2|anthropic|1000000\nopencode|claude-haiku-4-5|anthropic|200000\nopencode|claude-haiku-5-5|anthropic|1000000\nopencode|claude-opus-4-1|anthropic|200000\nopencode|claude-opus-4-5|anthropic|200000\nopencode|claude-opus-4-6|anthropic|1000000\nopencode|claude-opus-4-7|anthropic|1000000\nopencode|claude-opus-4-8|anthropic|1000000\nopencode|claude-opus-5|anthropic|1000000\nopencode|claude-opus-5-5|anthropic|1000000\nopencode|claude-opus-5-6|anthropic|1000000\nopencode|claude-sonnet-4|anthropic|1000000\nopencode|claude-sonnet-4-5|anthropic|1000000\nopencode|claude-sonnet-4-6|anthropic|1000000\nopencode|claude-sonnet-5|anthropic|1000000\nopencode|claude-sonnet-5-5|anthropic|1000000\nopencode|claude-sonnet-5-6|anthropic|1000000\nopencode|crouton-alpha-free|responses|1048576\nopencode|deepseek-v4-flash|openai|1000000\nopencode|deepseek-v4-flash-free|openai|200000\nopencode|deepseek-v4-flash-vision-exp|openai|1000000\nopencode|deepseek-v4-pro|openai|1000000\nopencode|deepseek-v4.1-flash|openai|1000000\nopencode|deepseek-v4.1-flash-fast|openai|1000000\nopencode|deepseek-v4.1-flash-free|openai|200000\nopencode|deepseek-v4.1-flash-ultra-fast|openai|1000000\nopencode|exo-free|openai|1048576\nopencode|fledge-alpha-free|openai|1048576\nopencode|flint-40b-free|openai|262144\nopencode|flint-v1.1-free|openai|262144\nopencode|gemini-3-flash|openai|1048576\nopencode|gemini-3-pro|openai|1048576\nopencode|gemini-3.1-pro|openai|1048576\nopencode|gemini-3.5-flash|openai|1048576\nopencode|gemini-3.5-flash-lite|openai|1048576\nopencode|gemini-3.6-flash|openai|1048576\nopencode|gemini-3.7-flash|openai|1048576\nopencode|gemini-3.8-flash|openai|1048576\nopencode|gemini-4-argon|openai|1048576\nopencode|gemini-4-carbon|openai|1048576\nopencode|gemini-4-hydrogen|openai|1048576\nopencode|gemini-4-neon|openai|1048576\nopencode|gemini-helium|openai|1048576\nopencode|glm-4.6|openai|202752\nopencode|glm-4.7|openai|202752\nopencode|glm-4.7-free|openai|202752\nopencode|glm-5|openai|202752\nopencode|glm-5-free|openai|202752\nopencode|glm-5.1|openai|204800\nopencode|glm-5.2|openai|1000000\nopencode|glm-5.3|openai|1000000\nopencode|glm-5.3-fast|openai|1000000\nopencode|glm-5.3-flash|openai|1000000\nopencode|glm-5.3-flash-free|openai|200000\nopencode|gpt-5|responses|400000\nopencode|gpt-5-codex|responses|400000\nopencode|gpt-5-nano|responses|400000\nopencode|gpt-5.1|responses|400000\nopencode|gpt-5.1-codex|responses|400000\nopencode|gpt-5.1-codex-max|responses|400000\nopencode|gpt-5.1-codex-mini|responses|400000\nopencode|gpt-5.2|responses|400000\nopencode|gpt-5.2-codex|responses|400000\nopencode|gpt-5.3-codex|responses|400000\nopencode|gpt-5.3-codex-spark|responses|128000\nopencode|gpt-5.4|responses|1050000\nopencode|gpt-5.4-mini|responses|400000\nopencode|gpt-5.4-nano|responses|400000\nopencode|gpt-5.4-pro|responses|1050000\nopencode|gpt-5.5|responses|1050000\nopencode|gpt-5.5-pro|responses|1050000\nopencode|gpt-5.6-luna|responses|1050000\nopencode|gpt-5.6-sol|responses|1050000\nopencode|gpt-5.6-terra|responses|1050000\nopencode|gpt-6-astra|responses|1050000\nopencode|gpt-6-luna|responses|1050000\nopencode|gpt-6-sol|responses|1050000\nopencode|gpt-6.1-sol|responses|1050000\nopencode|gpt-6.2-astra|responses|1050000\nopencode|gpt-6.2-sol|responses|1050000\nopencode|gpt-6.3-astra|responses|1050000\nopencode|grok-4.5|responses|500000\nopencode|grok-4.6|responses|500000\nopencode|grok-4.7|responses|500000\nopencode|grok-build-0.1|responses|256000\nopencode|grok-code|openai|256000\nopencode|hy3-free|openai|190000\nopencode|hy3-preview-free|openai|256000\nopencode|hy4|openai|1048576\nopencode|hy4-flash-free|openai|1048576\nopencode|iceman-free|openai|262144\nopencode|inkling-2-small-free|openai|1048576\nopencode|kimi-k2|openai|262144\nopencode|kimi-k2-thinking|openai|262144\nopencode|kimi-k2.5|openai|262144\nopencode|kimi-k2.5-free|openai|262144\nopencode|kimi-k2.6|openai|262144\nopencode|kimi-k3|openai|1048576\nopencode|kimi-k3.1-pro|openai|1048576\nopencode|kimi-k3.1-pro-fast|openai|1048576\nopencode|laguna-s-2.1-free|openai|256000\nopencode|ling-2.6-flash-free|openai|262100\nopencode|ling-3.0-flash-fin-free|openai|262144\nopencode|ling-3.0-flash-free|openai|262144\nopencode|ling-3.0-tiny-free|openai|262144\nopencode|ling-3.1-flash-free|openai|262144\nopencode|ll-alpha-free|openai|262144\nopencode|longcat-2.0-free|openai|1000000\nopencode|longcat-2.5-free|openai|1000000\nopencode|longcat-2.5-preview-free|openai|1000000\nopencode|mimo-v2-flash-free|openai|262144\nopencode|mimo-v2-omni-free|openai|262144\nopencode|mimo-v2-pro-free|openai|1048576\nopencode|mimo-v2.5-free|openai|200000\nopencode|mimo-v2.6-flash-free|openai|200000\nopencode|minimax-m2.1|openai|204800\nopencode|minimax-m2.1-free|anthropic|204800\nopencode|minimax-m2.5|openai|204800\nopencode|minimax-m2.5-free|anthropic|204800\nopencode|minimax-m2.7|openai|204800\nopencode|minimax-m3|openai|512000\nopencode|minimax-m3-free|anthropic|200000\nopencode|minimax-m3.1-flash|openai|1000000\nopencode|minimax-m3.1-flash-free|openai|1000000\nopencode|mistral-large-4|openai|524288\nopencode|muse-ember-1.0|responses|1048576\nopencode|muse-ember-1.1|responses|1048576\nopencode|muse-ember-1.1-free|responses|1048576\nopencode|muse-spark-1.2|responses|1048576\nopencode|muse-spark-1.2-contributor-free|responses|1048576\nopencode|muse-spark-1.3|responses|1048576\nopencode|muse-spark-1.3-contributor-free|responses|1048576\nopencode|muse-wonder-1.0|responses|1048576\nopencode|nemotron-3-super-free|openai|204800\nopencode|nemotron-3-ultra-free|openai|1000000\nopencode|nemotron-3.5-lightning-free|openai|262144\nopencode|nemotron-3.5-super-vl|openai|262144\nopencode|nemotron-3.5-super-vl-free|openai|1048576\nopencode|north-mini-code-free|openai|256000\nopencode|pulse-alpha-free|openai|1048576\nopencode|qwen3-coder|openai|262144\nopencode|qwen3.5-plus|anthropic|262144\nopencode|qwen3.6-plus|anthropic|262144\nopencode|qwen3.6-plus-free|anthropic|262144\nopencode|qwen3.8-flash|anthropic|1000000\nopencode|qwen3.8-max|openai|262144\nopencode|qwen3.8-omni-flash|openai|1000000\nopencode|qwen4-max-free|anthropic|1000000\nopencode|ring-2.6-1t-free|openai|262000\nopencode|seaglass-alpha-free|openai|1048576\nopencode|space-bunny-free|openai|1048576\nopencode|step-5-preview-free|openai|1000000\nopencode|subq-savant-1.4|responses|4194304\nopencode|subq-savant-1.4-free|responses|4194304\nopencode|subq-savant-1.5|responses|4194304\nopencode|tidepool-alpha-free|openai|1048576\nopencode|tinsel-alpha-free|responses|1048576\nopencode|trinity-large-preview-free|openai|131072\nopencode|x-preview-f-free|openai|1000000\nopencode-go|beam-contributor|openai|1048576\nopencode-go|beam-free|openai|1048576\nopencode-go|cat-jam-free|openai|1048576\nopencode-go|claude-haiku-5-5|anthropic|1000000\nopencode-go|crouton-alpha-free|responses|1048576\nopencode-go|deepseek-v4-pro|openai|1000000\nopencode-go|deepseek-v4.1-flash|openai|1000000\nopencode-go|deepseek-v4.1-flash-fast|openai|1000000\nopencode-go|gemini-4-argon|openai|1048576\nopencode-go|gemini-4-argon-contributor|openai|1048576\nopencode-go|glm-5.2|openai|1000000\nopencode-go|glm-5.3|openai|1000000\nopencode-go|glm-5.3-fast|openai|1000000\nopencode-go|glm-5.3-flash|openai|1000000\nopencode-go|glm-5.4|openai|1000000\nopencode-go|gpt-5.6-luna|responses|1050000\nopencode-go|gpt-6-luna|responses|1050000\nopencode-go|grok-4.7|responses|500000\nopencode-go|hungerg-free|openai|1000000\nopencode-go|hy3|openai|256000\nopencode-go|hy4|openai|1048576\nopencode-go|hy4-flash|openai|1048576\nopencode-go|hy4-preview|openai|1048576\nopencode-go|iceman-contributor-free|openai|1048576\nopencode-go|kimi-k3|openai|1048576\nopencode-go|kimi-k3.1-pro|openai|1048576\nopencode-go|kimi-k3.1-pro-fast|openai|1048576\nopencode-go|kimi-k3.2-flash|openai|1048576\nopencode-go|longcat-2.0|openai|1000000\nopencode-go|longcat-2.5|openai|1000000\nopencode-go|longcat-2.5-free|openai|1000000\nopencode-go|longcat-2.5-preview-free|openai|1000000\nopencode-go|mimo-v2.5|openai|1000000\nopencode-go|mimo-v2.5-pro|openai|1048576\nopencode-go|mimo-v2.6-flash|openai|1048576\nopencode-go|mimo-v2.6-pro|openai|1048576\nopencode-go|minimax-m2.7|anthropic|204800\nopencode-go|minimax-m3|anthropic|1000000\nopencode-go|minimax-m3.1-flash|openai|1000000\nopencode-go|minimax-m3.1-flash-free|openai|1000000\nopencode-go|minimax-m4|openai|1000000\nopencode-go|muse-ember-1.1|responses|1048576\nopencode-go|muse-ember-1.1-free|responses|1048576\nopencode-go|muse-spark-1.2-contributor|responses|1048576\nopencode-go|muse-spark-1.3-contributor|responses|1048576\nopencode-go|qwen3.7-plus|anthropic|1000000\nopencode-go|qwen3.8-flash|anthropic|1000000\nopencode-go|qwen3.8-max|anthropic|1000000\nopencode-go|qwen4-max|anthropic|1000000\nopencode-go|space-bunny|openai|1048576\nopencode-go|step-5|openai|1000000\nopencode-go|step-5-preview|openai|1000000\nopencode-go|step-5-preview-free|openai|1000000\nopencode-go|subq-savant-1.4|responses|4194304\nopencode-go|subq-savant-1.4-free|responses|4194304\nopencode-go|subq-savant-1.5|responses|4194304\nanthropic|claude-fable-5|anthropic|1000000\nanthropic|claude-fable-5-1|anthropic|1000000\nanthropic|claude-fable-5-2|anthropic|1000000\nanthropic|claude-haiku-4-5|anthropic|200000\nanthropic|claude-haiku-4-5-20251001|anthropic|200000\nanthropic|claude-haiku-5-5|anthropic|1000000\nanthropic|claude-opus-4-5|anthropic|200000\nanthropic|claude-opus-4-5-20251101|anthropic|200000\nanthropic|claude-opus-4-6|anthropic|1000000\nanthropic|claude-opus-4-7|anthropic|1000000\nanthropic|claude-opus-4-8|anthropic|1000000\nanthropic|claude-opus-5|anthropic|1000000\nanthropic|claude-opus-5-5|anthropic|1000000\nanthropic|claude-opus-5-6|anthropic|1000000\nanthropic|claude-sonnet-4-6|anthropic|1000000\nanthropic|claude-sonnet-5|anthropic|1000000\nanthropic|claude-sonnet-5-5|anthropic|1000000\nanthropic|claude-sonnet-5-6|anthropic|1000000\nopenai|gpt-4.1|responses|1047576\nopenai|gpt-4.1-mini|responses|1047576\nopenai|gpt-4o|responses|128000\nopenai|gpt-4o-2024-08-06|responses|128000\nopenai|gpt-4o-2024-11-20|responses|128000\nopenai|gpt-4o-mini|responses|128000\nopenai|gpt-5.1|responses|400000\nopenai|gpt-5.2|responses|400000\nopenai|gpt-5.2-pro|responses|400000\nopenai|gpt-5.3-codex|responses|400000\nopenai|gpt-5.4|responses|1050000\nopenai|gpt-5.4-mini|responses|400000\nopenai|gpt-5.4-nano|responses|400000\nopenai|gpt-5.4-pro|responses|1050000\nopenai|gpt-5.5|responses|1050000\nopenai|gpt-5.5-pro|responses|1050000\nopenai|gpt-5.6|responses|1050000\nopenai|gpt-5.6-luna|responses|1050000\nopenai|gpt-5.6-sol|responses|1050000\nopenai|gpt-5.6-terra|responses|1050000\nopenai|gpt-6-astra|responses|1050000\nopenai|gpt-6-astra-healthcare|responses|1050000\nopenai|gpt-6-luna|responses|1050000\nopenai|gpt-6-luna-healthcare|responses|1050000\nopenai|gpt-6-sol|responses|1050000\nopenai|gpt-6.1-sol|responses|1050000\nopenai|gpt-6.1-sol-healthcare|responses|1050000\nopenai|gpt-6.1-terra|responses|1050000\nopenai|gpt-6.1-terra-healthcare|responses|1050000\nopenai|gpt-6.2-astra|responses|1050000\nopenai|gpt-6.2-astra-healthcare|responses|1050000\nopenai|gpt-6.2-sol|responses|1050000\nopenai|gpt-6.2-sol-healthcare|responses|1050000\nopenai|gpt-6.3-astra|responses|1050000\nopenai|gpt-6.3-astra-healthcare|responses|1050000\nopenai|gpt-daybreak-blue-latest|responses|1050000\nopenai|gpt-daybreak-red-latest|responses|400000\ndeepseek|deepseek-flash|deepseek|1048576\ndeepseek|deepseek-v4-flash|deepseek|1048576\ndeepseek|deepseek-v4-flash-vision-exp|deepseek|1048576\ndeepseek|deepseek-v4-pro|deepseek|1048576\n"
+
+pub struct catalog.Entry {
+    pub provider: str = "",
+    pub model: str = "",
+    pub flavor: str = "",
+    pub context: u64 = 0u64,
+}
+
+priv fn parse_context(s: str) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0u64
+        }
+        v = v * 10u64 + (b - 48u8).to_u64()
+    }
+    v
+}
+
+/// Parse TABLE into entries (provider|model|flavor|context per line).
+pub fn catalog.all() -> Vec<catalog.Entry> {
+    let out: Vec<catalog.Entry> = Vec.new()
+    for line in catalog.TABLE.split("\n".clone()) {
+        if line.trim().len() == 0u64 {
+            continue
+        }
+        let parts: Vec<str> = line.split("|".clone())
+        if parts.len() == 4u64 {
+            out.push(catalog.Entry {
+                provider: parts.get_cloned(0u64) ?? "",
+                model: parts.get_cloned(1u64) ?? "",
+                flavor: parts.get_cloned(2u64) ?? "",
+                context: catalog.parse_context(parts.get_cloned(3u64) ?? ""),
+            })
+        }
+    }
+    out
+}
+
+priv fn last_segment(model_id: str) -> str {
+    let parts: Vec<str> = model_id.split("/".clone())
+    if parts.len() == 0u64 {
+        return model_id.clone()
+    }
+    parts.get_cloned(parts.len() - 1u64) ?? model_id.clone()
+}
+
+/// Flavor for a model id: exact model match first (table order breaks
+/// ties between providers), then a "provider/model" qualified match,
+/// then the last "/" segment as a bare model id under any provider.
+/// Unknown models (and "") return Option.None.
+pub fn catalog.flavor_for_model(model_id: str) -> Option<str> {
+    if model_id.len() == 0u64 {
+        return Option.None
+    }
+    let entries: Vec<catalog.Entry> = catalog.all()
+    for e in entries.clone() {
+        if e.model == model_id {
+            return Option.Some { value: e.flavor.clone() }
+        }
+    }
+    let parts: Vec<str> = model_id.split("/".clone())
+    if parts.len() >= 2u64 {
+        let prov: str = parts.get_cloned(0u64) ?? ""
+        let mdl: str = catalog.last_segment(model_id.clone())
+        for e in entries.clone() {
+            if e.provider == prov && e.model == mdl {
+                return Option.Some { value: e.flavor.clone() }
+            }
+        }
+        for e in entries.clone() {
+            if e.model == mdl {
+                return Option.Some { value: e.flavor.clone() }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Catalog flavor only when both env overrides are unset/empty; the
+/// caller falls through to the existing env/base_url selection when
+/// this returns Option.None (env precedence stays in provider.blood).
+pub fn catalog.flavor_when_env_unset(provider_env: Option<str>, wire_env: Option<str>, model_id: str) -> Option<str> {
+    match provider_env.clone() {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                return Option.None
+            }
+        },
+        .None => (),
+    }
+    match wire_env.clone() {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                return Option.None
+            }
+        },
+        .None => (),
+    }
+    catalog.flavor_for_model(model_id.clone())
+}
+
+pub fn catalog.models_for_flavor(flavor: str) -> Vec<catalog.Entry> {
+    let out: Vec<catalog.Entry> = Vec.new()
+    for e in catalog.all() {
+        if e.flavor == flavor {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Unique provider ids in table (priority) order.
+pub fn catalog.providers() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for e in catalog.all() {
+        let seen: bool = false
+        for p in out.clone() {
+            if p == e.provider.clone() {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(e.provider.clone())
+        }
+    }
+    out
+}
+
+priv fn contains_str(list: Vec<str>, needle: str) -> bool {
+    for s in list {
+        if s == needle {
+            return true
+        }
+    }
+    false
+}
+
+test "catalog table parses: >200 entries, known providers present" {
+    let all: Vec<catalog.Entry> = catalog.all()
+    assert all.len() > 200u64
+    let provs: Vec<str> = catalog.providers()
+    assert catalog.contains_str(provs.clone(), "opencode")
+    assert catalog.contains_str(provs.clone(), "opencode-go")
+    assert catalog.contains_str(provs.clone(), "anthropic")
+    assert catalog.contains_str(provs.clone(), "openai")
+    assert catalog.contains_str(provs.clone(), "deepseek")
+    let first: catalog.Entry = all.get_cloned(0u64) ?? catalog.Entry {}
+    assert first.provider.len() > 0u64
+    assert first.flavor.len() > 0u64
+}
+
+test "flavor_for_model: muse-ember-1.1 responses, claude anthropic, gpt responses" {
+    assert catalog.flavor_for_model("muse-ember-1.1") == Option.Some { value: "responses" }
+    assert catalog.flavor_for_model("claude-opus-4-8") == Option.Some { value: "anthropic" }
+    assert catalog.flavor_for_model("gpt-5") == Option.Some { value: "responses" }
+    assert catalog.flavor_for_model("deepseek-v4-flash") == Option.Some { value: "openai" }
+}
+
+test "flavor_for_model: provider/model suffix match, unknown and empty are None" {
+    assert catalog.flavor_for_model("opencode/muse-ember-1.1") == Option.Some { value: "responses" }
+    assert catalog.flavor_for_model("anything/claude-opus-4-8") == Option.Some { value: "anthropic" }
+    assert catalog.flavor_for_model("no-such-model-xyz-123") is Option.None
+    assert catalog.flavor_for_model("") is Option.None
+}
+
+test "models_for_flavor filters the table and keeps flavors pure" {
+    let resp: Vec<catalog.Entry> = catalog.models_for_flavor("responses")
+    assert resp.len() > 0u64
+    let found: bool = false
+    for e in resp.clone() {
+        assert e.flavor == "responses"
+        if e.model == "muse-ember-1.1" {
+            found = true
+        }
+    }
+    assert found
+    let anth: Vec<catalog.Entry> = catalog.models_for_flavor("anthropic")
+    assert anth.len() > 0u64
+    for e in anth.clone() {
+        assert e.flavor == "anthropic"
+    }
+    assert catalog.models_for_flavor("no-such-flavor").len() == 0u64
+}
+
+test "catalog context comes from models.dev limit.context" {
+    let all: Vec<catalog.Entry> = catalog.all()
+    let found: bool = false
+    for e in all.clone() {
+        if e.provider == "opencode" && e.model == "muse-ember-1.1" {
+            found = true
+            assert e.context == 1048576u64
+            assert e.flavor == "responses"
+        }
+    }
+    assert found
+}
+
+test "env overrides beat the catalog; empty env counts as unset" {
+    assert catalog.flavor_when_env_unset(Option.Some { value: "anthropic" }, Option.None, "muse-ember-1.1") is Option.None
+    assert catalog.flavor_when_env_unset(Option.None, Option.Some { value: "openai" }, "muse-ember-1.1") is Option.None
+    assert catalog.flavor_when_env_unset(Option.Some { value: "" }, Option.None, "muse-ember-1.1") == Option.Some { value: "responses" }
+    assert catalog.flavor_when_env_unset(Option.None, Option.None, "muse-ember-1.1") == Option.Some { value: "responses" }
+    assert catalog.flavor_when_env_unset(Option.None, Option.None, "no-such-model-xyz-123") is Option.None
+}

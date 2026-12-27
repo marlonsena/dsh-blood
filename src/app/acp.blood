@@ -20,30 +20,32 @@
 /// pipelining during a prompt no longer loses requests. The wait
 /// has a deadline (`DSH_BLOOD_PERMISSION_TIMEOUT_S`, default 120s,
 /// 0 = wait forever) checked at read boundaries, after which the
-/// consult denies and the turn continues. Remaining window: Stdio
-/// has no timed read, so a client that sends nothing at all blocks
-/// in `read_in` until its first byte or EOF (polling fd 0 would
-/// need the `std.sys.Poll` service, outside this package's caps).
-/// Cancel windows that work in this sequential loop: a
-/// `session/cancel` line consumed while a permission consult waits
-/// on stdin (including pipelined lines already in the shared stdin
-/// buffer), the cancel checks at step/tool boundaries, the
-/// transport token checked before spawn, between retries, in
-/// backoff-sleep slices, and at curl chunk boundaries, and the
-/// shared Atomic token polled between bash read slices (the bash
-/// runner aborts its process group within ~51ms of the flag being
-/// set; dispatch seeds it from the policy flag). Windows that
-/// remain, precisely: a cancel arriving while a provider stream
-/// runs is seen only at the next step boundary or consult (the
-/// transport token is a per-step snapshot); during bash it is
-/// honored only if a concurrent setter exists, and none does in
-/// production wiring yet. The concurrent stdin reader was probed
-/// (fork + the shareable Stdio service compiles and works
-/// standalone) but integrating it needs a `std.tasks.Tasks`
-/// needs-cascade into `app/main` (outside this batch's scope) plus
-/// sole-reader arbitration with the consult, so this build has no
-/// concurrent reader; the bash token seam and the step-boundary
-/// checks carry cancel until that lands.
+/// consult denies and the turn continues. A concurrent reader
+/// thread owns stdin in ACP mode: it publishes each line as a
+/// `<line_dir>/<seq>.line` file, a `cancel` sentinel the moment a
+/// `session/cancel` line arrives, and an `eof` sentinel at stdin
+/// EOF; this loop and client-mode consults poll that queue by
+/// cursor (`agent.lineq_poll`) instead of reading Stdio, so the
+/// deadline fires on schedule even when the client sends nothing,
+/// and no line is consumed twice (consumed files are removed).
+/// If the reader cannot start (dir/spawn failure) the loop falls
+/// back to the legacy direct-`read_in` path with its old blocking
+/// window. Cancel windows that work: every pre-reader window (a
+/// cancel consumed during a permission wait, step/tool boundary
+/// checks, the transport token before spawn / between retries /
+/// in backoff slices / at curl chunk boundaries, the shared
+/// Atomic token polled between bash read slices) plus, via the
+/// reader sentinel, a mid-stream provider cancel aborting the
+/// curl child at the next chunk boundary and a mid-backoff cancel
+/// at the next sleep slice. Residual windows, precisely: the
+/// chunk-boundary check fires when the blocked curl read returns
+/// (a provider that sends nothing at all delays the abort until
+/// its first byte or stream end); a cancel during a bash tool
+/// call is seen only at the next step boundary (dispatch seeds
+/// the bash Atomic from the policy snapshot; no concurrent setter
+/// flips it); the reader's sentinel is coarse, any line
+/// containing `session/cancel` trips it, while the
+/// session-scoped flag still applies in `handle_line`/consults.
 /// Other limits:
 /// - The loop is sequential: `session/prompt` runs the agent loop to
 ///   completion before the next top-level stdin line is dispatched.
@@ -984,13 +986,15 @@ pub fn acp.Server.handle_line(
                     }
                 },
                 "session/cancel" => {
-                    // Notification: never answered. The flag is honored
-                    // mid-turn only at stdin-reading points (permission
-                    // waits consume cancel lines from the shared buffer
-                    // directly) and at step/tool boundaries; a cancel
-                    // dispatched here means no turn is in flight in the
-                    // sequential loop, so the flag is recorded and then
-                    // cleared when the next prompt starts.
+                    // Notification: never answered. Mid-turn, the flag
+                    // is honored at permission waits (cancel lines are
+                    // consumed from the shared buffer directly), at
+                    // step/tool boundaries, and — via the reader's
+                    // cancel sentinel — inside the transport token at
+                    // chunk/backoff boundaries. A cancel dispatched
+                    // here means no turn is in flight, so it is
+                    // recorded and then cleared when the next prompt
+                    // starts (the sentinel is cleared at turn entry).
                     // Session-scoped (low fix): when the notification
                     // carries a sessionId and the policy already names
                     // a session, a cancel for another session is
@@ -1001,7 +1005,7 @@ pub fn acp.Server.handle_line(
                         std.sys.Stdio.eprintln("dsh-blood acp: ignoring session/cancel for other session ${cancel_sid}")
                     } else {
                         s.policy.cancelled = true
-                        std.sys.Stdio.eprintln("dsh-blood acp: session/cancel for ${cancel_sid} (recorded; honored at permission waits and step/tool boundaries, not mid-stream)")
+                        std.sys.Stdio.eprintln("dsh-blood acp: session/cancel for ${cancel_sid} (recorded; honored at permission waits, step/tool boundaries, and mid-stream via the reader sentinel)")
                     }
                 },
                 _ => {
@@ -1071,6 +1075,91 @@ priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
+/// Reader-thread argument: the line-queue directory (plain data, so
+/// the spawn argument is `Portable`; the entry closure captures no
+/// locals and uses only the shareable Stdio/Fs services).
+pub struct acp.ReaderArgs {
+    pub dir: str,
+}
+
+priv fn acp.reader_write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()).view_of()[0u64..text.len()].to_vec()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Concurrent stdin reader: the SOLE Stdio reader in ACP mode. It
+/// publishes each complete line as `<dir>/<seq>.line` (seq from 1,
+/// `Fs.write` is atomic rename), then — after the line file, so a
+/// consumer that sees the sentinel can still read the line — a
+/// `cancel` sentinel when the line contains `session/cancel`, and
+/// finally an `eof` sentinel at stdin EOF or read failure (a
+/// partial tail without newline is flushed as the last line).
+/// Consumers poll by cursor (`agent.lineq_poll`) and remove files
+/// they consumed. Publishing stops at the first failed write, but
+/// the `eof` sentinel is still written so consumers terminate
+/// (denied consult / clean loop exit) instead of polling forever.
+priv fn acp.reader_loop(move args: acp.ReaderArgs) -> u64 needs { std.sys.Stdio, std.sys.Fs } {
+    let acp.ReaderArgs { dir } = move args
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let seq: u64 = 0u64
+    let publish_failed: bool = false
+    while !publish_failed {
+        let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        loop {
+            let blen: u64 = buf.len()
+            let v: [u8] = buf.view_of()
+            let idx: u64 = 0u64
+            let found: bool = false
+            while idx < blen {
+                if v[idx] == 10u8 {
+                    found = true
+                    break
+                }
+                idx = idx + 1u64
+            }
+            if !found {
+                break
+            }
+            let line_bytes: Vec<u8> = buf.view_of()[0u64..idx].to_vec()
+            let line: str = std.text.from_utf8_lossy(line_bytes.view_of())
+            let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+            rest.push_bytes(buf.view_of()[idx + 1u64..blen])
+            buf = rest
+            seq = seq + 1u64
+            let is_cancel: bool = line.contains("session/cancel")
+            if acp.reader_write_file("${dir}/${seq}.line".clone(), line.clone()) {
+                if is_cancel {
+                    let _ = acp.reader_write_file("${dir}/cancel".clone(), "".clone())
+                }
+            } else {
+                publish_failed = true
+                break
+            }
+        }
+    }
+    if buf.len() > 0u64 && !publish_failed {
+        let tail_bytes: Vec<u8> = buf.view_of()[0u64..buf.len()].to_vec()
+        let tail: str = std.text.from_utf8_lossy(tail_bytes.view_of())
+        let tail_cancel: bool = tail.contains("session/cancel")
+        seq = seq + 1u64
+        if acp.reader_write_file("${dir}/${seq}.line".clone(), tail.clone()) {
+            if tail_cancel {
+                let _ = acp.reader_write_file("${dir}/cancel".clone(), "".clone())
+            }
+        }
+    }
+    let _ = acp.reader_write_file("${dir}/eof".clone(), "".clone())
+    seq
+}
+
 /// Stdio NDJSON loop: reads stdin lines until EOF, writes only protocol
 /// lines to stdout, diagnostics to stderr. The single shared stdin
 /// buffer lives in `srv.policy.stdin_buf`: this loop tops it up and
@@ -1079,7 +1168,7 @@ priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
 /// pipelined lines (a permission response or a cancel sent right after
 /// the prompt) are seen in order. EOF (the driver's dispose tier 1)
 /// exits cleanly with 0; SIGTERM default disposition terminates.
-pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
     // Phase 0 wiring: settings for the process cwd ($PWD, the
     // codebase's cwd proxy), preset via DSH_BLOOD_PRESET, then
     // explicit env > settings > defaults (app.effective_*). A
@@ -1100,17 +1189,104 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
     let base_url: str = app.effective_base_url(s.clone())
     let model: str = app.effective_model(s.clone())
     let root: str = app.effective_session_root(s.clone())
-    let srv: acp.Server = acp.new_server(api_key, base_url, model, root)
+    let srv: acp.Server = acp.new_server(api_key, base_url, model, root.clone())
     srv.credential_error = cred_err.clone()
-    loop {
+    // Concurrent stdin reader (sole Stdio reader): publishes lines
+    // as files under a per-run queue dir; the loop and client-mode
+    // consults poll by cursor. Threads wiring: this fn holds
+    // `needs { std.sys.Threads }` and app.main provides
+    // `Threads.Live` (the local provide below is belt-and-braces
+    // for direct callers/tests). Any failure here (id mint, dir
+    // create, spawn) leaves `line_dir` empty and the loop below
+    // takes the legacy direct-read path.
+    let qid: str = "boot"
+    try {
+        qid = session.new_session_id()?
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+    let attempt_dir: str = "${root}/acp-lineq-${qid}"
+    let reader_handle: Option<std.sys.Thread<u64>> = match try std.sys.Fs.make_dir_all(attempt_dir.clone()) {
+        .Ok(_) => {
+            let rargs: acp.ReaderArgs = acp.ReaderArgs { dir: attempt_dir.clone() }
+            let spawned: std.Result<std.sys.Thread<u64>, std.sys.Thread.SpawnError<acp.ReaderArgs>> = provide { std.sys.Threads.Live } {
+                std.sys.Thread.spawn(move rargs, { move owned => acp.reader_loop(move owned) })
+            }
+            match spawned {
+                .Ok(h) => Option.Some { value: h },
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move err
+                    let acp.ReaderArgs { dir: d2 } = move arg
+                    let _ = d2
+                    let _ = error
+                    match try std.sys.Fs.remove_tree(attempt_dir.clone()) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    std.sys.Stdio.eprintln("dsh-blood acp: stdin reader spawn failed; legacy stdin loop")
+                    Option.None
+                },
+            }
+        },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("dsh-blood acp: stdin reader queue dir unavailable; legacy stdin loop")
+            Option.None
+        },
+    }
+    let line_dir: str = if reader_handle is .Some(_) { attempt_dir.clone() } else { "" }
+    srv.policy.line_dir = line_dir.clone()
+    // Exit funnel: 2u8 = running, 0u8/1u8 = final code. Every break
+    // out of the loop (including write failures inside a dispatch)
+    // lands at the join/cleanup below so the reader handle is
+    // consumed exactly once on every path.
+    let exit_code: u8 = 2u8
+    while exit_code == 2u8 {
         let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(srv.policy.stdin_buf.clone())
         if lines.len() == 0u64 {
+            if srv.policy.line_dir.len() > 0u64 {
+                // Reader-queue refill: poll one line into the shared
+                // buffer (kind 1), exit on EOF (2: drain any partial
+                // tail like the legacy EOF path, then 0) or read
+                // failure (3: exit 1), else sleep a slice and retry.
+                let (pol2, kind): (agent.ApprovalPolicy, u64) = agent.lineq_poll(srv.policy.clone())
+                srv.policy = pol2
+                if kind == 1u64 {
+                    continue
+                }
+                if kind == 3u64 {
+                    std.sys.Stdio.eprintln("dsh-blood acp: stdin read failed")
+                    exit_code = 1u8
+                    break
+                }
+                if kind == 2u64 {
+                    let buf: std.bytes.Bytes = srv.policy.stdin_buf.clone()
+                    if buf.len() > 0u64 {
+                        let tail: Vec<u8> = buf.view_of()[0u64..buf.len()].to_vec()
+                        let line: str = std.text.from_utf8_lossy(tail.view_of())
+                        for resp in srv.handle_line(line.clone()) {
+                            let wire_line: str = resp.clone()
+                            wire_line.push("\n")
+                            if !acp.write_line(wire_line) {
+                                exit_code = 1u8
+                                break
+                            }
+                        }
+                    }
+                    if exit_code == 2u8 {
+                        exit_code = 0u8
+                    }
+                    break
+                }
+                std.time.sleep(std.time.millis(10i64))
+                continue
+            }
             let buf: std.bytes.Bytes = srv.policy.stdin_buf.clone()
             let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
                 .Ok(v) => v,
                 .Err(_) => {
                     std.sys.Stdio.eprintln("dsh-blood acp: stdin read failed")
-                    return 1u8
+                    exit_code = 1u8
+                    break
                 },
             }
             srv.policy.stdin_buf = buf.clone()
@@ -1122,11 +1298,15 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
                         let wire_line: str = resp.clone()
                         wire_line.push("\n")
                         if !acp.write_line(wire_line) {
-                            return 1u8
+                            exit_code = 1u8
+                            break
                         }
                     }
                 }
-                return 0u8
+                if exit_code == 2u8 {
+                    exit_code = 0u8
+                }
+                break
             }
             continue
         }
@@ -1147,10 +1327,29 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
             let wire_line: str = resp.clone()
             wire_line.push("\n")
             if !acp.write_line(wire_line) {
-                return 1u8
+                exit_code = 1u8
+                break
             }
         }
     }
+    // Funnel exit: reap the reader (it has seen EOF on the clean
+    // path; on a write-failure exit the join waits for the client
+    // to close stdin, which broken-pipe clients do on dispose) and
+    // remove the queue dir best-effort. Legacy path: no handle, no
+    // dir, straight return.
+    match move reader_handle {
+        .Some(h) => {
+            let _ = std.sys.Thread.join(move h)
+        },
+        .None => (),
+    }
+    if line_dir.len() > 0u64 {
+        match try std.sys.Fs.remove_tree(line_dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    exit_code
 }
 
 /// Extracts `result.sessionId` from a `session/new` response line ("" when

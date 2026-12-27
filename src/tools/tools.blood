@@ -903,6 +903,11 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     // agent.blood.
     specs.push(pwsh.spec())
     specs.push(pwsh_persistent.spec())
+    // Session query/export (read-only), appended last in this order.
+    // Spec bodies live in session_query.blood; dispatch lives in
+    // agent.blood.
+    specs.push(session_query.search_spec())
+    specs.push(session_query.export_spec())
     specs
 }
 

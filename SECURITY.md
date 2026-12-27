@@ -29,17 +29,25 @@ report.
   dynamic-linker/shell-startup hooks are dropped). This is a deny-list,
   not a whitelist: a secret exported under an unlisted name still
   reaches bash children.
-- Cancellation is partial: `session/cancel` takes effect between
-  steps, before dispatch, and while waiting for a permission answer.
-  The retry backoff sleep is now sliced and interruptible, and the
-  bash runner polls a shared cancel flag between output slices, but
-  no concurrent stdin reader is wired in production yet, so a cancel
-  arriving mid-provider-stream is only seen at the next step
-  boundary, and a cancel cannot reach a running bash command from
-  the client. A permission wait has a deadline
-  (`DSH_BLOOD_PERMISSION_TIMEOUT_S`, default 120s) checked at read
-  boundaries; a client that sends nothing can still block the wait
-  because stdio has no timed read in this build. Unrelated lines
+- Cancellation is mostly wired, with stated residuals:
+  `session/cancel` takes effect between steps, before dispatch,
+  while waiting for a permission answer, and mid-provider-stream.
+  A concurrent stdin reader thread owns ACP stdin and publishes a
+  cancel sentinel the moment the line arrives; the transport
+  token checks it before spawn, between retries, in backoff-sleep
+  slices, and at every curl chunk boundary, aborting the curl
+  child. Residuals: a provider that sends nothing at all delays
+  the mid-stream abort until its first byte or stream end (the
+  check fires when the blocked read returns); a cancel cannot
+  reach a running bash command from the client (bash polls a
+  snapshot-seeded flag, so it lands at the next step boundary);
+  the reader sentinel is coarse (any line containing
+  `session/cancel` trips it, regardless of session). A permission
+  wait has a deadline (`DSH_BLOOD_PERMISSION_TIMEOUT_S`, default
+  120s) checked at poll boundaries against the reader queue, so
+  it fires on schedule even when the client sends nothing;
+  without the reader (spawn failure fallback) the wait blocks in
+  the stdio read until the first byte or EOF. Unrelated lines
   received during a permission wait are preserved and dispatched
   after the turn, in order.
 - In ACP (subprocess) mode, tool execution requires client approval:

@@ -1,7 +1,11 @@
-/// MCP client (v1, stdio servers only): spawns each configured
-/// server as a child process and speaks newline-delimited
-/// JSON-RPC 2.0 over its stdin/stdout pipes (`std.sys.spawn_io`,
-/// the bash_persistent idiom). Wire shapes mirror the upstream
+/// MCP client (v1: stdio + Streamable HTTP): stdio servers are
+/// spawned as child processes speaking newline-delimited JSON-RPC
+/// 2.0 over stdin/stdout pipes (`std.sys.spawn_io`, the
+/// bash_persistent idiom); HTTP servers (`url` entries) are
+/// spoken to over the system curl through the subprocess seam
+/// (one curl process per request, body and curl config in a
+/// private 0700 temp dir, `-q` first, headers dump captured for
+/// `Mcp-Session-Id`). Wire shapes mirror the upstream
 /// MCP client semantics (initialize / notifications/initialized /
 /// tools/list / tools/call / ping) and the Blood `pkg/mcp`
 /// server-core shapes (Tool {name, description, inputSchema},
@@ -15,6 +19,10 @@
 ///   non-blank `\n`-terminated line (trailing `\r` stripped) from
 ///   a byte buffer; partial tails stay buffered. Lines longer
 ///   than MAX_LINE_BYTES are discarded through their `\n`.
+///   HTTP responses are framed by `sse_data_payloads` +
+///   `response_for_id` (pure): a JSON body is matched directly,
+///   an `text/event-stream` body contributes its `data:` payloads
+///   and the payload whose id matches the request wins.
 /// - Lifecycle is linear like bash_persistent.Session: `Session`
 ///   holds the IoChild. `start_server` spawns + initialize +
 ///   tools/list. `call_tool` takes the session by move and
@@ -22,6 +30,15 @@
 ///   The owner closes every session exactly once with `close`
 ///   (or `close_all` for the turn registry; agent.blood owns the
 ///   Vec<Session> for one turn, v1 per-turn connections).
+///   HTTP sessions carry no child: `mode_http`/`base_url`/
+///   `session_id` (the Mcp-Session-Id captured at initialize).
+///   `close` sends a best-effort DELETE for HTTP sessions and
+///   aborts the child for stdio ones.
+/// - HTTP v1 sends no custom headers beyond Accept,
+///   Content-Type and Mcp-Session-Id: `env` on a url entry is
+///   parsed by settings but ignored here (no header injection).
+///   Known limit: the subprocess seam caps curl output
+///   (head+tail), so very large HTTP tool results arrive spliced.
 /// - Failures are named error strings ("Error: MCP server '<name>':
 ///   ..."): discovery failure never kills the caller; agent.blood
 ///   records it in the system-prompt suffix.
@@ -35,6 +52,8 @@ pub const mcp_client.CALL_TIMEOUT_MS: u64 = 60000u64;
 pub const mcp_client.MAX_LINE_BYTES: u64 = 4194304u64;
 pub const mcp_client.MAX_TOOLS_PER_SERVER: u64 = 64u64;
 pub const mcp_client.DEFAULT_INPUT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{}}";
+pub const mcp_client.SESSION_HEADER: str = "Mcp-Session-Id";
+pub const mcp_client.HTTP_MAX_TIME_S_FALLBACK: u64 = 30u64;
 
 /// One tool definition from a server's tools/list result.
 /// input_schema is the tool's inputSchema JSON verbatim (encoded
@@ -50,7 +69,10 @@ pub struct mcp_client.ToolDef {
 /// and finally `close`/`close_all`). Dead sessions have
 /// child = None. `buf` carries unframed stdout bytes between
 /// reads. `tools_truncated` means tools/list exceeded
-/// MAX_TOOLS_PER_SERVER and only the first 64 were kept.
+/// MAX_TOOLS_PER_SERVER and only the first 64 were kept. HTTP
+/// sessions (`mode_http`) have no child: `base_url` is the
+/// endpoint URL used as-is and `session_id` is the captured
+/// Mcp-Session-Id header value ("" until initialize answers).
 pub struct mcp_client.Session {
     pub child: Option<std.sys.IoChild> = Option.None,
     pub server_name: str = "",
@@ -59,6 +81,9 @@ pub struct mcp_client.Session {
     pub dead: bool = true,
     pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub tools_truncated: bool = false,
+    pub mode_http: bool = false,
+    pub base_url: str = "",
+    pub session_id: str = "",
 }
 
 priv fn mcp_client.err_outcome(message: str) -> tools.Outcome {
@@ -107,6 +132,336 @@ pub fn mcp_client.pop_line(mut buf: std.bytes.Bytes) -> Option<str> {
         }
         return Option.Some { value: line }
     }
+}
+
+/// SSE `data:` payloads of one event stream body, in order.
+/// Consecutive `data:` lines within one event join with "\n"
+/// (SSE spec); a blank line flushes the event. Comment lines
+/// (`:`), `event:`/`id:`/`retry:` lines and CRLF endings are
+/// handled. Pure.
+pub fn mcp_client.sse_data_payloads(body: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<str> = Vec.new()
+    for raw in body.split("\n") {
+        let line: str = raw.clone()
+        if line.ends_with("\r") && line.len() > 0u64 {
+            line = line[0u64..line.len() - 1u64].clone()
+        }
+        if line.len() == 0u64 {
+            if cur.len() > 0u64 {
+                let joined: str = ""
+                for piece in cur.clone() {
+                    if joined.len() > 0u64 {
+                        joined.push("\n")
+                    }
+                    joined.push(piece.clone())
+                }
+                out.push(joined.clone())
+                cur.clear()
+            }
+            continue
+        }
+        if line.starts_with("data:") {
+            let payload: str = line[5u64..line.len()].clone()
+            if payload.starts_with(" ") {
+                payload = payload[1u64..payload.len()].clone()
+            }
+            cur.push(payload.clone())
+        }
+    }
+    if cur.len() > 0u64 {
+        let joined: str = ""
+        for piece in cur.clone() {
+            if joined.len() > 0u64 {
+                joined.push("\n")
+            }
+            joined.push(piece.clone())
+        }
+        out.push(joined.clone())
+    }
+    out
+}
+
+/// The JSON-RPC response payload for `want_id` in one HTTP
+/// response body: a bare JSON body is a single candidate, an SSE
+/// body contributes its `data:` payloads; the first candidate
+/// that parses to an object with numeric id == want_id wins
+/// (notifications and stale ids are skipped). Pure.
+pub fn mcp_client.response_for_id(body: str, want_id: u64) -> Option<str> {
+    let candidates: Vec<str> = Vec.new()
+    if body.trim().starts_with("{") {
+        candidates.push(body.clone())
+    } else {
+        for p in mcp_client.sse_data_payloads(body.clone()) {
+            candidates.push(p.clone())
+        }
+    }
+    for cand in candidates.clone() {
+        let parsed: std.json.Value = try {
+            std.json.decode<std.json.Value>(cand.clone())?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        match parsed.clone() {
+            .Object { .. } => (),
+            _ => continue,
+        }
+        let resp_id: u64 = match mcp_client.jget(parsed.clone(), "id") {
+            .Some(.Number { value }) => try {
+                std.num.parse_u64(value.text)?
+            } catch {
+                std.Malformed { .. } => continue,
+                std.Overflow { .. } => continue,
+            },
+            _ => continue,
+        }
+        if resp_id == want_id {
+            return Option.Some { value: cand.clone() }
+        }
+    }
+    Option.None
+}
+
+/// Mcp-Session-Id value from a curl header dump (case-insensitive
+/// header name, last occurrence wins, value trimmed of spaces,
+/// tabs and CR). "" when absent. Pure.
+pub fn mcp_client.parse_session_id(dump: str) -> str {
+    let out: str = ""
+    for raw in dump.split("\n") {
+        let line: str = raw.clone()
+        if line.ends_with("\r") && line.len() > 0u64 {
+            line = line[0u64..line.len() - 1u64].clone()
+        }
+        let colon: u64 = line.len()
+        for i in 0u64..line.len() {
+            if line.byte(i) == 58u8 {
+                colon = i
+                break
+            }
+        }
+        if colon >= line.len() {
+            continue
+        }
+        let name: str = line[0u64..colon].clone()
+        name = name.trim().clone()
+        let lname: str = ""
+        for i in 0u64..name.len() {
+            let b: u8 = name.byte(i)
+            if b >= 65u8 && b <= 90u8 {
+                lname.push_byte(b + 32u8)
+            } else {
+                lname.push_byte(b)
+            }
+        }
+        if lname == "mcp-session-id" {
+            out = line[colon + 1u64..line.len()].clone()
+            out = out.trim().clone()
+        }
+    }
+    out.clone()
+}
+
+/// True when a value may land inside a quoted curl-config line:
+/// no control bytes, space, '"' or '\'. Pure.
+pub fn mcp_client.config_value_clean(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// curl config file text for one Streamable HTTP request
+/// (transport.blood pattern): endpoint URL used as-is, Accept
+/// for JSON or SSE responses, Mcp-Session-Id when the session
+/// has one, and the request body file for POSTs. Pure; callers
+/// gate every interpolated value with config_value_clean.
+pub fn mcp_client.build_http_curl_config(url: str, method: str, session_id: str, body_path: str) -> str {
+    let cfg: str = ""
+    cfg.push("url = \"${url}\"\n")
+    cfg.push("request = \"${method}\"\n")
+    cfg.push("header = \"Accept: application/json, text/event-stream\"\n")
+    if method == "POST" {
+        cfg.push("header = \"Content-Type: application/json\"\n")
+        cfg.push("data-binary = \"@${body_path}\"\n")
+    }
+    if session_id.len() > 0u64 {
+        cfg.push("header = \"${mcp_client.SESSION_HEADER}: ${session_id}\"\n")
+    }
+    cfg.clone()
+}
+
+/// curl argv for one HTTP request: `-q` FIRST (no ~/.curlrc),
+/// `-sS`, `--max-time` from the call budget (ceil seconds, the
+/// 30s fallback when 0), size backstop, header dump file and
+/// the `-w` status marker (web.blood pattern, so the marker
+/// parser is shared). No URL or header material in argv: both
+/// travel in the config file. Pure.
+pub fn mcp_client.http_curl_argv(config_path: str, dump_path: str, timeout_ms: u64) -> Vec<str> {
+    let secs: u64 = if timeout_ms == 0u64 {
+        mcp_client.HTTP_MAX_TIME_S_FALLBACK
+    } else {
+        (timeout_ms + 999u64) / 1000u64
+    }
+    let argv: Vec<str> = Vec.new()
+    argv.push("curl".clone())
+    argv.push("-q".clone())
+    argv.push("-sS".clone())
+    argv.push("--max-time".clone())
+    argv.push("${secs}".clone())
+    argv.push("--max-filesize".clone())
+    argv.push("16777216".clone())
+    argv.push("-K".clone())
+    argv.push(config_path.clone())
+    argv.push("-D".clone())
+    argv.push(dump_path.clone())
+    argv.push("-w".clone())
+    argv.push("\n${web.STATUS_MARKER}%{http_code} %{url_effective}\n".clone())
+    argv
+}
+
+/// Private temp dir for one HTTP request (0700, unpredictable
+/// name; absolute TMPDIR or /tmp), mirroring transport.blood.
+priv fn mcp_client.make_private_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let base: str = "/tmp".clone()
+    match std.sys.Env.var("TMPDIR") {
+        .Some(s) => {
+            if s.len() > 0u64 && s.starts_with("/") {
+                base = s.clone()
+            }
+        },
+        .None => (),
+    }
+    while base.len() > 1u64 && base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    let tries: u64 = 0u64
+    while tries < 16u64 {
+        let name: str = "dsh-blood-mcp-"
+        name.push_u64(std.sys.Process.pid().to_u64())
+        name.push("-")
+        name.push_u64(std.sys.Clock.now())
+        name.push("-")
+        let seed: (i32, u64) = std.sys.Fs.temp_seed(name.clone())
+        name.push_u64(seed.1 % 1000000007u64)
+        name.push("-")
+        name.push_u64(tries)
+        let dir: str = std.path.join(base, name.clone())
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
+        match made {
+            .Ok(_) => return Result.Ok(dir.clone()),
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.Exists {
+                    tries = tries + 1u64
+                } else {
+                    return Result.Err("cannot create private temp dir: ${e.path}")
+                }
+            },
+        }
+    }
+    Result.Err("cannot create private temp dir: name collisions exhausted".clone())
+}
+
+/// Atomic 0600 file (transport.blood write_private_file pattern).
+priv fn mcp_client.write_private_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.CreateNew, 384u32) {
+        .Ok(f) => f,
+        .Err(e) => return Result.Err("cannot write private temp file: ${e.path}"),
+    }
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, 384u32)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text.clone()).view_of())?
+        ()
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match r {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err("cannot write private temp file: ${e.path}"),
+    }
+}
+
+priv fn mcp_client.cleanup_dir(dir: str) -> () needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir.clone())
+    match r {
+        .Ok(_) => (),
+        .Err(_) => {
+            let r2: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir.clone())
+            match r2 {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+    }
+}
+
+/// One curl HTTP exchange through the subprocess seam (scrubbed
+/// env, own process group, timeout): writes the body (POST) and
+/// the curl config into a private temp dir, runs curl, reads the
+/// header dump, cleans up. Ok carries (status, dump, body); a
+/// non-2xx status is still Ok (the caller names it). Err names
+/// the infra failure (temp files, spawn, curl exit, timeout).
+priv fn mcp_client.http_do(url: str, method: str, session_id: str, body: str, timeout_ms: u64) -> Result<(u64, str, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !mcp_client.config_value_clean(url.clone()) || !mcp_client.config_value_clean(session_id.clone()) {
+        return Result.Err("refusing curl config with control, quote or backslash characters in url or session id".clone())
+    }
+    let dir: str = match mcp_client.make_private_dir() {
+        .Ok(d) => d,
+        .Err(m) => return Result.Err(m.clone()),
+    }
+    let body_path: str = std.path.join(dir.clone(), "body.json")
+    let config_path: str = std.path.join(dir.clone(), "curl.conf")
+    let dump_path: str = std.path.join(dir.clone(), "headers.dump")
+    if !mcp_client.config_value_clean(body_path.clone()) || !mcp_client.config_value_clean(config_path.clone()) {
+        mcp_client.cleanup_dir(dir.clone())
+        return Result.Err("refusing curl config with unclean temp paths".clone())
+    }
+    if method == "POST" {
+        match mcp_client.write_private_file(body_path.clone(), body.clone()) {
+            .Ok(_) => (),
+            .Err(m) => {
+                mcp_client.cleanup_dir(dir.clone())
+                return Result.Err(m.clone())
+            },
+        }
+    }
+    let config: str = mcp_client.build_http_curl_config(url.clone(), method.clone(), session_id.clone(), body_path.clone())
+    match mcp_client.write_private_file(config_path.clone(), config.clone()) {
+        .Ok(_) => (),
+        .Err(m) => {
+            mcp_client.cleanup_dir(dir.clone())
+            return Result.Err(m.clone())
+        },
+    }
+    let argv: Vec<str> = mcp_client.http_curl_argv(config_path.clone(), dump_path.clone(), timeout_ms)
+    let budget_ms: u64 = if timeout_ms == 0u64 { 35000u64 } else { timeout_ms + 5000u64 }
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "".clone(), budget_ms)
+    if r.timed_out {
+        mcp_client.cleanup_dir(dir.clone())
+        return Result.Err("curl timed out".clone())
+    }
+    if r.error.len() > 0u64 {
+        mcp_client.cleanup_dir(dir.clone())
+        return Result.Err("curl ${r.error} failure".clone())
+    }
+    let (status, _final_url, resp_body): (u64, str, str) = web.parse_status_marker(r.stdout_render.clone())
+    if status == 0u64 {
+        let detail: str = r.stderr_render.trim().clone()
+        mcp_client.cleanup_dir(dir.clone())
+        if r.exit_code != 0i64 && detail.len() > 0u64 {
+            return Result.Err("curl exited ${r.exit_code}: ${detail}")
+        }
+        return Result.Err("curl exited ${r.exit_code} without HTTP status".clone())
+    }
+    let dump: str = try {
+        std.sys.Fs.read_text(dump_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => "".clone(),
+        std.Malformed { .. } => "".clone(),
+    }
+    mcp_client.cleanup_dir(dir.clone())
+    Result.Ok((status, dump, resp_body))
 }
 
 /// initialize params (2024-11-05 handshake).
@@ -297,9 +652,17 @@ priv fn mcp_client.merged_env(extra: Vec<(str, str)>) -> Vec<str> needs { std.sy
 }
 
 /// Closes one session: aborts the process group and reaps the
-/// child. Safe on dead/never-started sessions.
-pub fn mcp_client.close(move s: mcp_client.Session) needs { std.sys.Process } {
-    let mcp_client.Session { child, server_name: _sn, tools: _t, next_id: _id, dead: _d, buf: _buf, tools_truncated: _tr } = move s
+/// child (stdio), or sends a best-effort DELETE to terminate
+/// the HTTP session (result ignored). Safe on
+/// dead/never-started sessions.
+pub fn mcp_client.close(move s: mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let http_mode: bool = s.mode_http
+    let http_url: str = s.base_url.clone()
+    let http_sid: str = s.session_id.clone()
+    let mcp_client.Session { child, server_name: _sn, tools: _t, next_id: _id, dead: _d, buf: _buf, tools_truncated: _tr, mode_http: _hm, base_url: _bu, session_id: _sid } = move s
+    if http_mode && http_url.len() > 0u64 {
+        let _r: Result<(u64, str, str), str> = mcp_client.http_do(http_url.clone(), "DELETE".clone(), http_sid.clone(), "".clone(), 5000u64)
+    }
     match move child {
         .Some(c) => std.sys.IoChild.abort(move c),
         .None => (),
@@ -307,19 +670,19 @@ pub fn mcp_client.close(move s: mcp_client.Session) needs { std.sys.Process } {
 }
 
 /// Closes a whole turn registry exactly once.
-pub fn mcp_client.close_all(move reg: Vec<mcp_client.Session>) needs { std.sys.Process } {
+pub fn mcp_client.close_all(move reg: Vec<mcp_client.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     for s in move reg {
         mcp_client.close(move s)
     }
 }
 
-/// Sends one request on `session` and awaits its response line,
+/// Sends one request on a stdio `session` and awaits its response line,
 /// skipping notifications and stale-id responses. Returns the
 /// `result` JSON text. On timeout/infra failure the session is
 /// marked dead (child aborted, consumed). Internal: the child
 /// is borrowed through replace-out/replace-in so `buf` can be
 /// fed in place.
-priv fn mcp_client.request(
+priv fn mcp_client.request_stdio(
     move session: mcp_client.Session,
     method: str,
     params_json: str,
@@ -476,6 +839,149 @@ priv fn mcp_client.request(
     }
 }
 
+/// Extracts the `result` JSON text from one matched JSON-RPC
+/// response payload (error field named, neither field named).
+priv fn mcp_client.response_result(server_name: str, method: str, payload: str) -> Result<str, str> {
+    let parsed: std.json.Value = try {
+        std.json.decode<std.json.Value>(payload.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: MCP server '${server_name}' sent malformed JSON"),
+    }
+    match mcp_client.jget(parsed.clone(), "error") {
+        .Some(ev) => {
+            let msg: str = mcp_client.jstr(ev.clone(), "message")
+            if msg.len() > 0u64 {
+                return Result.Err("Error: MCP server '${server_name}' ${method} failed: ${msg}")
+            }
+            return Result.Err("Error: MCP server '${server_name}' ${method} failed: ${ev.encode()}")
+        },
+        .None => (),
+    }
+    match mcp_client.jget(parsed.clone(), "result") {
+        .Some(rv) => Result.Ok(rv.encode()),
+        .None => Result.Err("Error: MCP server '${server_name}' ${method} response has neither result nor error"),
+    }
+}
+
+/// One Streamable HTTP request: POSTs the JSON-RPC body to the
+/// endpoint URL as-is, captures any Mcp-Session-Id response
+/// header, and matches the response (JSON or SSE) by id. Infra
+/// and HTTP failures mark the session dead; a JSON-RPC error or
+/// an unmatched response leaves it alive (mirrors stdio).
+priv fn mcp_client.request_http(
+    move session: mcp_client.Session,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> (Result<str, str>, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if session.dead {
+        return (Result.Err("Error: MCP server '${session.server_name}' session is dead"), session)
+    }
+    let req_id: u64 = session.next_id
+    session.next_id = req_id + 1u64
+    let body: str = mcp_client.request_line(req_id, method.clone(), params_json.clone())
+    let answer: Result<str, str> = match mcp_client.http_do(session.base_url.clone(), "POST".clone(), session.session_id.clone(), body.clone(), timeout_ms) {
+        .Err(message) => {
+            session.dead = true
+            Result.Err("Error: MCP server '${session.server_name}' ${method} failed: ${message}")
+        },
+        .Ok((status, dump, resp_body)) => {
+            let sid: str = mcp_client.parse_session_id(dump.clone())
+            if sid.len() > 0u64 {
+                session.session_id = sid.clone()
+            }
+            if status < 200u64 || status >= 300u64 {
+                session.dead = true
+                let detail: str = resp_body.trim().clone()
+                if detail.len() > 0u64 {
+                    Result.Err("Error: MCP server '${session.server_name}' ${method} failed with HTTP ${status}: ${detail}")
+                } else {
+                    Result.Err("Error: MCP server '${session.server_name}' ${method} failed with HTTP ${status}")
+                }
+            } else {
+                match mcp_client.response_for_id(resp_body.clone(), req_id) {
+                    .Some(payload) => mcp_client.response_result(session.server_name.clone(), method.clone(), payload.clone()),
+                    .None => Result.Err("Error: MCP server '${session.server_name}' ${method} response has no result for id ${req_id}"),
+                }
+            }
+        },
+    }
+    (answer, session)
+}
+
+/// HTTP notifications/initialized POST (may answer 202 empty).
+/// Captures Mcp-Session-Id like a request.
+priv fn mcp_client.notify_http(
+    move session: mcp_client.Session,
+    method: str,
+) -> (Result<(), str>, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let body: str = mcp_client.notification_line(method.clone())
+    let answer: Result<(), str> = match mcp_client.http_do(session.base_url.clone(), "POST".clone(), session.session_id.clone(), body.clone(), mcp_client.DISCOVERY_TIMEOUT_MS) {
+        .Err(message) => Result.Err("Error: MCP server '${session.server_name}' ${method} failed: ${message}"),
+        .Ok((status, dump, resp_body)) => {
+            let sid: str = mcp_client.parse_session_id(dump.clone())
+            if sid.len() > 0u64 {
+                session.session_id = sid.clone()
+            }
+            if status >= 200u64 && status < 300u64 {
+                Result.Ok(())
+            } else {
+                let detail: str = resp_body.trim().clone()
+                if detail.len() > 0u64 {
+                    Result.Err("Error: MCP server '${session.server_name}' ${method} failed with HTTP ${status}: ${detail}")
+                } else {
+                    Result.Err("Error: MCP server '${session.server_name}' ${method} failed with HTTP ${status}")
+                }
+            }
+        },
+    }
+    (answer, session)
+}
+
+/// Transport dispatch behind one request surface: HTTP
+/// sessions go to request_http, stdio sessions to
+/// request_stdio.
+priv fn mcp_client.request(
+    move session: mcp_client.Session,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> (Result<str, str>, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if session.mode_http {
+        mcp_client.request_http(move session, method.clone(), params_json.clone(), timeout_ms)
+    } else {
+        mcp_client.request_stdio(move session, method.clone(), params_json.clone(), timeout_ms)
+    }
+}
+
+/// tools/list tail shared by both transports: parses, caps at
+/// MAX_TOOLS_PER_SERVER, closes + errors on a malformed list.
+priv fn mcp_client.finish_discovery(
+    move session: mcp_client.Session,
+    server_name: str,
+    result_text: str,
+) -> Result<mcp_client.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match mcp_client.parse_tools_list(result_text.clone()) {
+        .Err(message) => {
+            mcp_client.close(move session)
+            Result.Err("Error: MCP server '${server_name}': ${message}")
+        },
+        .Ok(all_tools) => {
+            let truncated: bool = all_tools.len() > mcp_client.MAX_TOOLS_PER_SERVER
+            let kept: Vec<mcp_client.ToolDef> = Vec.new()
+            for i in 0u64..all_tools.len() {
+                if i >= mcp_client.MAX_TOOLS_PER_SERVER {
+                    break
+                }
+                kept.push(all_tools.get_cloned(i) ?? mcp_client.ToolDef {})
+            }
+            session.tools = kept.clone()
+            session.tools_truncated = truncated
+            Result.Ok(session)
+        },
+    }
+}
+
 /// Spawns one stdio MCP server and runs the v1 handshake:
 /// initialize (10s), notifications/initialized, tools/list (10s,
 /// capped at MAX_TOOLS_PER_SERVER). `argv[0]` is the program;
@@ -516,6 +1022,9 @@ pub fn mcp_client.start_server(
         dead: false,
         buf: std.bytes.Bytes.new(),
         tools_truncated: false,
+        mode_http: false,
+        base_url: "".clone(),
+        session_id: "".clone(),
     }
     let (init_r, s2): (Result<str, str>, mcp_client.Session) = mcp_client.request(move session, "initialize", mcp_client.initialize_params(), mcp_client.DISCOVERY_TIMEOUT_MS)
     match init_r {
@@ -589,6 +1098,58 @@ pub fn mcp_client.start_server(
     }
 }
 
+/// Connects one Streamable HTTP MCP server and runs the same
+/// handshake: initialize (10s, captures Mcp-Session-Id),
+/// notifications/initialized, tools/list (10s, capped). The
+/// endpoint `url` is used as-is (settings already validated
+/// its shape; re-checked here as defense in depth). On any
+/// failure the session is closed (best-effort DELETE) and Err
+/// names the server and the step.
+pub fn mcp_client.start_server_http(
+    server_name: str,
+    url: str,
+) -> Result<mcp_client.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !settings.mcp_url_ok(url.clone()) {
+        return Result.Err("Error: MCP server '${server_name}' has an invalid http url")
+    }
+    let session: mcp_client.Session = mcp_client.Session {
+        child: Option.None,
+        server_name: server_name.clone(),
+        tools: Vec.new(),
+        next_id: 1u64,
+        dead: false,
+        buf: std.bytes.Bytes.new(),
+        tools_truncated: false,
+        mode_http: true,
+        base_url: url.clone(),
+        session_id: "".clone(),
+    }
+    let (init_r, s2): (Result<str, str>, mcp_client.Session) = mcp_client.request(move session, "initialize", mcp_client.initialize_params(), mcp_client.DISCOVERY_TIMEOUT_MS)
+    match init_r {
+        .Err(message) => {
+            mcp_client.close(move s2)
+            return Result.Err(message.clone())
+        },
+        .Ok(_) => (),
+    }
+    let (notif_r, s3): (Result<(), str>, mcp_client.Session) = mcp_client.notify_http(move s2, "notifications/initialized")
+    match notif_r {
+        .Err(message) => {
+            mcp_client.close(move s3)
+            return Result.Err(message.clone())
+        },
+        .Ok(_) => (),
+    }
+    let (list_r, s4): (Result<str, str>, mcp_client.Session) = mcp_client.request(move s3, "tools/list", "{}".clone(), mcp_client.DISCOVERY_TIMEOUT_MS)
+    match list_r {
+        .Err(message) => {
+            mcp_client.close(move s4)
+            Result.Err(message.clone())
+        },
+        .Ok(result_text) => mcp_client.finish_discovery(move s4, server_name.clone(), result_text.clone()),
+    }
+}
+
 /// Calls one tool on a live session and returns the rendered
 /// outcome plus the replacement session. `arguments_json` is
 /// embedded verbatim as the tools/call `arguments` (empty means
@@ -599,7 +1160,7 @@ pub fn mcp_client.call_tool(
     tool_name: str,
     arguments_json: str,
     timeout_ms: u64,
-) -> (tools.Outcome, mcp_client.Session) needs { std.sys.Process, std.sys.Clock } {
+) -> (tools.Outcome, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let args_eff: str = if arguments_json.trim().len() == 0u64 { "{}".clone() } else { arguments_json.clone() }
     let valid: bool = try {
         let _v: std.json.Value = std.json.decode<std.json.Value>(args_eff.clone())?
@@ -635,11 +1196,14 @@ priv fn mcp_client.take_at(mut reg: Vec<mcp_client.Session>, idx: u64) -> mcp_cl
         dead: true,
         buf: std.bytes.Bytes.new(),
         tools_truncated: false,
+        mode_http: false,
+        base_url: "".clone(),
+        session_id: "".clone(),
     }
     std.mem.replace(mut reg[idx], move placeholder)
 }
 
-priv fn mcp_client.put_back(mut reg: Vec<mcp_client.Session>, idx: u64, move s: mcp_client.Session) needs { std.sys.Process } {
+priv fn mcp_client.put_back(mut reg: Vec<mcp_client.Session>, idx: u64, move s: mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let placeholder: mcp_client.Session = std.mem.replace(mut reg[idx], move s)
     mcp_client.close(move placeholder)
 }
@@ -667,7 +1231,7 @@ pub fn mcp_client.call_by_wire(
     move reg: Vec<mcp_client.Session>,
     wire_name: str,
     arguments_json: str,
-) -> (tools.Outcome, Vec<mcp_client.Session>) needs { std.sys.Process, std.sys.Clock } {
+) -> (tools.Outcome, Vec<mcp_client.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if reg.len() == 0u64 {
         return (mcp_client.err_outcome("Error: MCP not available in this entrypoint: tool '${wire_name}' has no MCP registry (no MCP servers are connected here)"), reg)
     }
@@ -741,11 +1305,12 @@ pub fn mcp_client.build_specs(mut reg: Vec<mcp_client.Session>) -> (Vec<wire.Too
     (specs, notes)
 }
 
-/// Discovers every configured server for one turn: spawn +
-/// initialize + tools/list per server (10s each). A failing
-/// server is skipped with a note; the rest still connect.
-/// Caps at 16 servers (settings already enforces this at parse;
-/// the cap here is defense in depth).
+/// Discovers every configured server for one turn: spawn (stdio
+/// entries) or HTTP connect (url entries) + initialize +
+/// tools/list per server (10s each). A failing server is skipped
+/// with a note; the rest still connect. Caps at 16 servers
+/// (settings already enforces this at parse; the cap here is
+/// defense in depth).
 pub fn mcp_client.discover(
     servers: Vec<settings.McpServer>,
     cwd: str,
@@ -764,9 +1329,16 @@ pub fn mcp_client.discover(
             notes.push("MCP server entry ${i} has no name; skipped")
             continue
         }
-        match mcp_client.start_server(entry.name.clone(), entry.command.clone(), entry.env.clone(), cwd.clone()) {
-            .Ok(sess) => reg.push(sess),
-            .Err(message) => notes.push("MCP server ${entry.name} unavailable: ${message}"),
+        if entry.url.len() > 0u64 {
+            match mcp_client.start_server_http(entry.name.clone(), entry.url.clone()) {
+                .Ok(sess) => reg.push(sess),
+                .Err(message) => notes.push("MCP server ${entry.name} unavailable: ${message}"),
+            }
+        } else {
+            match mcp_client.start_server(entry.name.clone(), entry.command.clone(), entry.env.clone(), cwd.clone()) {
+                .Ok(sess) => reg.push(sess),
+                .Err(message) => notes.push("MCP server ${entry.name} unavailable: ${message}"),
+            }
         }
     }
     (reg, notes)
@@ -831,6 +1403,9 @@ test "mcp sanitize, wire names, spec building and collisions" {
         dead: true,
         buf: std.bytes.Bytes.new(),
         tools_truncated: false,
+        mode_http: false,
+        base_url: "".clone(),
+        session_id: "".clone(),
     })
     let (specs, notes): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut reg)
     assert specs.len() == 1u64
@@ -838,14 +1413,14 @@ test "mcp sanitize, wire names, spec building and collisions" {
     assert specs.get_cloned(0u64).map({ move s => s.description }) == Option.Some { value: "[mcp:srv] first".clone() }
     assert notes.len() == 1u64
     assert notes.get_cloned(0u64).map({ move n => n.contains("collides") }) == Option.Some { value: true }
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let (o_empty, reg2): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(Vec.new(), "mcp_x_y", "{}")
         assert o_empty.is_error
         assert o_empty.text.contains("MCP not available in this entrypoint")
         assert reg2.len() == 0u64
         mcp_client.close_all(move reg2)
     }
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         mcp_client.close_all(move reg)
     }
 }
@@ -907,5 +1482,160 @@ test "mcp client talks to a fake stdio server end to end" {
         assert notes_bad.len() == 1u64
         assert notes_bad.get_cloned(0u64).map({ move n => n.contains("MCP server ghost unavailable") }) == Option.Some { value: true }
         mcp_client.close_all(move reg_bad)
+    }
+}
+
+test "mcp http SSE extraction, response matching, session header and curl shapes" {
+    let stream: str = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[]}}\n\n"
+    let payloads: Vec<str> = mcp_client.sse_data_payloads(stream.clone())
+    assert payloads.len() == 3u64
+    let hit: str = match mcp_client.response_for_id(stream.clone(), 3u64) {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    assert hit.contains("\"tools\"")
+    let miss: bool = match mcp_client.response_for_id(stream.clone(), 4u64) {
+        .Some(_) => false,
+        .None => true,
+    }
+    assert miss
+    // Bare JSON body matches directly; multi-line data joins per SSE.
+    assert mcp_client.response_for_id("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}", 7u64).map({ move s => s.contains("\"id\":7") }) == Option.Some { value: true }
+    let joined: Vec<str> = mcp_client.sse_data_payloads(": ping\ndata: {\"a\":\ndata: 1}\r\n\r\n")
+    assert joined.len() == 1u64
+    assert joined.get_cloned(0u64) == Option.Some { value: "{\"a\":\n1}".clone() }
+    let dump: str = "HTTP/1.1 200 OK\r\nmcp-session-id: first\r\nContent-Type: application/json\r\nMCP-SESSION-ID: second-2 \r\n\r\n"
+    assert mcp_client.parse_session_id(dump.clone()) == "second-2"
+    assert mcp_client.parse_session_id("HTTP/1.1 200 OK\n\n") == ""
+    assert mcp_client.config_value_clean("abc-123_X.y")
+    assert !mcp_client.config_value_clean("a b")
+    assert !mcp_client.config_value_clean("a\"b")
+    let cfg: str = mcp_client.build_http_curl_config("http://127.0.0.1:9/mcp", "POST", "sid-1", "/tmp/x/body.json")
+    assert cfg.contains("url = \"http://127.0.0.1:9/mcp\"")
+    assert cfg.contains("header = \"Accept: application/json, text/event-stream\"")
+    assert cfg.contains("header = \"Mcp-Session-Id: sid-1\"")
+    assert cfg.contains("data-binary = \"@/tmp/x/body.json\"")
+    let cfg_del: str = mcp_client.build_http_curl_config("http://127.0.0.1:9/mcp", "DELETE", "", "/tmp/x/body.json")
+    assert cfg_del.contains("request = \"DELETE\"")
+    assert !cfg_del.contains("data-binary")
+    assert !cfg_del.contains("Mcp-Session-Id:")
+    let argv: Vec<str> = mcp_client.http_curl_argv("/tmp/c.conf", "/tmp/h.dump", 10000u64)
+    assert argv.get_cloned(0u64) == Option.Some { value: "curl".clone() }
+    assert argv.get_cloned(1u64) == Option.Some { value: "-q".clone() }
+    assert argv.get_cloned(3u64) == Option.Some { value: "--max-time".clone() }
+    assert argv.get_cloned(4u64) == Option.Some { value: "10".clone() }
+    assert argv.contains("-K")
+    assert argv.contains("-D")
+    let argv_def: Vec<str> = mcp_client.http_curl_argv("/tmp/c.conf", "/tmp/h.dump", 0u64)
+    assert argv_def.get_cloned(4u64) == Option.Some { value: "30".clone() }
+}
+
+test "mcp http talks to a fake streamable server end to end" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-mcp-http-fake")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        // Unreachable HTTP entry: discovery is a named note.
+        let dead_servers: Vec<settings.McpServer> = [settings.McpServer { name: "dead".clone(), command: Vec.new(), url: "http://127.0.0.1:1/mcp".clone(), env: Vec.new() }]
+        let (reg_dead, notes_dead): (Vec<mcp_client.Session>, Vec<str>) = mcp_client.discover(dead_servers.clone(), td.path())
+        assert reg_dead.len() == 0u64
+        assert notes_dead.len() == 1u64
+        assert notes_dead.get_cloned(0u64).map({ move n => n.contains("MCP server dead unavailable") }) == Option.Some { value: true }
+        mcp_client.close_all(move reg_dead)
+        let script_path: str = std.path.join(td.path(), "fake_mcp_http.py")
+        let ready_path: str = std.path.join(td.path(), "ready.txt")
+        let script: str = ""
+        script.push("import sys, json\n")
+        script.push("from http.server import BaseHTTPRequestHandler, HTTPServer\n")
+        script.push("ready = sys.argv[1]\n")
+        script.push("class H(BaseHTTPRequestHandler):\n")
+        script.push("    def log_message(self, *a):\n        pass\n")
+        script.push("    def _send(self, code, body, ctype, sid=None):\n")
+        script.push("        b = body.encode()\n")
+        script.push("        self.send_response(code)\n")
+        script.push("        self.send_header('Content-Type', ctype)\n")
+        script.push("        self.send_header('Content-Length', str(len(b)))\n")
+        script.push("        if sid:\n            self.send_header('Mcp-Session-Id', sid)\n")
+        script.push("        self.end_headers()\n")
+        script.push("        self.wfile.write(b)\n")
+        script.push("    def do_DELETE(self):\n")
+        script.push("        self._send(200, '', 'application/json')\n")
+        script.push("    def do_POST(self):\n")
+        script.push("        n = int(self.headers.get('Content-Length', '0'))\n")
+        script.push("        req = json.loads(self.rfile.read(n).decode() or '{}')\n")
+        script.push("        method = req.get('method')\n")
+        script.push("        rid = req.get('id')\n")
+        script.push("        sid = 'fake-session-123'\n")
+        script.push("        if rid is None:\n            self._send(202, '', 'application/json', sid)\n            return\n")
+        script.push("        if method != 'initialize' and self.headers.get('Mcp-Session-Id') != sid:\n            self._send(400, 'missing session', 'application/json')\n            return\n")
+        script.push("        if method == 'initialize':\n")
+        script.push("            result = {'protocolVersion': '2024-11-05', 'capabilities': {}, 'serverInfo': {'name': 'fake-http', 'version': '1'}}\n")
+        script.push("            self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}), 'application/json', sid)\n            return\n")
+        script.push("        if method == 'tools/list':\n")
+        script.push("            result = {'tools': [{'name': 'echo', 'description': 'Echo text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}}}]}\n")
+        script.push("            notif = json.dumps({'jsonrpc': '2.0', 'method': 'notifications/progress', 'params': {}})\n")
+        script.push("            resp = json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result})\n")
+        script.push("            body = 'event: message\\ndata: ' + notif + '\\n\\ndata: ' + resp + '\\n\\n'\n")
+        script.push("            self._send(200, body, 'text/event-stream', sid)\n            return\n")
+        script.push("        if method == 'tools/call':\n")
+        script.push("            args = req['params']['arguments']\n")
+        script.push("            result = {'content': [{'type': 'text', 'text': args.get('text', '')}]}\n")
+        script.push("            self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}), 'application/json', sid)\n            return\n")
+        script.push("        self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown method'}}), 'application/json', sid)\n")
+        script.push("srv = HTTPServer(('127.0.0.1', 0), H)\n")
+        script.push("f = open(ready, 'w')\n")
+        script.push("f.write(str(srv.server_address[1]))\n")
+        script.push("f.close()\n")
+        script.push("srv.serve_forever()\n")
+        std.sys.write_text(script_path.clone(), script.clone())?
+        let py: str = match std.sys.which("python3", std.sys.WhichMode.AllowScripts) {
+            .Some(p) => p,
+            .None => "python3".clone(),
+        }
+        let cmd: std.sys.Command = std.sys.command(py.clone())
+        std.sys.arg(mut cmd, script_path.clone())
+        std.sys.arg(mut cmd, ready_path.clone())
+        let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+            .Ok(c0) => c0,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let tries: u64 = 0u64
+        while tries < 100u64 {
+            let ready_now: bool = try {
+                let e: bool = std.sys.Fs.exists(ready_path.clone())?
+                e
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ready_now {
+                break
+            }
+            tries = tries + 1u64
+            std.sys.Clock.sleep(std.time.nanos(50000000u64))
+        }
+        let port: str = try {
+            std.sys.Fs.read_text(ready_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => "".clone(),
+            std.Malformed { .. } => "".clone(),
+        }
+        let port_t: str = port.trim().clone()
+        assert port_t.len() > 0u64
+        let url: str = "http://127.0.0.1:${port_t}/mcp"
+        let servers: Vec<settings.McpServer> = [settings.McpServer { name: "fakehttp".clone(), command: Vec.new(), url: url.clone(), env: Vec.new() }]
+        let (reg, notes): (Vec<mcp_client.Session>, Vec<str>) = mcp_client.discover(servers.clone(), td.path())
+        assert reg.len() == 1u64
+        assert notes.len() == 0u64
+        assert reg[0u64].mode_http
+        assert reg[0u64].session_id == "fake-session-123"
+        assert reg[0u64].tools.len() == 1u64
+        let (o1, reg2): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg, "mcp_fakehttp_echo", "{\"text\":\"hello http\"}")
+        assert !o1.is_error
+        assert o1.text == "hello http"
+        // close_all sends the best-effort DELETE, then kill the fake.
+        mcp_client.close_all(move reg2)
+        std.sys.IoChild.abort(move child)
     }
 }

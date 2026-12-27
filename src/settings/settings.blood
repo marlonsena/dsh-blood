@@ -25,11 +25,15 @@
 /// layers; everything else is per-field. No secret values ever
 /// enter this struct: the credentials map holds env var NAMES only.
 ///
-/// `mcp_servers` (MCP client v1, stdio only): an array of
-/// {name, command (argv array of strings) OR url, env? (str->str
-/// map)}. A non-empty `url` is a named InvalidValue at parse time
-/// (v1 is stdio-only; url is kept as a validated placeholder
-/// shape). Entries are validated fail-loud at parse: duplicate
+/// `mcp_servers` (MCP client: stdio or Streamable HTTP): an array
+/// of {name, command (argv array of strings) OR url, env?
+/// (str->str map)}. A non-empty `url` selects the HTTP transport
+/// (single endpoint URL used as-is); `command` is then optional
+/// and must be absent (an entry with both is a named
+/// InvalidValue). A non-empty url must pass mcp_url_ok (http/https,
+/// no userinfo or junk in the authority; any host, since MCP
+/// servers live in the trusted USER layer). Entries are validated
+/// fail-loud at parse: duplicate
 /// names, missing command, empty argv, empty argv[0], unknown inner
 /// keys. MCP servers are CODE EXECUTION like hooks, so the same
 /// TRUST RULE below applies: only the user layer's list is ever
@@ -112,9 +116,9 @@ pub struct settings.Settings {
 /// One MCP server entry from `mcp_servers`: a server `name`, the
 /// stdio `command` argv (argv[0] is the program), an optional
 /// `env` map (ordered (key, value) pairs merged over the scrubbed
-/// child env at spawn), and `url` (http transport placeholder:
-/// v1 rejects any non-empty url at parse time, so resolved
-/// entries always carry url == "").
+/// child env at spawn; HTTP entries ignore `env` in v1), and `url`
+/// (Streamable HTTP endpoint when non-empty; `command` is empty
+/// then). Exactly one transport per entry.
 pub struct settings.McpServer {
     pub name: str = "",
     pub command: Vec<str> = Vec.new(),
@@ -123,6 +127,116 @@ pub struct settings.McpServer {
 }
 
 pub const settings.MAX_MCP_SERVERS: u64 = 16u64;
+
+/// True when `url` is a usable MCP HTTP endpoint: http/https
+/// scheme, non-empty well-formed authority (bracket IPv6 host
+/// allowed, optional numeric port), and no userinfo ('@'), '%',
+/// '\', '#', '"' or control/space bytes anywhere. Mirrors the
+/// web host parsing pattern (tools/web.blood `host_of`) but any
+/// host is accepted: the operator configures this in the trusted
+/// USER layer, unlike web_fetch targets. Pure.
+pub fn settings.mcp_url_ok(url: str) -> bool {
+    if url.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 92u8 || b == 35u8 {
+            return false
+        }
+    }
+    let lower: str = url.clone()
+    for i in 0u64..lower.len() {
+        let b: u8 = lower.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            lower.push_byte(b + 32u8)
+        } else {
+            lower.push_byte(b)
+        }
+    }
+    let has_http: bool = lower.starts_with("http://")
+    let has_https: bool = lower.starts_with("https://")
+    if !has_http && !has_https {
+        return false
+    }
+    let rest_off: u64 = if has_https { 8u64 } else { 7u64 }
+    let rest: str = url[rest_off..url.len()].clone()
+    let auth_end: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 63u8 {
+            auth_end = i
+            break
+        }
+    }
+    let auth: str = rest[0u64..auth_end].clone()
+    if auth.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b == 64u8 || b == 37u8 || b == 92u8 {
+            return false
+        }
+        if b == 91u8 && i != 0u64 {
+            return false
+        }
+        if b == 93u8 && i == 0u64 {
+            return false
+        }
+    }
+    if auth.starts_with("[") {
+        let close_at: u64 = auth.len()
+        for i in 1u64..auth.len() {
+            if auth.byte(i) == 93u8 {
+                close_at = i
+                break
+            }
+        }
+        if close_at >= auth.len() || close_at <= 1u64 {
+            return false
+        }
+        if close_at + 1u64 < auth.len() {
+            if auth.byte(close_at + 1u64) != 58u8 || close_at + 2u64 >= auth.len() {
+                return false
+            }
+            for j in close_at + 2u64..auth.len() {
+                let b: u8 = auth.byte(j)
+                if b < 48u8 || b > 57u8 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    let host_end: u64 = auth.len()
+    for i in 0u64..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b == 58u8 {
+            host_end = i
+            break
+        }
+        let host_ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8
+        if !host_ok {
+            return false
+        }
+    }
+    if host_end == 0u64 {
+        return false
+    }
+    if host_end < auth.len() {
+        if host_end + 1u64 >= auth.len() {
+            return false
+        }
+        for j in host_end + 1u64..auth.len() {
+            let b: u8 = auth.byte(j)
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+        }
+    }
+    true
+}
 
 /// One named preset: a subset of the scalar fields. Fields left as
 /// None keep whatever the base settings already resolved.
@@ -447,13 +561,15 @@ priv fn settings.parse_hook_entry(idx: u64, move v: std.json.Value, path: str) -
 
 
 /// One mcp_servers entry: an object with exactly the keys name,
-/// command, url, env. `name` is a required non-empty string;
-/// `command` is a required argv array of strings (non-empty,
-/// argv[0] non-empty) OR `url` a placeholder string: v1 is
-/// stdio-only, so a non-empty url is a named InvalidValue at load
-/// (and setting both command and a non-empty url is likewise
-/// invalid). `env` absent/null means no extra variables; when
-/// present it must be a string->string object with non-empty keys.
+/// command, url, env. `name` is a required non-empty string.
+/// Exactly one transport: stdio (`command` argv array of strings,
+/// non-empty, argv[0] non-empty) or HTTP (`url` passing
+/// mcp_url_ok, Streamable HTTP endpoint used as-is). `command` is
+/// required only when `url` is empty/absent; setting both a
+/// command and a non-empty url is a named InvalidValue. `env`
+/// absent/null means no extra variables; when present it must be
+/// a string->string object with non-empty keys (stdio entries
+/// only; HTTP entries parse it but ignore it in v1).
 priv fn settings.parse_mcp_server_entry(idx: u64, move v: std.json.Value, path: str) -> settings.McpServer fails { settings.SettingsError } {
     let label: str = "mcp_servers[${idx}]"
     let obj: std.json.Value = settings.require_object(move v, label.clone(), path.clone())?
@@ -483,12 +599,21 @@ priv fn settings.parse_mcp_server_entry(idx: u64, move v: std.json.Value, path: 
         .None => "".clone(),
     }
     if url.len() > 0u64 {
-        fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.url", value: "url transports are not supported in MCP v1 (stdio only)".clone() }
+        if !settings.mcp_url_ok(url.clone()) {
+            fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.url", value: url.clone() }
+        }
     }
     let command: Vec<str> = Vec.new()
     match settings.aget(obj.clone(), "command") {
-        .None | .Some(.Null) => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.command" },
+        .None | .Some(.Null) => {
+            if url.len() == 0u64 {
+                fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.command" }
+            }
+        },
         .Some(cv) => {
+            if url.len() > 0u64 {
+                fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.command", value: "both command and url are set; exactly one MCP transport per entry".clone() }
+            }
             match cv.clone() {
                 .List { items } => {
                     if items.len() == 0u64 {
@@ -1484,11 +1609,37 @@ test "mcp_servers invalid shapes fail loud naming file and field" {
         false
     } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command[0]", _ => false }
     assert empty_argv0
-    let url_entry: bool = try {
-        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"url\":\"http://127.0.0.1:9\"}]}", "f.json")?
+    // URL entries are valid now (HTTP transport): loopback and
+    // public hosts both pass (trusted USER layer), command then
+    // optional and stored empty.
+    let url_layer: settings.Layer = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"url\":\"http://127.0.0.1:9/mcp\"},{\"name\":\"b\",\"url\":\"https://mcp.example.com:8443/v1\"},{\"name\":\"c\",\"url\":\"http://[::1]:8080/mcp\"},{\"name\":\"d\",\"command\":[\"x\"],\"url\":\"\"}]}", "f.json")?
+    assert url_layer.mcp_servers.len() == 4u64
+    assert url_layer.mcp_servers.get_cloned(0u64).map({ move m => m.url }) == Option.Some { value: "http://127.0.0.1:9/mcp".clone() }
+    assert url_layer.mcp_servers.get_cloned(0u64).map({ move m => m.command.len() }) == Option.Some { value: 0u64 }
+    assert url_layer.mcp_servers.get_cloned(2u64).map({ move m => m.url }) == Option.Some { value: "http://[::1]:8080/mcp".clone() }
+    assert settings.mcp_url_ok("https://Example.COM/mcp")
+    assert settings.mcp_url_ok("http://localhost:3000")
+    assert !settings.mcp_url_ok("ftp://example.com/mcp")
+    assert !settings.mcp_url_ok("http://user:pass@example.com/mcp")
+    assert !settings.mcp_url_ok("http://user@example.com")
+    assert !settings.mcp_url_ok("https://exa mple.com")
+    assert !settings.mcp_url_ok("https://example.com:abc/mcp")
+    assert !settings.mcp_url_ok("https://example.com:/mcp")
+    assert !settings.mcp_url_ok("https://[::1/mcp")
+    assert !settings.mcp_url_ok("https://%65xample.com")
+    assert !settings.mcp_url_ok("https://example.com\\@evil")
+    assert !settings.mcp_url_ok("example.com/mcp")
+    assert !settings.mcp_url_ok("")
+    let bad_url: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"url\":\"ftp://example.com/mcp\"}]}", "f.json")?
         false
     } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].url", _ => false }
-    assert url_entry
+    assert bad_url
+    let both_url_cmd: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"],\"url\":\"http://127.0.0.1:9\"}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command", _ => false }
+    assert both_url_cmd
     let bad_argv_item: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\",7]}]}", "f.json")?
         false

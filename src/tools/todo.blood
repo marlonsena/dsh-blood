@@ -462,5 +462,5 @@ test "todo spec is appended after the original six specs" {
         names.push(spec.name.clone())
         names.push(",")
     }
-    assert names == "read,write,edit,bash,grep,glob,todo,enter_plan,propose_plan,exit_plan,web_fetch,web_search,skill,bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,"
+    assert names == "read,write,edit,bash,grep,glob,todo,enter_plan,propose_plan,exit_plan,web_fetch,web_search,skill,bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,session_search,session_export,"
 }
