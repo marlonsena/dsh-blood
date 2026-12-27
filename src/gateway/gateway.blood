@@ -1,0 +1,1435 @@
+/// Phase 5 Typert gateway v1 (docs/SPIKE-typert.md, minimal subset):
+/// raw-TCP HTTP/1.1 + WebSocket mux serving the official GUI bundle.
+/// pkg/http exists but its UpgradeDetach/Duplex reactor path needs
+/// Scheduler plumbing this package does not have; the spike sanctions
+/// this fallback (section 4/6), so WS framing and the accept-key
+/// derivation are implemented here over std.sys.Net + std.crypto.sha1
+/// + std.enc.base64, all exercised by the pure tests below.
+///
+/// Concurrency limitation (v1, honest): the accept loop is
+/// single-threaded. HTTP connections are served one at a time and a
+/// WebSocket mux connection is served until it closes, so a parked
+/// mux socket starves unary calls and `session/prompt` (which runs
+/// the agent loop synchronously) blocks the whole gateway. The
+/// follow-up is a nonblocking poll multiplexer or std.tasks forks;
+/// neither fits the current caps without more plumbing work.
+///
+/// Approval limitation (v1, CTO-accepted): gateway prompts run with
+/// `agent.reject_all_policy`, never `agent.client_policy`, because
+/// the client policy consults stdio, which does not exist here.
+/// Tool calls needing approval are denied with the named reason
+/// until the `$events` waterfall is wired (spike section 3).
+/// Auth: when DSH_BLOOD_GUI_TOKEN is set, /api/* unary calls need
+/// `Authorization: Bearer <token>` and the mux upgrade needs the
+/// same header (browsers cannot set it on WS, so `?token=` on the
+/// upgrade URL is also accepted). Unset means localhost trust only:
+/// the ready line says so and nothing here is LAN-safe. Compare is
+/// plain string equality in v1 (constant-time compare noted TODO).
+namespace gateway
+
+pub struct gateway.Config {
+    pub host: str = "127.0.0.1",
+    pub port: u64 = 3080u64,
+    pub gui_dir: str = "",
+    pub session_root: str = "",
+    pub token: str = "",
+    pub model: str = "deepseek-v4-flash",
+    pub base_url: str = "https://api.deepseek.com",
+    pub api_key: str = "",
+    pub cwd: str = "",
+}
+
+pub struct gateway.SessionInfo {
+    pub session_id: str = "",
+    pub cwd: str = "",
+    pub created_at: u64 = 0u64,
+    pub updated_at: u64 = 0u64,
+    pub last_seq: u64 = 0u64,
+    pub blank: bool = true,
+    pub title: str = "",
+    pub path: str = "",
+}
+
+pub struct gateway.HttpHead {
+    pub method: str = "",
+    pub path: str = "",
+    pub query: str = "",
+    pub content_length: u64 = 0u64,
+    pub authorization: str = "",
+    pub ws_key: str = "",
+    pub upgrade_ws: bool = false,
+}
+
+pub struct gateway.WsMessage {
+    pub opcode: u8 = 0u8,
+    pub payload: str = "",
+}
+
+priv const gateway.WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+priv const gateway.GATEWAY_APPROVAL_REASON: str = "GUI approvals not wired in gateway v1";
+
+// ---------------------------------------------------------------- pure helpers
+
+/// RFC 6455 accept key: base64(SHA1(client_key || GUID)).
+pub fn gateway.ws_accept_key(client_key: str) -> str {
+    let key: str = client_key.trim()
+    if key.len() != 24u64 {
+        return ""
+    }
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    joined.push_str(key)
+    joined.push_str(gateway.WS_GUID)
+    let digest: [u8; 20] = std.crypto.sha1(joined.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// Encode one WS frame. Server frames pass mask=None; tests use a
+/// mask key to build client-shaped frames.
+pub fn gateway.ws_encode_frame(opcode: u8, payload: [u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x80u8 | opcode)
+    let mbit: u8 = match mask {
+        .Some(_) => 0x80u8,
+        .None => 0u8,
+    }
+    let n: u64 = payload.len
+    if n < 126u64 {
+        out.push_byte(mbit | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(mbit | 126u8)
+        out.push_byte((n >> 8u64).to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(mbit | 127u8)
+        let i: u64 = 0u64
+        while i < 8u64 {
+            out.push_byte((n >> (56u64 - i * 8u64)).to_u8())
+            i = i + 1u64
+        }
+    }
+    match mask {
+        .Some(k) => {
+            let j: u64 = 0u64
+            while j < 4u64 {
+                out.push_byte(k[j])
+                j = j + 1u64
+            }
+            let m: u64 = 0u64
+            while m < n {
+                out.push_byte(payload[m] ^ k[m & 3u64])
+                m = m + 1u64
+            }
+        },
+        .None => {
+            let m: u64 = 0u64
+            while m < n {
+                out.push_byte(payload[m])
+                m = m + 1u64
+            }
+        },
+    }
+    out.into_vec()
+}
+
+pub fn gateway.ws_encode_text(text: str) -> Vec<u8> {
+    gateway.ws_encode_frame(0x1u8, std.bytes.of_str(text), .None)
+}
+
+/// Decode every complete frame in `buf`. Returns (messages,
+/// consumed_bytes, malformed). Payloads are unmasked; incomplete
+/// trailing bytes stay unconsumed for the caller to keep.
+pub fn gateway.ws_decode_all(buf: [u8]) -> (Vec<gateway.WsMessage>, u64, bool) {
+    let msgs: Vec<gateway.WsMessage> = Vec.new()
+    let off: u64 = 0u64
+    while true {
+        let rem: u64 = buf.len - off
+        if rem < 2u64 {
+            break
+        }
+        let opcode: u8 = buf[off] & 0x0fu8
+        let masked: bool = (buf[off + 1u64] & 0x80u8) != 0u8
+        let plen: u64 = (buf[off + 1u64] & 0x7fu8).to_u64()
+        let hdr: u64 = 2u64
+        if plen == 126u64 {
+            if rem < 4u64 {
+                break
+            }
+            plen = ((buf[off + 2u64].to_u64()) << 8u64) | buf[off + 3u64].to_u64()
+            hdr = 4u64
+        } else if plen == 127u64 {
+            if rem < 10u64 {
+                break
+            }
+            plen = 0u64
+            let i: u64 = 0u64
+            while i < 8u64 {
+                plen = (plen << 8u64) | buf[off + 2u64 + i].to_u64()
+                i = i + 1u64
+            }
+            hdr = 10u64
+        }
+        let mask_at: u64 = off + hdr
+        let data_at: u64 = mask_at + (if masked { 4u64 } else { 0u64 })
+        if buf.len < data_at + plen {
+            break
+        }
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        let m: u64 = 0u64
+        while m < plen {
+            let b: u8 = buf[data_at + m]
+            if masked {
+                b = b ^ buf[mask_at + (m & 3u64)]
+            }
+            bytes.push_byte(b)
+            m = m + 1u64
+        }
+        msgs.push(gateway.WsMessage { opcode, payload: bytes.into_str_lossy() })
+        off = data_at + plen
+    }
+    (msgs, off, false)
+}
+
+/// Byte length (including the blank line) of the HTTP head in `buf`,
+/// or 0 when `\r\n\r\n` is not present yet.
+pub fn gateway.head_len(buf: [u8]) -> u64 {
+    if buf.len < 4u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return i + 4u64
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+priv fn gateway.lower_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn gateway.header_of(head: str, name: str) -> str {
+    let lower_name: str = gateway.lower_str(name.clone())
+    for line in head.lines() {
+        let colon: u64 = 0u64
+        let found: bool = false
+        let i: u64 = 0u64
+        while i < line.len {
+            if line.byte(i) == ':' {
+                colon = i
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if found {
+            let key: str = gateway.lower_str(line[0u64..colon].trim().clone())
+            if key == lower_name {
+                return line[colon + 1u64..line.len].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Parse the request line + the headers v1 needs. `head` includes
+/// the trailing blank line.
+pub fn gateway.parse_http_head(head: str) -> gateway.HttpHead {
+    let out: gateway.HttpHead = gateway.HttpHead {}
+    let lines: Vec<str> = head.lines()
+    if lines.len() == 0u64 {
+        return out
+    }
+    let parts: Vec<str> = (lines.get(0) ?? "").split(" ")
+    if parts.len() >= 2u64 {
+        out.method = parts.get(0) ?? ""
+        let target: str = parts.get(1) ?? ""
+        let q: u64 = 0u64
+        let has_q: bool = false
+        let i: u64 = 0u64
+        while i < target.len {
+            if target.byte(i) == '?' {
+                q = i
+                has_q = true
+                break
+            }
+            i = i + 1u64
+        }
+        if has_q {
+            out.path = target[0u64..q].clone()
+            out.query = target[q + 1u64..target.len].clone()
+        } else {
+            out.path = target.clone()
+        }
+    }
+    let cl: str = gateway.header_of(head.clone(), "content-length")
+    if cl.len() > 0u64 {
+        let parsed: u64 = 0u64
+        try {
+            parsed = std.num.parse_u64(cl)?
+        } catch {
+            std.Malformed { .. } => (),
+            std.Overflow { .. } => (),
+        }
+        out.content_length = parsed
+    }
+    out.authorization = gateway.header_of(head.clone(), "authorization")
+    out.ws_key = gateway.header_of(head.clone(), "sec-websocket-key")
+    let up: str = gateway.lower_str(gateway.header_of(head.clone(), "upgrade"))
+    out.upgrade_ws = up.contains("websocket")
+    out
+}
+
+pub fn gateway.content_type(path: str) -> str {
+    if path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".js") || path.ends_with(".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
+    } else if path.ends_with(".woff") {
+        "font/woff"
+    } else if path.ends_with(".json") {
+        "application/json"
+    } else if path.ends_with(".ico") {
+        "image/x-icon"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Resolve `url_path` under `gui_dir`, or "" when it escapes (any
+/// `..` segment or drive-shaped prefix). Pure confinement for v1:
+/// no symlink resolution, documented.
+pub fn gateway.confine(gui_dir: str, url_path: str) -> str {
+    let p: str = url_path.clone()
+    if p.contains("..") {
+        return ""
+    }
+    let rel: str = p.clone()
+    while rel.starts_with("/") {
+        rel = rel[1u64..rel.len].clone()
+    }
+    if rel.len() == 0u64 || rel == "/" {
+        rel = "index.html".clone()
+    }
+    if rel.contains("://") {
+        return ""
+    }
+    std.path.join(gui_dir.clone(), rel)
+}
+
+/// Boot injection: merge gateway keys into `window.__DSH_BOOT__`
+/// with a script placed right before `</head>` (appended at the end
+/// when the document has no head close). A pre-rendered sidecar
+/// manifest already present in the page wins on key conflicts,
+/// because the merge is `Object.assign(gateway, existing)`.
+pub fn gateway.boot_inject(html: str, boot_json: str) -> str {
+    let script: str = "<script>window.__DSH_BOOT__=Object.assign(${boot_json},window.__DSH_BOOT__||{});window.__DSH_BOOT_READY__=window.__DSH_BOOT_READY__||{promise:Promise.resolve()};</script>"
+    let idx: u64 = 0u64
+    let at: u64 = u64.MAX
+    let i: u64 = 0u64
+    while i + 7u64 <= html.len {
+        if html[i..i + 7u64] == "</head>" {
+            at = i
+            break
+        }
+        i = i + 1u64
+    }
+    idx = at
+    if idx == u64.MAX {
+        let out: str = html.clone()
+        out.push(script)
+        out
+    } else {
+        let out: str = html[0u64..idx].clone()
+        out.push(script)
+        out.push(html[idx..html.len].clone())
+        out
+    }
+}
+
+pub fn gateway.boot_json(token: str, port: u64) -> str {
+    let s: str = "{\"workspaceId\":\"default\",\"apiBase\":\"http://127.0.0.1:"
+    s.push_u64(port)
+    s.push("\",\"token\":")
+    s.push(gateway.json_string(token))
+    s.push("}")
+    s
+}
+
+pub fn gateway.json_string(s: str) -> str {
+    match try wire.json_string(s.clone()) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"".clone(),
+    }
+}
+
+pub fn gateway.ok_envelope(rpc_id: str, value_json: str) -> str {
+    let s: str = "{\"type\":\"server-response\",\"rpcId\":"
+    s.push(gateway.json_string(rpc_id.clone()))
+    s.push(",\"result\":{\"ok\":true,\"value\":")
+    s.push(value_json.clone())
+    s.push("}}")
+    s
+}
+
+pub fn gateway.err_envelope(rpc_id: str, code: str, message: str) -> str {
+    let s: str = "{\"type\":\"server-response\",\"rpcId\":"
+    s.push(gateway.json_string(rpc_id.clone()))
+    s.push(",\"result\":{\"ok\":false,\"error\":{\"code\":")
+    s.push(gateway.json_string(code.clone()))
+    s.push(",\"message\":")
+    s.push(gateway.json_string(message.clone()))
+    s.push(",\"details\":{}}}}")
+    s
+}
+
+/// Bearer check. Empty expected token means localhost trust (v1).
+pub fn gateway.token_ok(expected: str, authorization: str) -> bool {
+    if expected.len() == 0u64 {
+        return true
+    }
+    authorization.trim() == "Bearer ${expected}"
+}
+
+pub fn gateway.query_token(query: str) -> str {
+    for part in query.split("&") {
+        if part.starts_with("token=") {
+            return part[6u64..part.len].clone()
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------- json access
+
+priv fn gateway.vget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn gateway.vstr(v: std.json.Value, key: str) -> str {
+    match gateway.vget(v.clone(), key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn gateway.vu64(v: std.json.Value, key: str) -> (bool, u64) {
+    match gateway.vget(v.clone(), key) {
+        .Some(.Number { value }) => {
+            let parsed: u64 = 0u64
+            try {
+                parsed = std.num.parse_u64(value.text)?
+            } catch {
+                std.Malformed { .. } => return (false, 0u64),
+                std.Overflow { .. } => return (false, 0u64),
+            }
+            (true, parsed)
+        },
+        _ => (false, 0u64),
+    }
+}
+
+priv fn gateway.prompt_text(args: std.json.Value) -> str {
+    let text: str = ""
+    match gateway.vget(args.clone(), "content") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let block: std.json.Value = items.get(i).clone()
+                if gateway.vstr(block.clone(), "type") == "text" {
+                    if text.len() > 0u64 {
+                        text.push("\n")
+                    }
+                    text.push(gateway.vstr(block.clone(), "text"))
+                }
+            }
+        },
+        _ => (),
+    }
+    text
+}
+
+// ---------------------------------------------------------------- session store
+
+priv fn gateway.read_session_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    try {
+        out = session.read_lines(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => (),
+        std.Malformed { .. } => (),
+    }
+    out
+}
+
+priv fn gateway.session_file_in(dir: str) -> str needs { std.sys.Fs } {
+    let z: str = std.path.join(dir.clone(), "session.v4.jsonl.zstd")
+    let exists: bool = match try std.sys.Fs.exists(z.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if exists {
+        return z
+    }
+    let p: str = std.path.join(dir.clone(), "session.v4.jsonl")
+    let exists_p: bool = match try std.sys.Fs.exists(p.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if exists_p {
+        p
+    } else {
+        ""
+    }
+}
+
+/// Scan <root>/<project>/<session-id>/session.v4.jsonl[.zstd] into
+/// summaries (header fields + fold for title/blank/last seq). Full
+/// reads per session: fine for v1 sizes, noted for follow-up.
+pub fn gateway.scan_sessions(root: str) -> Vec<gateway.SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<gateway.SessionInfo> = Vec.new()
+    let projects: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(root.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    for pi in 0u64..projects.len() {
+        let proj: std.sys.DirEntry = projects.get(pi) ?? std.sys.DirEntry { name: "", kind: std.sys.FileKind.Other }
+        let proj_dir: str = std.path.join(root.clone(), proj.name.clone())
+        let sess_dirs: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(proj_dir.clone()) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        for si in 0u64..sess_dirs.len() {
+            let entry: std.sys.DirEntry = sess_dirs.get(si) ?? std.sys.DirEntry { name: "", kind: std.sys.FileKind.Other }
+            let dir: str = std.path.join(proj_dir.clone(), entry.name.clone())
+            let path: str = gateway.session_file_in(dir.clone())
+            if path.len() == 0u64 {
+                continue
+            }
+            let lines: Vec<str> = gateway.read_session_lines(path.clone())
+            if lines.len() == 0u64 {
+                continue
+            }
+            let info: gateway.SessionInfo = gateway.SessionInfo {}
+            info.path = path.clone()
+            match try std.json.Value.parse(lines.get(0) ?? "") {
+                .Ok(h) => {
+                    info.session_id = gateway.vstr(h.clone(), "id")
+                    info.cwd = gateway.vstr(h.clone(), "cwd")
+                    let c: (bool, u64) = gateway.vu64(h.clone(), "createdAt")
+                    if c.0 {
+                        info.created_at = c.1
+                        info.updated_at = c.1
+                    }
+                },
+                .Err(_) => (),
+            }
+            if info.session_id.len() == 0u64 {
+                info.session_id = entry.name.clone()
+            }
+            let folded: session.DerivedHistory = session.fold_lines(lines.clone())
+            info.last_seq = folded.last_seq
+            info.blank = true
+            for e in folded.entries.clone() {
+                if e.kind == "user" {
+                    info.blank = false
+                }
+            }
+            info.title = session.title_from_lines(lines.clone())
+            let li: u64 = lines.len() - 1u64
+            match try std.json.Value.parse(lines.get(li) ?? "") {
+                .Ok(last) => {
+                    let t: (bool, u64) = gateway.vu64(last.clone(), "time")
+                    if t.0 && t.1 > 0u64 {
+                        info.updated_at = t.1
+                    }
+                },
+                .Err(_) => (),
+            }
+            out.push(info)
+        }
+    }
+    out
+}
+
+pub fn gateway.find_session(root: str, session_id: str) -> Option<gateway.SessionInfo> needs { std.sys.Fs } {
+    for info in gateway.scan_sessions(root.clone()) {
+        if info.session_id == session_id {
+            return .Some { value: info.clone() }
+        }
+    }
+    Option.None
+}
+
+/// History records JSON array string from raw log lines[1..]:
+/// events with seq <= through (and < before when given), last
+/// `max_records` kept. Returns (array_json, has_more, kept_count,
+/// max_seq_seen).
+pub fn gateway.records_json(lines: Vec<str>, through: u64, before: u64, has_before: bool, max_records: u64) -> (str, bool, u64, u64) {
+    let kept: Vec<str> = Vec.new()
+    let max_seq: u64 = 0u64
+    let total: u64 = 0u64
+    let kept_start: u64 = 0u64
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line: str = lines.get(i) ?? ""
+        i = i + 1u64
+        if line.trim().len() == 0u64 {
+            continue
+        }
+        let seq: u64 = 0u64
+        match try std.json.Value.parse(line.clone()) {
+            .Ok(v) => {
+                let s: (bool, u64) = gateway.vu64(v.clone(), "seq")
+                if s.0 {
+                    seq = s.1
+                    if seq > max_seq {
+                        max_seq = seq
+                    }
+                }
+            },
+            .Err(_) => continue,
+        }
+        if seq > through {
+            continue
+        }
+        if has_before && seq >= before {
+            continue
+        }
+        total = total + 1u64
+        kept.push(line.clone())
+        while kept.len() - kept_start > max_records && max_records > 0u64 {
+            kept_start = kept_start + 1u64
+        }
+    }
+    let s: str = "["
+    let j: u64 = kept_start
+    while j < kept.len() {
+        if j > kept_start {
+            s.push(",")
+        }
+        s.push("{\"type\":\"event\",\"event\":")
+        s.push(kept.get(j) ?? "")
+        s.push("}")
+        j = j + 1u64
+    }
+    s.push("]")
+    (s, total > kept.len() - kept_start, kept.len() - kept_start, max_seq)
+}
+
+priv fn gateway.header_json(info: gateway.SessionInfo) -> str {
+    let s: str = "{\"version\":4,\"id\":"
+    s.push(gateway.json_string(info.session_id.clone()))
+    s.push(",\"createdAt\":")
+    s.push_u64(info.created_at)
+    s.push(",\"isSeeded\":false,\"cwd\":")
+    s.push(gateway.json_string(info.cwd.clone()))
+    s.push("}")
+    s
+}
+
+// ---------------------------------------------------------------- unary dispatch
+
+pub struct gateway.Reply {
+    pub status: u16 = 200u16,
+    pub body: str = "",
+}
+
+priv fn gateway.ok_reply(rpc_id: str, value_json: str) -> gateway.Reply {
+    gateway.Reply { status: 200u16, body: gateway.ok_envelope(rpc_id.clone(), value_json.clone()) }
+}
+
+priv fn gateway.err_reply(rpc_id: str, code: str, message: str) -> gateway.Reply {
+    gateway.Reply { status: 200u16, body: gateway.err_envelope(rpc_id.clone(), code.clone(), message.clone()) }
+}
+
+/// Minimal-subset unary dispatch (spike section 3). Unknown methods
+/// fold to the gateway/internal error envelope so the client face
+/// degrades that lane instead of breaking boot.
+pub fn gateway.dispatch_rpc(
+    cfg: gateway.Config,
+    method: str,
+    rpc_id: str,
+    args: std.json.Value,
+) -> gateway.Reply needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match method.clone() {
+        "session/list" => {
+            let s: str = "{\"items\":["
+            let first: bool = true
+            for info in gateway.scan_sessions(cfg.session_root.clone()) {
+                if !first {
+                    s.push(",")
+                }
+                first = false
+                s.push("{\"sessionId\":")
+                s.push(gateway.json_string(info.session_id.clone()))
+                s.push(",\"updatedAt\":")
+                s.push_u64(info.updated_at)
+                s.push(",\"running\":false,\"blank\":")
+                s.push(if info.blank { "true" } else { "false" })
+                s.push(",\"cwd\":")
+                s.push(gateway.json_string(info.cwd.clone()))
+                s.push("}")
+            }
+            s.push("]}")
+            gateway.ok_reply(rpc_id.clone(), s.clone())
+        },
+        "session/create" => {
+            let cwd_arg: str = gateway.vstr(args.clone(), "cwd")
+            let cwd: str = if cwd_arg.len() > 0u64 { cwd_arg } else { cfg.cwd.clone() }
+            let session_id: str = gateway.vstr(args.clone(), "sessionId")
+            if session_id.len() == 0u64 {
+                let made: str = ""
+                try {
+                    made = session.new_session_id()?
+                } catch {
+                    std.os.Errno { .. } => (),
+                }
+                session_id = made
+            }
+            if session_id.len() == 0u64 {
+                session_id = "s-gw-".clone()
+                session_id.push_u64(std.sys.Process.pid().to_u64())
+                session_id.push("-")
+                session_id.push_u64(std.sys.Clock.now())
+            }
+            let created: u64 = std.sys.Clock.now()
+            let opened: bool = true
+            try {
+                let w: session.Writer = session.open(cfg.session_root.clone(), cwd.clone(), session_id.clone(), created)?
+                w.close_quiet()
+            } catch {
+                std.sys.IoError { .. } => opened = false,
+                std.Malformed { .. } => opened = false,
+            }
+            if !opened {
+                return gateway.err_reply(rpc_id.clone(), "gateway/internal", "session/create failed to open writer")
+            }
+            let s: str = "{\"sessionId\":"
+            s.push(gateway.json_string(session_id.clone()))
+            s.push("}")
+            gateway.ok_reply(rpc_id.clone(), s.clone())
+        },
+        "session/page" => {
+            let addr: std.json.Value = match gateway.vget(args.clone(), "address") {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            let sid: str = gateway.vstr(addr.clone(), "sessionId")
+            let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
+                .Some(i) => i,
+                .None => return gateway.err_reply(rpc_id.clone(), "gateway/internal", "session not found: ${sid}"),
+            }
+            let through_p: (bool, u64) = gateway.vu64(args.clone(), "throughSeq")
+            let through: u64 = if through_p.0 { through_p.1 } else { info.last_seq }
+            let before_p: (bool, u64) = gateway.vu64(args.clone(), "beforeSeq")
+            let max_p: (bool, u64) = gateway.vu64(args.clone(), "maxMessages")
+            let max_records: u64 = if max_p.0 && max_p.1 > 0u64 { max_p.1 } else { 50u64 }
+            let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+            let (records, has_more, _kept, _max_seq): (str, bool, u64, u64) = gateway.records_json(lines, through, before_p.1, before_p.0, max_records)
+            let s: str = "{\"records\":"
+            s.push(records.clone())
+            s.push(",\"hasMore\":")
+            s.push(if has_more { "true" } else { "false" })
+            s.push("}")
+            gateway.ok_reply(rpc_id.clone(), s.clone())
+        },
+        "session/prompt" => {
+            let sid: str = gateway.vstr(args.clone(), "sessionId")
+            let text: str = gateway.prompt_text(args.clone())
+            if text.len() == 0u64 {
+                return gateway.err_reply(rpc_id.clone(), "gateway/bad-request", "session/prompt needs a text content part")
+            }
+            let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
+                .Some(i) => i,
+                .None => return gateway.err_reply(rpc_id.clone(), "gateway/internal", "session not found: ${sid}"),
+            }
+            let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+            let folded: session.DerivedHistory = session.fold_lines(lines)
+            let turn_no: u64 = 1u64
+            for e in folded.entries {
+                if e.kind == "user" {
+                    turn_no = turn_no + 1u64
+                }
+            }
+            // v1 approval limitation: NEVER client_policy here (it
+            // consults stdio). Reject-all with the named reason.
+            let pol: agent.ApprovalPolicy = agent.reject_all_policy(gateway.GATEWAY_APPROVAL_REASON.clone())
+            let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
+            let (r, _pol): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending(
+                cfg.api_key.clone(), cfg.base_url.clone(), cfg.model.clone(), cwd, cfg.session_root.clone(), sid.clone(), text.clone(), pol, turn_no,
+            )
+            match r {
+                .Ok(_) => gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}"),
+                .Err(e) => gateway.err_reply(rpc_id.clone(), "gateway/internal", agent.render_run_error(e.clone())),
+            }
+        },
+        "session/cancel" => {
+            // v1: prompts run synchronously on this loop; there is no
+            // background run to cancel. Admit-and-document stub.
+            gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}")
+        },
+        "session/updateQueue" => {
+            // v1: no pending queue exists (prompts are synchronous).
+            gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}")
+        },
+        "session/rename" => {
+            let sid: str = gateway.vstr(args.clone(), "sessionId")
+            let title: str = gateway.vstr(args.clone(), "title")
+            let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
+                .Some(i) => i,
+                .None => return gateway.err_reply(rpc_id.clone(), "gateway/internal", "session not found: ${sid}"),
+            }
+            let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
+            let data: str = "{\"title\":"
+            data.push(gateway.json_string(title.clone()))
+            data.push("}")
+            let ok: bool = true
+            try {
+                let w: session.Writer = session.open_append(cfg.session_root.clone(), cwd.clone(), sid.clone(), std.sys.Clock.now())?
+                defer w.close_quiet()
+                w.append("session/rename", std.sys.Clock.now(), data.clone(), true, Vec.new())?
+            } catch {
+                std.sys.IoError { .. } => ok = false,
+                std.Malformed { .. } => ok = false,
+            }
+            if !ok {
+                return gateway.err_reply(rpc_id.clone(), "gateway/internal", "session/rename failed to append")
+            }
+            let s: str = "{\"title\":"
+            s.push(gateway.json_string(title.clone()))
+            s.push(",\"seq\":")
+            s.push_u64(info.last_seq + 1u64)
+            s.push("}")
+            gateway.ok_reply(rpc_id.clone(), s.clone())
+        },
+        "session/selectModel" => {
+            let s: str = "{\"selected\":{\"provider\":"
+            s.push(gateway.json_string(gateway.vstr(args.clone(), "provider")))
+            s.push(",\"model\":")
+            s.push(gateway.json_string(gateway.vstr(args.clone(), "model")))
+            s.push("}}")
+            gateway.ok_reply(rpc_id.clone(), s.clone())
+        },
+        "session/modelCatalog" => {
+            let s: str = "{\"default\":{\"provider\":\"deepseek\",\"model\":"
+            s.push(gateway.json_string(cfg.model.clone()))
+            s.push("},\"routableProviders\":[\"deepseek\"],\"groups\":[{\"id\":\"deepseek\",\"name\":\"DeepSeek\",\"models\":[{\"id\":")
+            s.push(gateway.json_string(cfg.model.clone()))
+            s.push(",\"name\":")
+            s.push(gateway.json_string(cfg.model.clone()))
+            s.push("}]}],\"failures\":[]}")
+            gateway.ok_reply(rpc_id.clone(), s.clone())
+        },
+        "settings/describe" => {
+            // Thin stub: settings lane degrades on a shape it cannot
+            // use, which the spike accepts for the settings mirror.
+            gateway.ok_reply(rpc_id.clone(), "{}")
+        },
+        "commands/execute" => gateway.err_reply(rpc_id.clone(), "gateway/internal", "commands/execute not implemented in gateway v1"),
+        "commands/list" => gateway.err_reply(rpc_id.clone(), "gateway/internal", "commands/list not implemented in gateway v1"),
+        "$$events/result" => gateway.ok_reply(rpc_id.clone(), "{}"),
+        _ => gateway.err_reply(rpc_id.clone(), "gateway/internal", "unknown method: ${method}"),
+    }
+}
+
+// ---------------------------------------------------------------- HTTP serving
+
+priv fn gateway.http_response(status: u16, ctype: str, body: Vec<u8>) -> Vec<u8> {
+    let reason: str = match status {
+        200u16 => "OK",
+        101u16 => "Switching Protocols",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    }
+    let head: str = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${ctype}\r\nContent-Length: "
+    head.push_u64(body.len())
+    head.push("\r\nConnection: close\r\n\r\n")
+    let out: Vec<u8> = std.bytes.of_str(head)
+    for i in 0u64..body.len() {
+        out.push_byte(body.get_cloned(i) ?? 0u8)
+    }
+    out
+}
+
+priv fn gateway.send_bytes(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(fd, bytes) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn gateway.read_more(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    // Returns false on EOF/error only when nothing was appended.
+    match try std.sys.Net.recv_upto(fd, mut buf, 65536u64) {
+        .Ok(0u64) => false,
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+
+/// Route one complete HTTP request. WS upgrade is handled by the
+/// caller before this is invoked.
+priv fn gateway.route_http(
+    cfg: gateway.Config,
+    head: gateway.HttpHead,
+    body_text: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let path: str = head.path.clone()
+    if path.starts_with("/api/") {
+        if !gateway.token_ok(cfg.token.clone(), head.authorization.clone()) {
+            return gateway.http_response(401u16, "application/json", std.bytes.of_str(gateway.err_envelope("", "gateway/unauthorized", "missing or bad bearer token")))
+        }
+        if head.method == "POST" {
+            let endpoint: str = path[5u64..path.len].clone()
+            let rpc_id: str = ""
+            let args: std.json.Value = std.json.Value.Null
+            match try std.json.Value.parse(body_text.clone()) {
+                .Ok(v) => {
+                    rpc_id = gateway.vstr(v.clone(), "rpcId")
+                    match gateway.vget(v.clone(), "payload") {
+                        .Some(p) => {
+                            match gateway.vget(p.clone(), "args") {
+                                .Some(a) => args = a,
+                                .None => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .Err(_) => {
+                    return gateway.http_response(200u16, "application/json", std.bytes.of_str(gateway.err_envelope("", "gateway/bad-request", "body is not valid JSON")))
+                },
+            }
+            let eff_args: std.json.Value = match args.clone() {
+                .Null => match try std.json.Value.parse("{}".clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => std.json.Value.Null,
+                },
+                other => other,
+            }
+            let reply: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), endpoint.clone(), rpc_id.clone(), eff_args)
+            return gateway.http_response(reply.status, "application/json", std.bytes.of_str(reply.body.clone()))
+        }
+        return gateway.http_response(404u16, "application/json", std.bytes.of_str(gateway.err_envelope("", "gateway/internal", "unknown api route: ${path}")))
+    }
+    if head.method != "GET" {
+        return gateway.http_response(405u16, "text/plain", std.bytes.of_str("method not allowed\n".clone()))
+    }
+    if path == "/" {
+        let index_path: str = gateway.confine(cfg.gui_dir.clone(), "/index.html".clone())
+        let html: str = ""
+        try {
+            html = std.sys.Fs.read_text(index_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => return gateway.http_response(404u16, "text/plain", std.bytes.of_str("gui index.html not found under ${cfg.gui_dir}\n".clone())),
+            std.Malformed { .. } => return gateway.http_response(404u16, "text/plain", std.bytes.of_str("gui index.html not found under ${cfg.gui_dir}\n".clone())),
+        }
+        let injected: str = gateway.boot_inject(html.clone(), gateway.boot_json(cfg.token.clone(), cfg.port))
+        return gateway.http_response(200u16, "text/html; charset=utf-8", std.bytes.of_str(injected))
+    }
+    let file_path: str = gateway.confine(cfg.gui_dir.clone(), path.clone())
+    if file_path.len() == 0u64 {
+        return gateway.http_response(404u16, "text/plain", std.bytes.of_str("not found\n".clone()))
+    }
+    let bytes: Vec<u8> = Vec.new()
+    let read_ok: bool = true
+    try {
+        bytes = std.sys.Fs.read(file_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => read_ok = false,
+    }
+    if read_ok {
+        gateway.http_response(200u16, gateway.content_type(file_path.clone()), bytes)
+    } else {
+        gateway.http_response(404u16, "text/plain", std.bytes.of_str("not found\n".clone()))
+    }
+}
+
+// ---------------------------------------------------------------- WS mux serving
+
+pub struct gateway.WsStream {
+    pub stream_id: str = "",
+    pub endpoint: str = "",
+    pub session_path: str = "",
+    pub last_seq: u64 = 0u64,
+}
+
+priv fn gateway.ws_send_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    gateway.send_bytes(fd, gateway.ws_encode_text(text.clone()))
+}
+
+priv fn gateway.ws_send_item(fd: std.os.Fd, stream_id: str, value_json: str) -> bool needs { std.sys.Net } {
+    let s: str = "{\"type\":\"item\",\"streamId\":"
+    s.push(gateway.json_string(stream_id.clone()))
+    s.push(",\"value\":")
+    s.push(value_json.clone())
+    s.push("}")
+    gateway.ws_send_text(fd, s.clone())
+}
+
+priv fn gateway.ws_send_error(fd: std.os.Fd, stream_id: str, message: str) -> bool needs { std.sys.Net } {
+    let s: str = "{\"type\":\"error\",\"streamId\":"
+    s.push(gateway.json_string(stream_id.clone()))
+    s.push(",\"error\":{\"code\":\"gateway/internal\",\"message\":")
+    s.push(gateway.json_string(message.clone()))
+    s.push(",\"details\":{}}}")
+    gateway.ws_send_text(fd, s.clone())
+}
+
+priv fn gateway.remove_stream(streams: Vec<gateway.WsStream>, stream_id: str) -> Vec<gateway.WsStream> {
+    let out: Vec<gateway.WsStream> = Vec.new()
+    for st in streams {
+        if st.stream_id != stream_id {
+            out.push(st.clone())
+        }
+    }
+    out
+}
+
+/// Handle one mux text frame. Returns false when the socket must
+/// close (duplicate streamId, send failure).
+priv fn gateway.handle_mux_text(
+    cfg: gateway.Config,
+    fd: std.os.Fd,
+    text: str,
+    mut streams: Vec<gateway.WsStream>,
+) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let frame: std.json.Value = match try std.json.Value.parse(text.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return (streams.clone(), true),
+    }
+    let ftype: str = gateway.vstr(frame.clone(), "type")
+    if ftype == "cancel" {
+        streams = gateway.remove_stream(streams.clone(), gateway.vstr(frame.clone(), "streamId"))
+        return (streams.clone(), true)
+    }
+    if ftype != "open" {
+        return (streams.clone(), true)
+    }
+    let stream_id: str = gateway.vstr(frame.clone(), "streamId")
+    let endpoint: str = gateway.vstr(frame.clone(), "endpoint")
+    for st in streams.clone() {
+        if st.stream_id == stream_id {
+            // Duplicate logical stream: protocol error, close 1008.
+            let close_payload: Vec<u8> = Vec.new()
+            close_payload.push_byte(0x03u8)
+            close_payload.push_byte(0xe8u8)
+            gateway.send_bytes(fd, gateway.ws_encode_frame(0x8u8, close_payload.view_of(), .None))
+            return (streams.clone(), false)
+        }
+    }
+    let payload: std.json.Value = match gateway.vget(frame.clone(), "payload") {
+        .Some(p) => p,
+        .None => std.json.Value.Null,
+    }
+    let args: std.json.Value = match gateway.vget(payload.clone(), "args") {
+        .Some(a) => a,
+        .None => std.json.Value.Null,
+    }
+    let request: std.json.Value = match gateway.vget(args.clone(), "request") {
+        .Some(r) => r,
+        .None => std.json.Value.Null,
+    }
+    match endpoint.clone() {
+        "session/follow" => {
+            let addr: std.json.Value = match gateway.vget(request.clone(), "address") {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            let sid: str = gateway.vstr(addr.clone(), "sessionId")
+            let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
+                .Some(i) => i,
+                .None => {
+                    gateway.ws_send_error(fd, stream_id.clone(), "session not found: ${sid}")
+                    return (streams.clone(), true)
+                },
+            }
+            let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+            let (records, has_more, _kept, max_seq): (str, bool, u64, u64) = gateway.records_json(lines, u64.MAX, 0u64, false, 100000u64)
+            let value: str = "{\"type\":\"snapshot\",\"header\":"
+            value.push(gateway.header_json(info.clone()))
+            value.push(",\"cursor\":")
+            value.push_u64(max_seq)
+            value.push(",\"records\":")
+            value.push(records.clone())
+            value.push(",\"hasMore\":")
+            value.push(if has_more { "true" } else { "false" })
+            value.push(",\"projections\":{\"asOfSeq\":")
+            value.push_u64(max_seq)
+            value.push(",\"values\":{}}}")
+            if !gateway.ws_send_item(fd, stream_id.clone(), value.clone()) {
+                return (streams.clone(), false)
+            }
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: info.path.clone(), last_seq: max_seq })
+            (streams.clone(), true)
+        },
+        "session/control" => {
+            if !gateway.ws_send_item(fd, stream_id.clone(), "{\"type\":\"snapshot\",\"cursor\":0,\"sessions\":[]}") {
+                return (streams.clone(), false)
+            }
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64 })
+            (streams.clone(), true)
+        },
+        "workspace/follow" => {
+            if !gateway.ws_send_item(fd, stream_id.clone(), "{\"type\":\"snapshot\",\"workspaceId\":\"default\",\"sessions\":[]}") {
+                return (streams.clone(), false)
+            }
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64 })
+            (streams.clone(), true)
+        },
+        "$$events" => {
+            let value: str = "{\"type\":\"ready\",\"clientId\":\"gateway-v1\",\"host\":{\"home\":"
+            value.push(gateway.json_string(cfg.cwd.clone()))
+            value.push("}}")
+            if !gateway.ws_send_item(fd, stream_id.clone(), value.clone()) {
+                return (streams.clone(), false)
+            }
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64 })
+            (streams.clone(), true)
+        },
+        _ => {
+            gateway.ws_send_error(fd, stream_id.clone(), "unknown stream endpoint: ${endpoint}")
+            let end_frame: str = "{\"type\":\"end\",\"streamId\":"
+            end_frame.push(gateway.json_string(stream_id.clone()))
+            end_frame.push("}")
+            gateway.ws_send_text(fd, end_frame.clone())
+            (streams.clone(), true)
+        },
+    }
+}
+
+priv fn gateway.tail_streams(cfg: gateway.Config, fd: std.os.Fd, streams: Vec<gateway.WsStream>) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs } {
+    let _ = cfg.clone()
+    let out: Vec<gateway.WsStream> = Vec.new()
+    for st0 in streams {
+        let st: gateway.WsStream = st0
+        if st.endpoint != "session/follow" || st.session_path.len() == 0u64 {
+            out.push(st.clone())
+            continue
+        }
+        let lines: Vec<str> = gateway.read_session_lines(st.session_path.clone())
+        let i: u64 = 1u64
+        while i < lines.len() {
+            let line: str = lines.get(i) ?? ""
+            i = i + 1u64
+            let seq: u64 = 0u64
+            match try std.json.Value.parse(line.clone()) {
+                .Ok(v) => {
+                    let s2: (bool, u64) = gateway.vu64(v.clone(), "seq")
+                    if s2.0 {
+                        seq = s2.1
+                    }
+                },
+                .Err(_) => {
+                    seq = st.last_seq
+                },
+            }
+            if seq > st.last_seq {
+                let value: str = "{\"type\":\"event\",\"event\":"
+                value.push(line.clone())
+                value.push("}")
+                if !gateway.ws_send_item(fd, st.stream_id.clone(), value.clone()) {
+                    out.push(st.clone())
+                    return (out, false)
+                }
+                st.last_seq = seq
+            }
+        }
+        out.push(st.clone())
+    }
+    (out, true)
+}
+
+/// Serve one upgraded mux socket: heartbeat ping every 2 s (close
+/// after 2 missed pongs), mux open/cancel, follow tailing by
+/// re-reading the session file and forwarding new seqs.
+priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move fd)
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let buf: std.bytes.Bytes = initial
+    let streams: Vec<gateway.WsStream> = Vec.new()
+    let last_ping: u64 = std.sys.Clock.now()
+    let outstanding: bool = false
+    let missed: u64 = 0u64
+    while true {
+        match try std.sys.Net.recv_upto(fd, mut buf, 65536u64) {
+            .Ok(0u64) => return,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+            .Err(_) => return,
+        }
+        // Drain complete frames out of buf.
+        let view: [u8] = buf.view_of()
+        let (msgs, consumed, _bad): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(view)
+        if consumed > 0u64 {
+            let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+            let j: u64 = consumed
+            while j < buf.len() {
+                rest.push_byte(buf.byte(j))
+                j = j + 1u64
+            }
+            buf = rest
+            for msg in msgs {
+                match msg.opcode {
+                    0x1u8 => {
+                        let (next_streams, keep): (Vec<gateway.WsStream>, bool) = gateway.handle_mux_text(cfg.clone(), fd, msg.payload.clone(), mut streams.clone())
+                        streams = next_streams
+                        if !keep {
+                            return
+                        }
+                    },
+                    0x8u8 => {
+                        let payload: Vec<u8> = Vec.new()
+                        payload.push_byte(0x03u8)
+                        payload.push_byte(0xe8u8)
+                        gateway.send_bytes(fd, gateway.ws_encode_frame(0x8u8, payload.view_of(), .None))
+                        return
+                    },
+                    0x9u8 => {
+                        if !gateway.send_bytes(fd, gateway.ws_encode_frame(0xau8, std.bytes.of_str(msg.payload.clone()).view_of(), .None)) {
+                            return
+                        }
+                    },
+                    0xau8 => {
+                        outstanding = false
+                        missed = 0u64
+                    },
+                    _ => (),
+                }
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= last_ping + 2000u64 {
+            if outstanding {
+                missed = missed + 1u64
+                if missed >= 2u64 {
+                    return
+                }
+            }
+            let ping_sent: bool = gateway.send_bytes(fd, gateway.ws_encode_frame(0x9u8, std.bytes.of_str("".clone()).view_of(), .None))
+            if !ping_sent {
+                return
+            }
+            outstanding = true
+            last_ping = now
+        }
+        let (tailed, tail_ok): (Vec<gateway.WsStream>, bool) = gateway.tail_streams(cfg.clone(), fd, streams.clone())
+        streams = tailed
+        if !tail_ok {
+            return
+        }
+        std.time.sleep(std.time.millis(20i64))
+    }
+}
+
+priv fn gateway.handle_conn(cfg: gateway.Config, move fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_len: u64 = 0u64
+    while head_len == 0u64 {
+        if !gateway.read_more(fd, mut buf) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        head_len = gateway.head_len(buf.view_of())
+        if buf.len() > 1048576u64 {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    let head_text: str = ""
+    let head_ok: bool = true
+    try {
+        head_text = buf.to_str_range(0u64, head_len)?
+    } catch {
+        std.Malformed { .. } => head_ok = false,
+    }
+    if !head_ok {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let head: gateway.HttpHead = gateway.parse_http_head(head_text.clone())
+    match try std.sys.Net.set_nonblocking(fd, false) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    if head.path == "/api/remote.mux" && head.upgrade_ws {
+        let qtok: str = gateway.query_token(head.query.clone())
+        let authed: bool = gateway.token_ok(cfg.token.clone(), head.authorization.clone()) || (cfg.token.len() > 0u64 && qtok == cfg.token)
+        if !authed {
+            gateway.send_bytes(fd, gateway.http_response(401u16, "text/plain", std.bytes.of_str("unauthorized\n".clone())))
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let accept: str = gateway.ws_accept_key(head.ws_key.clone())
+        if accept.len() == 0u64 {
+            gateway.send_bytes(fd, gateway.http_response(400u16, "text/plain", std.bytes.of_str("bad websocket key\n".clone())))
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+        if !gateway.send_bytes(fd, std.bytes.of_str(resp.clone())) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+        let j: u64 = head_len
+        while j < buf.len() {
+            rest.push_byte(buf.byte(j))
+            j = j + 1u64
+        }
+        // fd ownership moves into serve_ws, whose defer closes it.
+        // This frame closes explicitly on every other exit path.
+        gateway.serve_ws(cfg.clone(), move fd, move rest)
+        return
+    }
+    // Unary/static: read the body, route, respond, close.
+    let body_start: u64 = head_len
+    while buf.len() < body_start + head.content_length {
+        if !gateway.read_more(fd, mut buf) {
+            break
+        }
+        if buf.len() > 33554432u64 {
+            break
+        }
+    }
+    let body_text: str = if buf.len() > body_start { gateway.buf_str_range(buf.clone(), body_start, buf.len()) } else { "".clone() }
+    let _ = body_start.clone()
+    let response: Vec<u8> = gateway.route_http(cfg.clone(), head.clone(), body_text.clone())
+    let _sent: bool = gateway.send_bytes(fd, response.view_of())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn gateway.buf_str_range(buf: std.bytes.Bytes, from: u64, to: u64) -> str {
+    match try buf.to_str_range(from, to) {
+        .Ok(s) => s,
+        .Err(_) => "".clone(),
+    }
+}
+
+/// Blocking serve loop (see header limitation). Prints one ready
+/// line with the URL and no secrets, then blocks serving forever.
+pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let addr: std.sys.SocketAddr = match try std.sys.SocketAddr.parse_ip(cfg.host.clone(), cfg.port.to_u16()) {
+        .Ok(a) => a,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: bad --host address: ${cfg.host}")
+            return 1u8
+        },
+    }
+    let listener: std.os.Fd = match try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 }) {
+        .Ok(f) => f,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: listen failed (address in use or not permitted)")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let ready: str = "dsh-blood gateway listening on http://${cfg.host}:"
+    ready.push_u64(cfg.port)
+    ready.push("/ (gui: ${cfg.gui_dir}, auth: ")
+    ready.push(if cfg.token.len() > 0u64 { "bearer token required" } else { "localhost trust (DSH_BLOOD_GUI_TOKEN unset)" })
+    ready.push(")\n")
+    match try std.sys.Stdio.write_out(ready.clone()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    while true {
+        match try std.sys.Net.accept(listener) {
+            .Ok(fd) => gateway.handle_conn(cfg.clone(), move fd),
+            .Err(_) => std.time.sleep(std.time.millis(10i64)),
+        }
+    }
+    1u8
+}
+
+// ---------------------------------------------------------------- tests
+
+test "ws accept key matches RFC6455 example" {
+    assert gateway.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert gateway.ws_accept_key("short") == ""
+}
+
+test "ws frame encode/decode round-trip masked and unmasked" {
+    let plain: Vec<u8> = gateway.ws_encode_text("hello".clone())
+    let (msgs, consumed, _bad): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(plain.view_of())
+    assert consumed == plain.len()
+    assert msgs.len() == 1u64
+    assert (msgs.get(0) ?? gateway.WsMessage {}).opcode == 0x1u8
+    assert (msgs.get(0) ?? gateway.WsMessage {}).payload == "hello"
+    let masked: Vec<u8> = gateway.ws_encode_frame(0x1u8, std.bytes.of_str("masked!".clone()), .Some([1u8, 2u8, 3u8, 4u8]))
+    let (msgs2, _c2, _b2): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(masked.view_of())
+    assert msgs2.len() == 1u64
+    assert (msgs2.get(0) ?? gateway.WsMessage {}).payload == "masked!"
+    let (_, consumed3, _): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(plain.view_of()[0u64..3u64])
+    assert consumed3 == 0u64
+}
+
+test "boot inject lands before head close and appends without one" {
+    let html: str = "<html><head><title>x</title></head><body>hi</body></html>".clone()
+    let out: str = gateway.boot_inject(html.clone(), "{\"workspaceId\":\"default\"}".clone())
+    assert out.contains("__DSH_BOOT__")
+    assert out.starts_with("<html><head><title>x</title><script>")
+    assert out.contains("</title><script>")
+    let bare: str = gateway.boot_inject("<p>fragment</p>".clone(), "{}".clone())
+    assert bare.ends_with("</script>")
+    assert gateway.boot_json("tok", 3080u64).contains("\"token\":\"tok\"")
+}
+
+test "static confinement rejects traversal" {
+    assert gateway.confine("/srv/gui".clone(), "/index.html".clone()) == "/srv/gui/index.html"
+    assert gateway.confine("/srv/gui".clone(), "/../etc/passwd".clone()) == ""
+    assert gateway.confine("/srv/gui".clone(), "/assets/../../secret".clone()) == ""
+    assert gateway.confine("/srv/gui".clone(), "/".clone()) == "/srv/gui/index.html"
+    assert gateway.content_type("a.js".clone()) == "text/javascript; charset=utf-8"
+    assert gateway.content_type("a.woff2".clone()) == "font/woff2"
+}
+
+test "envelope shapes and token gate" {
+    assert gateway.ok_envelope("r1".clone(), "{\"a\":1}".clone()) == "{\"type\":\"server-response\",\"rpcId\":\"r1\",\"result\":{\"ok\":true,\"value\":{\"a\":1}}}"
+    let err: str = gateway.err_envelope("r2".clone(), "gateway/internal".clone(), "boom".clone())
+    assert err.contains("\"ok\":false")
+    assert err.contains("\"code\":\"gateway/internal\"")
+    assert gateway.token_ok("".clone(), "".clone())
+    assert gateway.token_ok("sek".clone(), "Bearer sek".clone())
+    assert !gateway.token_ok("sek".clone(), "Bearer nope".clone())
+    assert gateway.query_token("token=abc&x=1".clone()) == "abc"
+}
+
+test "http head parse extracts routing fields" {
+    let head: gateway.HttpHead = gateway.parse_http_head("POST /api/session/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 42\r\nAuthorization: Bearer sek\r\n\r\n".clone())
+    assert head.method == "POST"
+    assert head.path == "/api/session/prompt"
+    assert head.content_length == 42u64
+    assert head.authorization == "Bearer sek"
+    let ws: gateway.HttpHead = gateway.parse_http_head("GET /api/remote.mux?token=sek HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".clone())
+    assert ws.upgrade_ws
+    assert ws.ws_key == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert ws.query == "token=sek"
+    assert gateway.head_len(std.bytes.of_str("GET / HTTP/1.1\r\n\r\n".clone())) == 18u64
+}

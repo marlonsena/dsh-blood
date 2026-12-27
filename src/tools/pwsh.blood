@@ -1,0 +1,967 @@
+/// `pwsh` + `pwsh_persistent` tools (phase 5, GAP-MOTOR 2.15 Windows
+/// slice): PowerShell parity for the bash/bash_persistent pair.
+///
+/// One-shot `pwsh` mirrors `tools.bash_in_root`: args {command,
+/// description, timeoutMs?, workdir?}, confined workdir via
+/// `tools.resolve_rooted`, run through the shared subprocess seam
+/// (`subprocess.run_argv`: scrubbed child env, own process group,
+/// head+tail caps, timeout aborts the group), rendered byte-identical
+/// through `tools.render_bash`, truncated rooted runs spilled via
+/// `tools.write_spill`. argv is `[<pwsh>, "-NoLogo", "-NoProfile",
+/// "-NonInteractive", "-Command", <command>]`.
+///
+/// Binary resolution (`pwsh.resolve_binary`, checked BEFORE any spawn):
+/// `std.sys.which("pwsh")`, else `which("powershell")` (Windows
+/// PowerShell 5.1), else the named error outcome
+/// `pwsh not found on PATH (install PowerShell)`.
+///
+/// `pwsh_persistent` mirrors `bash_persistent`: a long-lived pwsh
+/// process driven over `std.sys.spawn_io` (stdin pipe). pwsh with
+/// redirected stdin reads and executes commands line by line, so
+/// `Set-Location` (cd) and `$env:NAME = value` state persist across
+/// calls in the same process. Per run: optional `Set-Location
+/// -LiteralPath '<workdir>'` line (rooted resolution), the command
+/// verbatim, then the marker line `Write-Output "<marker>:$LASTEXITCODE"`;
+/// the read loop polls until `<marker>:<digits>` appears in the stdout
+/// tail, parses the exit code, strips the marker line and renders via
+/// `tools.render_bash`. Timeout/exit/infra kills the session (dead
+/// flag); later runs answer a named dead-session error.
+///
+/// pwsh is NOT installed on the dev/CI Linux box (verified: no `pwsh`
+/// or `powershell` on PATH), so the real-session tests are gated on
+/// `pwsh.available()`: present -> full cd/env persistence assertions;
+/// absent -> the named missing-binary error. Unit tests cover the
+/// missing-binary path (Env.Fixed empty PATH, the lsp test pattern),
+/// arg validation, spec shape and the pure marker parse.
+///
+/// Wiring contract (CTO, mirrors bash/bash_persistent in agent.blood):
+/// - specs: append `pwsh.spec()` and `pwsh_persistent.spec()` to
+///   `tools.specs()` (end, in that order).
+/// - dispatch `pwsh`: `pwsh.run_arguments(call.arguments, root)` with
+///   the root-confined entry; timeout via `agent.tool_timeout_ms`.
+/// - dispatch `pwsh_persistent`: thread a `pwsh_persistent.Session`
+///   like `bash_persistent.Session` (start lazily at root, keep the
+///   returned session, `close` exactly once at run end); entry
+///   `pwsh_persistent.run_with_session(session, call.arguments, root)`.
+/// - classification: BOTH tools are mutating (like bash and
+///   bash_persistent): add to the read-only denial list and the
+///   plan-mode/read-only sets next to their bash counterparts.
+namespace pwsh
+
+/// Parsed `pwsh` arguments (same shape as the bash tool).
+pub struct pwsh.Args {
+    pub command: str = "",
+    pub description: str = "",
+    pub timeout_ms: u64 = 0u64,
+    pub workdir: str = "",
+}
+
+/// Resolves the PowerShell binary: `pwsh` first, then `powershell`,
+/// else the named error `pwsh not found on PATH (install PowerShell)`.
+/// Callers check this BEFORE spawning anything.
+pub fn pwsh.resolve_binary() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.which("pwsh".clone(), std.sys.WhichMode.AllowScripts) {
+        .Some(found) => Result.Ok(found.clone()),
+        .None => match std.sys.which("powershell".clone(), std.sys.WhichMode.AllowScripts) {
+            .Some(found) => Result.Ok(found.clone()),
+            .None => Result.Err("Error: pwsh not found on PATH (install PowerShell)"),
+        },
+    }
+}
+
+/// True when a PowerShell binary (`pwsh` or `powershell`) is on PATH.
+pub fn pwsh.available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    match pwsh.resolve_binary() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Builds the one-shot argv for a resolved binary + command string.
+priv fn pwsh.argv_for(binary: str, command: str) -> Vec<str> {
+    let argv: Vec<str> = Vec.new()
+    argv.push(binary.clone())
+    argv.push("-NoLogo".clone())
+    argv.push("-NoProfile".clone())
+    argv.push("-NonInteractive".clone())
+    argv.push("-Command".clone())
+    argv.push(command.clone())
+    argv
+}
+
+priv fn pwsh.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+/// One-shot core: mirrors `tools.bash_core` (arg validation, timeout
+/// clamp, rooted workdir confinement, render + spill) but resolves the
+/// pwsh binary first (named error before spawn) and runs through
+/// `subprocess.run_argv` instead of the shell.
+priv fn pwsh.core(
+    root: str,
+    command: str,
+    description: str,
+    timeout_ms: u64,
+    workdir: str,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if command.len() == 0u64 {
+        return pwsh.err_outcome("Error: command is required")
+    }
+    if description.len() == 0u64 {
+        return pwsh.err_outcome("Error: description is required")
+    }
+    let limit_ms: u64 = tools.clamp_timeout_ms(timeout_ms)
+    let effective_workdir: str = if root.len() == 0u64 {
+        workdir.clone()
+    } else {
+        let wanted: str = if workdir.len() == 0u64 { root.clone() } else { workdir.clone() }
+        match tools.resolve_rooted(root.clone(), wanted.clone()) {
+            .Err(message) => return pwsh.err_outcome(message.clone()),
+            .Ok(p) => p,
+        }
+    }
+    let binary: str = match pwsh.resolve_binary() {
+        .Err(message) => return pwsh.err_outcome(message.clone()),
+        .Ok(b) => b,
+    }
+    let argv: Vec<str> = pwsh.argv_for(binary.clone(), command.clone())
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), effective_workdir.clone(), limit_ms)
+    if r.error == "spawn" {
+        return pwsh.err_outcome("Error: cannot spawn pwsh for command")
+    }
+    if r.error == "infra" {
+        return pwsh.err_outcome("Error: command execution failed")
+    }
+    let text: str = tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, r.timed_out, r.cancelled, limit_ms)
+    let text: str = if r.truncated && root.len() > 0u64 {
+        let content: str = r.stdout_render.clone()
+        if r.stderr_render.len() > 0u64 {
+            if content.len() > 0u64 && !content.ends_with("\n") {
+                content.push("\n")
+            }
+            content.push("[stderr]\n")
+            content.push(r.stderr_render.clone())
+        }
+        let n_bytes: u64 = content.len()
+        match tools.write_spill(root.clone(), content.clone()) {
+            .Some(spilled) => {
+                let with_spill: str = text.clone()
+                if !with_spill.ends_with("\n") {
+                    with_spill.push("\n")
+                }
+                with_spill.push("[spilled: ${spilled} (${n_bytes} bytes)]")
+                with_spill
+            },
+            .None => text.clone(),
+        }
+    } else {
+        text.clone()
+    }
+    tools.Outcome {
+        text,
+        is_error: r.cancelled,
+    }
+}
+
+/// Unrooted one-shot pwsh (workdir passed through untouched).
+pub fn pwsh.run(
+    command: str,
+    description: str,
+    timeout_ms: u64,
+    workdir: str,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    pwsh.core("".clone(), command.clone(), description.clone(), timeout_ms, workdir.clone())
+}
+
+/// Root-confined one-shot pwsh: cwd at the resolved workdir inside
+/// `root` (the root itself when `workdir` is empty). Empty root refused.
+pub fn pwsh.run_in_root(
+    root: str,
+    command: str,
+    description: str,
+    timeout_ms: u64,
+    workdir: str,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if root.trim().len() == 0u64 {
+        return pwsh.err_outcome("Error: workspace root is required")
+    }
+    pwsh.core(root.clone(), command.clone(), description.clone(), timeout_ms, workdir.clone())
+}
+
+priv fn pwsh.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+/// Parses raw tool-call arguments JSON `{"command":..., "description":...,
+/// "timeoutMs"?, "workdir"?}` (the bash tool's shape). Type/shape
+/// errors name the offending field.
+pub fn pwsh.parse_args(arguments: str) -> Result<pwsh.Args, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for pwsh must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: tool arguments for pwsh must be a JSON object"),
+    }
+    let command: str = match pwsh.jget(root.clone(), "command") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'command' must be a string"),
+        .None => return Result.Err("Error: tool arguments: missing required field 'command'"),
+    }
+    if command.trim().len() == 0u64 {
+        return Result.Err("Error: tool arguments: field 'command' must be a non-empty")
+    }
+    let description: str = match pwsh.jget(root.clone(), "description") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'description' must be a string"),
+        .None => return Result.Err("Error: tool arguments: missing required field 'description'"),
+    }
+    if description.trim().len() == 0u64 {
+        return Result.Err("Error: tool arguments: field 'description' must be a non-empty")
+    }
+    let timeout_ms: u64 = match pwsh.jget(root.clone(), "timeoutMs") {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => return Result.Err("Error: tool arguments: field 'timeoutMs' must be a non-negative integer"),
+            std.Overflow { .. } => return Result.Err("Error: tool arguments: field 'timeoutMs' must be a non-negative integer"),
+        },
+        .Some(_) => return Result.Err("Error: tool arguments: field 'timeoutMs' must be a number"),
+        .None => 0u64,
+    }
+    let workdir: str = match pwsh.jget(root.clone(), "workdir") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'workdir' must be a string"),
+        .None => "".clone(),
+    }
+    Result.Ok(pwsh.Args { command, description, timeout_ms, workdir })
+}
+
+/// Dispatch entry: parse raw arguments JSON and run root-confined.
+pub fn pwsh.run_arguments(arguments: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match pwsh.parse_args(arguments.clone()) {
+        .Err(message) => pwsh.err_outcome(message.clone()),
+        .Ok(p) => pwsh.run_in_root(root.clone(), p.command.clone(), p.description.clone(), p.timeout_ms, p.workdir.clone()),
+    }
+}
+
+/// Model-visible spec for the `pwsh` tool. NOT registered in
+/// tools.specs yet (CTO wiring; see the module note).
+pub fn pwsh.spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "pwsh",
+        description: "Run a PowerShell command and return its stdout, stderr and exit status. Non-zero exit is reported, not an error. Runs pwsh/powershell from PATH; when neither is installed the tool answers 'pwsh not found on PATH (install PowerShell)'. Prefer this over bash on Windows-oriented workspaces.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"command\",\"description\"]}",
+    }
+}
+
+namespace pwsh_persistent
+
+/// Long-lived pwsh session. Linear: the `child` handle must be
+/// consumed exactly once (threaded through `run_with_session` and
+/// finally `close`). `dead` sessions have `child = None`.
+pub struct pwsh_persistent.Session {
+    pub child: Option<std.sys.IoChild> = Option.None,
+    pub cwd: str = "",
+    pub root: str = "",
+    pub id: str = "",
+    pub binary: str = "",
+    pub dead: bool = true,
+    pub counter: u64 = 0u64,
+}
+
+/// Parsed `pwsh_persistent` arguments (same shape as the bash tool).
+pub struct pwsh_persistent.Args {
+    pub command: str = "",
+    pub description: str = "",
+    pub timeout_ms: u64 = 0u64,
+    pub workdir: str = "",
+}
+
+priv fn pwsh_persistent.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn pwsh_persistent.dead_outcome() -> tools.Outcome {
+    pwsh_persistent.err_outcome("Error: pwsh session is dead (the shell exited or was killed); start a new pwsh_persistent session")
+}
+
+/// PowerShell single-quote a string: wrap in `'...'`, turning each
+/// embedded `'` into `''` (the PowerShell escape inside '...').
+priv fn pwsh_persistent.ps_quote(s: str) -> str {
+    let parts: Vec<str> = s.split("'".clone())
+    let out: str = "'"
+    out.push(std.text.join(parts, "''".clone()))
+    out.push("'")
+    out
+}
+
+/// Feeds one read chunk into the capped accumulator (same head/tail
+/// discipline as the subprocess seam / bash_persistent feeder).
+priv fn pwsh_persistent.feed_stream(mut head: std.bytes.Bytes, mut tail: std.bytes.Bytes, total: u64, chunk: [u8]) -> u64 {
+    if chunk.len() == 0u64 {
+        return total
+    }
+    if head.len() < subprocess.HEAD_BYTES {
+        let room: u64 = subprocess.HEAD_BYTES - head.len()
+        let take: u64 = if chunk.len() < room { chunk.len() } else { room }
+        head.push_bytes(chunk[0u64..take])
+    }
+    tail.push_bytes(chunk)
+    if tail.len() > subprocess.STREAM_CAP_BYTES * 2u64 {
+        tail.consume(tail.len() - subprocess.TAIL_BYTES)
+    }
+    total + chunk.len()
+}
+
+priv fn pwsh_persistent.materialize_stream(head: std.bytes.Bytes, tail: std.bytes.Bytes, total: u64) -> str {
+    if total == 0u64 {
+        return "".clone()
+    }
+    if total <= subprocess.STREAM_CAP_BYTES {
+        return std.text.from_utf8_lossy(tail.view_of())
+    }
+    let out: str = std.text.from_utf8_lossy(head.view_of())
+    out.push("\n[truncated: showing first ${subprocess.HEAD_BYTES} and last ${subprocess.TAIL_BYTES} of ${total} bytes]\n")
+    let tail_len: u64 = tail.len()
+    let tail_from: u64 = if tail_len > subprocess.TAIL_BYTES { tail_len - subprocess.TAIL_BYTES } else { 0u64 }
+    out.push(std.text.from_utf8_lossy(tail.view_range(tail_from, tail_len)))
+    out
+}
+
+/// Pure marker parse: looks for `<marker>:<digits>` in `text` (`marker`
+/// already includes the trailing `:`); answers (found, exit_code).
+/// A marker with no digits (`$LASTEXITCODE` empty after a cmdlet that
+/// ran no native command) answers (true, -1). The marker is the last
+/// stdout line of a run, so it is always in the tail buffer even when
+/// the stream truncated.
+pub fn pwsh_persistent.parse_marker(text: str, marker: str) -> (bool, i64) {
+    let idx: u64 = match try text.find(marker.clone()) {
+        .Ok(i) => i,
+        .Err(_) => return (false, -1i64),
+    }
+    let pos: u64 = idx + marker.len()
+    let digits: str = ""
+    while pos < text.len() {
+        let b: u8 = text.byte(pos)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        digits.push_byte(b)
+        pos = pos + 1u64
+    }
+    if digits.len() == 0u64 {
+        return (true, -1i64)
+    }
+    let code: i64 = try {
+        std.num.parse_u64(digits.clone())?.to_i64()
+    } catch {
+        std.Malformed { .. } => -1i64,
+        std.Overflow { .. } => -1i64,
+    }
+    (true, code)
+}
+
+/// Removes the `<marker>:<digits>` line (substring through its
+/// newline, or to end of text) from a rendered stdout.
+pub fn pwsh_persistent.strip_marker(text: str, marker: str) -> str {
+    let idx: u64 = match try text.find(marker.clone()) {
+        .Ok(i) => i,
+        .Err(_) => return text.clone(),
+    }
+    let pos: u64 = idx + marker.len()
+    while pos < text.len() {
+        let b: u8 = text.byte(pos)
+        if b == 10u8 {
+            break
+        }
+        pos = pos + 1u64
+    }
+    if pos < text.len() {
+        pos = pos + 1u64
+    }
+    let out: str = text[0u64..idx].clone()
+    out.push(text[pos..text.len()].clone())
+    out
+}
+
+/// Writes `script` to the pwsh stdin and polls both pipes until the
+/// marker line lands, the shell exits, the timeout passes, or the
+/// pipes fail. Returns (kind, stdout_render, stderr_render, exit_code,
+/// timed_out, total_stdout, total_stderr) with kind in
+/// "marker" | "timeout" | "exited" | "infra" (mirrors the
+/// bash_persistent runner).
+priv fn pwsh_persistent.run_on_child(
+    mut c: std.sys.IoChild,
+    script: str,
+    marker: str,
+    timeout_ms: u64,
+) -> (str, str, str, i64, bool, u64, u64) needs { std.sys.Clock } {
+    let marker_colon: str = marker.clone()
+    marker_colon.push(":")
+    let head_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tail_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tail_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total_out: u64 = 0u64
+    let total_err: u64 = 0u64
+    let wrote: bool = try {
+        c.write_all(script.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        return ("infra".clone(), "".clone(), "".clone(), -1i64, false, 0u64, 0u64)
+    }
+    let started: u64 = std.sys.Clock.now()
+    let found: bool = false
+    let exit_code: i64 = -1i64
+    let timed_out: bool = false
+    let exited: bool = false
+    let infra: bool = false
+    while !found && !timed_out && !exited && !infra {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+        if elapsed_ms > timeout_ms {
+            timed_out = true
+            break
+        }
+        let n_out: u64 = match try c.read_stdout_within(mut scratch_out, 50_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if n_out > 0u64 {
+            total_out = pwsh_persistent.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
+            scratch_out.clear()
+        }
+        if infra {
+            break
+        }
+        let n_err: u64 = match try c.read_stderr_within(mut scratch_err, 1_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if n_err > 0u64 {
+            total_err = pwsh_persistent.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
+            scratch_err.clear()
+        }
+        if infra {
+            break
+        }
+        let tail_text: str = std.text.from_utf8_lossy(tail_out.view_of())
+        let (m_found, m_code): (bool, i64) = pwsh_persistent.parse_marker(tail_text.clone(), marker_colon.clone())
+        if m_found {
+            found = true
+            exit_code = m_code
+            break
+        }
+        match try c.try_wait() {
+            .Ok(.Some(exit)) => {
+                exited = true
+                match exit {
+                    std.sys.Exit.Code { code } => exit_code = code.to_i64(),
+                    std.sys.Exit.Signal { .. } => (),
+                    std.sys.Exit.Unknown => (),
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => {
+                infra = true
+            },
+        }
+    }
+    if exited && !found && !infra {
+        let rounds: u64 = 0u64
+        while rounds < 200u64 {
+            let a: u64 = match try c.read_stdout_some(mut scratch_out) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if a > 0u64 {
+                total_out = pwsh_persistent.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
+                scratch_out.clear()
+            }
+            let b: u64 = match try c.read_stderr_some(mut scratch_err) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if b > 0u64 {
+                total_err = pwsh_persistent.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
+                scratch_err.clear()
+            }
+            let tail_text: str = std.text.from_utf8_lossy(tail_out.view_of())
+            let (m_found, m_code): (bool, i64) = pwsh_persistent.parse_marker(tail_text.clone(), marker_colon.clone())
+            if m_found {
+                found = true
+                exit_code = m_code
+                break
+            }
+            if a == 0u64 && b == 0u64 {
+                break
+            }
+            rounds = rounds + 1u64
+        }
+    }
+    let stdout_render: str = pwsh_persistent.materialize_stream(head_out.clone(), tail_out.clone(), total_out)
+    if found {
+        stdout_render = pwsh_persistent.strip_marker(stdout_render.clone(), marker_colon.clone())
+    }
+    let stderr_render: str = pwsh_persistent.materialize_stream(head_err.clone(), tail_err.clone(), total_err)
+    let kind: str = if found {
+        "marker".clone()
+    } else if timed_out {
+        "timeout".clone()
+    } else if exited {
+        "exited".clone()
+    } else {
+        "infra".clone()
+    }
+    (kind, stdout_render, stderr_render, exit_code, timed_out, total_out, total_err)
+}
+
+/// Starts a persistent pwsh session rooted at `root` (the shell's
+/// initial cwd; `root` must resolve, empty refused). The binary is
+/// resolved BEFORE spawn: missing pwsh/powershell answers the named
+/// `pwsh not found on PATH (install PowerShell)` error. The child env
+/// is the subprocess seam's deny-list scrubbed copy, the shell runs in
+/// its own process group, and stdin is a pipe pwsh executes line by
+/// line (no `-Command`, so `cd`/`$env:` state persists).
+pub fn pwsh_persistent.start(root: str) -> Result<pwsh_persistent.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if root.trim().len() == 0u64 {
+        return Result.Err("Error: workspace root is required")
+    }
+    let resolved: str = match try std.sys.Fs.resolve(root.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return Result.Err("Error: cannot resolve workspace root ${root}"),
+    }
+    let binary: str = match pwsh.resolve_binary() {
+        .Err(message) => return Result.Err(message.clone()),
+        .Ok(b) => b,
+    }
+    let cmd: std.sys.Command = std.sys.command(binary.clone())
+    std.sys.arg(mut cmd, "-NoLogo")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    std.sys.in_dir(mut cmd, resolved.clone())
+    let id: str = "s${std.sys.Clock.now()}"
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => Result.Ok(pwsh_persistent.Session {
+            child: Option.Some { value: c },
+            cwd: resolved.clone(),
+            root: resolved,
+            id,
+            binary: binary.clone(),
+            dead: false,
+            counter: 0u64,
+        }),
+        .Err(_) => Result.Err("Error: cannot spawn pwsh for pwsh_persistent session".clone()),
+    }
+}
+
+/// Consumes a session: aborts the process group (shell plus any
+/// background jobs) and reaps the child. Safe on dead sessions.
+/// Every session must be closed exactly once by its owner.
+pub fn pwsh_persistent.close(move s: pwsh_persistent.Session) needs { std.sys.Process } {
+    let pwsh_persistent.Session { child, cwd: _cwd, root: _root, id: _id, binary: _binary, dead: _dead, counter: _counter } = move s
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
+    }
+}
+
+/// Runs one command in the session. `workdir` (when non-empty) must
+/// resolve inside `root` (empty root falls back to the session root)
+/// and is applied with a `Set-Location -LiteralPath` prefix line; an
+/// empty workdir keeps the shell's current directory, which is the
+/// persistence point. Returned session: alive after a marker answer,
+/// dead (child aborted) after timeout, shell exit, or infra failure.
+pub fn pwsh_persistent.run_core(
+    move session: pwsh_persistent.Session,
+    command: str,
+    description: str,
+    timeout_ms: u64,
+    workdir: str,
+    root: str,
+) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root_eff: str = if root.len() > 0u64 { root.clone() } else { session.root.clone() }
+    if command.len() == 0u64 {
+        return (pwsh_persistent.err_outcome("Error: command is required"), session)
+    }
+    if description.len() == 0u64 {
+        return (pwsh_persistent.err_outcome("Error: description is required"), session)
+    }
+    if session.dead {
+        return (pwsh_persistent.dead_outcome(), session)
+    }
+    let limit_ms: u64 = tools.clamp_timeout_ms(timeout_ms)
+    let resolved_wd: str = if workdir.len() == 0u64 {
+        "".clone()
+    } else {
+        match tools.resolve_rooted(root_eff.clone(), workdir.clone()) {
+            .Err(message) => return (pwsh_persistent.err_outcome(message.clone()), session),
+            .Ok(p) => p,
+        }
+    }
+    let marker: str = "__DSHB_${session.id}_${session.counter}__"
+    let script: str = ""
+    if resolved_wd.len() > 0u64 {
+        script.push("Set-Location -LiteralPath ")
+        script.push(pwsh_persistent.ps_quote(resolved_wd.clone()))
+        script.push("\n")
+    }
+    script.push(command.clone())
+    if !command.ends_with("\n") {
+        script.push("\n")
+    }
+    script.push("Write-Output \"")
+    script.push(marker.clone())
+    script.push(":$$LASTEXITCODE\"\n")
+    let next_counter: u64 = session.counter + 1u64
+    let pwsh_persistent.Session { child, cwd, id, binary, root: sess_root, dead: _dead, counter: _counter } = move session
+    match move child {
+        .None => (
+            pwsh_persistent.dead_outcome(),
+            pwsh_persistent.Session { child: Option.None, cwd: cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: _counter },
+        ),
+        .Some(c) => {
+            let r: (str, str, str, i64, bool, u64, u64) = pwsh_persistent.run_on_child(mut c, script.clone(), marker.clone(), limit_ms)
+            let kind: str = r.0.clone()
+            let timed_out: bool = r.4
+            let truncated: bool = r.5 > subprocess.STREAM_CAP_BYTES || r.6 > subprocess.STREAM_CAP_BYTES
+            let text: str = tools.render_bash(r.1.clone(), r.2.clone(), r.3, 0u64, timed_out, false, limit_ms)
+            let is_error: bool = false
+            if kind == "timeout" {
+                text.push("[pwsh session timed out and was killed; the session is dead]\n")
+            } else if kind == "exited" {
+                if !text.ends_with("\n") {
+                    text.push("\n")
+                }
+                text.push("[pwsh session ended: shell exited]\n")
+            } else if kind == "infra" {
+                if !text.ends_with("\n") {
+                    text.push("\n")
+                }
+                text.push("[pwsh session died: io error]\n")
+                is_error = true
+            }
+            if truncated && root_eff.len() > 0u64 {
+                let content: str = r.1.clone()
+                if r.2.len() > 0u64 {
+                    if content.len() > 0u64 && !content.ends_with("\n") {
+                        content.push("\n")
+                    }
+                    content.push("[stderr]\n")
+                    content.push(r.2.clone())
+                }
+                match tools.write_spill(root_eff.clone(), content.clone()) {
+                    .Some(rel) => {
+                        let n_bytes: u64 = content.len()
+                        if !text.ends_with("\n") {
+                            text.push("\n")
+                        }
+                        text.push("[spilled: ${rel} (${n_bytes} bytes)]")
+                    },
+                    .None => (),
+                }
+            }
+            let new_cwd: str = if resolved_wd.len() > 0u64 { resolved_wd.clone() } else { cwd.clone() }
+            let outcome: tools.Outcome = tools.Outcome { text, is_error }
+            if kind == "marker" {
+                (
+                    outcome,
+                    pwsh_persistent.Session {
+                        child: Option.Some { value: move c },
+                        cwd: new_cwd,
+                        root: sess_root.clone(),
+                        id: id.clone(),
+                        binary: binary.clone(),
+                        dead: false,
+                        counter: next_counter,
+                    },
+                )
+            } else {
+                std.sys.IoChild.abort(move c)
+                (
+                    outcome,
+                    pwsh_persistent.Session {
+                        child: Option.None,
+                        cwd: new_cwd,
+                        root: sess_root.clone(),
+                        id: id.clone(),
+                        binary: binary.clone(),
+                        dead: true,
+                        counter: next_counter,
+                    },
+                )
+            }
+        },
+    }
+}
+
+priv fn pwsh_persistent.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+/// Parses raw tool-call arguments JSON `{"command":..., "description":...,
+/// "timeoutMs"?, "workdir"?}` (the bash tool's shape). Type/shape
+/// errors name the offending field.
+pub fn pwsh_persistent.parse_args(arguments: str) -> Result<pwsh_persistent.Args, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for pwsh_persistent must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: tool arguments for pwsh_persistent must be a JSON object"),
+    }
+    let command: str = match pwsh_persistent.jget(root.clone(), "command") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'command' must be a string"),
+        .None => return Result.Err("Error: tool arguments: missing required field 'command'"),
+    }
+    if command.trim().len() == 0u64 {
+        return Result.Err("Error: tool arguments: field 'command' must be non-empty")
+    }
+    let description: str = match pwsh_persistent.jget(root.clone(), "description") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'description' must be a string"),
+        .None => return Result.Err("Error: tool arguments: missing required field 'description'"),
+    }
+    if description.trim().len() == 0u64 {
+        return Result.Err("Error: tool arguments: field 'description' must be a non-empty")
+    }
+    let timeout_ms: u64 = match pwsh_persistent.jget(root.clone(), "timeoutMs") {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => return Result.Err("Error: tool arguments: field 'timeoutMs' must be a non-negative integer"),
+            std.Overflow { .. } => return Result.Err("Error: tool arguments: field 'timeoutMs' must be a non-negative integer"),
+        },
+        .Some(_) => return Result.Err("Error: tool arguments: field 'timeoutMs' must be a number"),
+        .None => 0u64,
+    }
+    let workdir: str = match pwsh_persistent.jget(root.clone(), "workdir") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'workdir' must be a string"),
+        .None => "".clone(),
+    }
+    Result.Ok(pwsh_persistent.Args { command, description, timeout_ms, workdir })
+}
+
+/// Dispatch entry for a threaded session: parse raw arguments JSON,
+/// run one command in `session`, and return the outcome plus the
+/// (possibly dead) replacement session for the next call. Parse and
+/// validation failures return the session untouched.
+pub fn pwsh_persistent.run_with_session(
+    move session: pwsh_persistent.Session,
+    args_json: str,
+    root: str,
+) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match pwsh_persistent.parse_args(args_json.clone()) {
+        .Err(message) => (pwsh_persistent.err_outcome(message.clone()), session),
+        .Ok(p) => pwsh_persistent.run_core(move session, p.command.clone(), p.description.clone(), p.timeout_ms, p.workdir.clone(), root.clone()),
+    }
+}
+
+/// Stateless one-shot entry: starts a throwaway session at `root`,
+/// runs one parsed command, and closes the session. Persistence
+/// across calls requires `run_with_session` threading instead.
+pub fn pwsh_persistent.run_arguments_stateless(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match pwsh_persistent.parse_args(args_json.clone()) {
+        .Err(message) => pwsh_persistent.err_outcome(message.clone()),
+        .Ok(p) => {
+            match pwsh_persistent.start(root.clone()) {
+                .Err(message) => pwsh_persistent.err_outcome(message.clone()),
+                .Ok(s) => {
+                    let (outcome, s2): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_core(move s, p.command.clone(), p.description.clone(), p.timeout_ms, p.workdir.clone(), root.clone())
+                    pwsh_persistent.close(move s2)
+                    outcome
+                },
+            }
+        },
+    }
+}
+
+/// Model-visible spec for the `pwsh_persistent` tool. NOT registered
+/// in tools.specs yet: dispatch wiring (and spec registration) is the
+/// CTO's step; the session threading contract mirrors bash_persistent.
+pub fn pwsh_persistent.spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "pwsh_persistent",
+        description: "Run a PowerShell command in a persistent pwsh session: the working directory and $$env: variables from earlier calls carry over. Non-zero exit is reported, not an error. A timeout kills the session; start a new session afterwards. Prefer this over pwsh when later commands depend on this one's Set-Location or $$env: assignments.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"command\",\"description\"]}",
+    }
+}
+
+test "pwsh marker parse is pure: digits, empty digits, absent, strip" {
+    let (found1, code1): (bool, i64) = pwsh_persistent.parse_marker("hello\n__DSHB_s1_0__:7\n", "__DSHB_s1_0__:")
+    assert found1
+    assert code1 == 7i64
+    let (found2, code2): (bool, i64) = pwsh_persistent.parse_marker("__DSHB_s1_0__:\n", "__DSHB_s1_0__:")
+    assert found2
+    assert code2 == -1i64
+    let (found3, code3): (bool, i64) = pwsh_persistent.parse_marker("no marker here\n", "__DSHB_s1_0__:")
+    assert !found3
+    assert code3 == -1i64
+    let stripped: str = pwsh_persistent.strip_marker("hello\n__DSHB_s1_0__:7\nbye\n", "__DSHB_s1_0__:")
+    assert stripped == "hello\nbye\n"
+    let crlf: str = pwsh_persistent.strip_marker("hello\r\n__DSHB_s1_0__:0\r\n", "__DSHB_s1_0__:")
+    assert crlf == "hello\r\n"
+}
+
+test "pwsh specs have bash shape and arg validation names fields" {
+    let spec1: wire.ToolSpec = pwsh.spec()
+    assert spec1.name == "pwsh"
+    assert spec1.parameters.contains("\"command\"")
+    assert spec1.parameters.contains("\"description\"")
+    assert spec1.parameters.contains("\"timeoutMs\"")
+    assert spec1.parameters.contains("\"workdir\"")
+    let spec2: wire.ToolSpec = pwsh_persistent.spec()
+    assert spec2.name == "pwsh_persistent"
+    assert spec2.parameters.contains("\"command\"")
+    assert spec2.parameters.contains("\"timeoutMs\"")
+    assert spec2.parameters.contains("\"workdir\"")
+    match pwsh.parse_args("{}".clone()) {
+        .Err(m) => assert m.contains("missing required field 'command'"),
+        .Ok(_) => assert false,
+    }
+    match pwsh.parse_args("{\"command\":\"x\",\"description\":\"d\",\"timeoutMs\":\"soon\"}".clone()) {
+        .Err(m) => assert m.contains("field 'timeoutMs' must be a number"),
+        .Ok(_) => assert false,
+    }
+    match pwsh_persistent.parse_args("{\"command\":\"x\"}".clone()) {
+        .Err(m) => assert m.contains("missing required field 'description'"),
+        .Ok(_) => assert false,
+    }
+    match pwsh_persistent.parse_args("not json".clone()) {
+        .Err(m) => assert m.contains("must be a JSON object"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "pwsh validates command and description before any spawn" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let no_cmd: tools.Outcome = pwsh.run("".clone(), "desc".clone(), 5000u64, "".clone())
+        assert no_cmd.is_error
+        assert no_cmd.text.contains("command is required")
+        let no_desc: tools.Outcome = pwsh.run("Write-Output hi".clone(), "".clone(), 5000u64, "".clone())
+        assert no_desc.is_error
+        assert no_desc.text.contains("description is required")
+        let no_root: tools.Outcome = pwsh.run_in_root("".clone(), "Write-Output hi".clone(), "desc".clone(), 5000u64, "".clone())
+        assert no_root.is_error
+        assert no_root.text.contains("workspace root is required")
+    }
+}
+
+test "pwsh reports named error outcome when binary missing from PATH" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-pwsh-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        // Empty-ish PATH under Env.Fixed (the lsp test pattern): neither
+        // pwsh nor powershell resolves, so both tools answer the named
+        // error BEFORE any spawn.
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", td.path()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            assert !pwsh.available()
+            match pwsh.resolve_binary() {
+                .Err(m) => assert m.contains("pwsh not found on PATH (install PowerShell)"),
+                .Ok(_) => assert false,
+            }
+            let out: tools.Outcome = pwsh.run_in_root(root.clone(), "Write-Output hi".clone(), "say hi".clone(), 5000u64, "".clone())
+            assert out.is_error
+            assert out.text.contains("pwsh not found on PATH (install PowerShell)")
+            let out2: tools.Outcome = pwsh.run_arguments("{\"command\":\"Write-Output hi\",\"description\":\"say hi\"}".clone(), root.clone())
+            assert out2.is_error
+            assert out2.text.contains("pwsh not found on PATH (install PowerShell)")
+            let out3: tools.Outcome = pwsh_persistent.run_arguments_stateless("{\"command\":\"Write-Output hi\",\"description\":\"say hi\"}".clone(), root.clone())
+            assert out3.is_error
+            assert out3.text.contains("pwsh not found on PATH (install PowerShell)")
+            // Root confinement is checked before binary resolution too:
+            // an escaping workdir errors by name, never spawns.
+            let escape: tools.Outcome = pwsh.run_in_root(root.clone(), "Write-Output hi".clone(), "escape".clone(), 5000u64, "/etc".clone())
+            assert escape.is_error
+        }
+    }
+}
+
+test "pwsh persistent persists Set-Location and env when pwsh available, else named error" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-pwsh-persist")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        if pwsh.available() {
+            let s: pwsh_persistent.Session = match pwsh_persistent.start(root.clone()) {
+                .Ok(v) => v,
+                .Err(_) => return,
+            }
+            let (o1, s1): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s, "{\"command\":\"$$env:FOO = bar42\",\"description\":\"set FOO\"}".clone(), root.clone())
+            assert !o1.is_error
+            let (o2, s2): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s1, "{\"command\":\"Set-Location sub\",\"description\":\"enter subdir\"}".clone(), root.clone())
+            assert !o2.is_error
+            let (o3, s3): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s2, "{\"command\":\"Write-Output $$env:FOO\",\"description\":\"read FOO\"}".clone(), root.clone())
+            assert !o3.is_error
+            assert o3.text.contains("bar42")
+            let (o4, s4): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s3, "{\"command\":\"(Get-Location).Path\",\"description\":\"show cwd\"}".clone(), root.clone())
+            assert !o4.is_error
+            assert o4.text.contains("sub")
+            pwsh_persistent.close(move s4)
+            // One-shot parity when available.
+            let one: tools.Outcome = pwsh.run_in_root(root.clone(), "Write-Output pwsh-ok".clone(), "say ok".clone(), 30000u64, "".clone())
+            assert !one.is_error
+            assert one.text.contains("pwsh-ok")
+        } else {
+            let named_ok: bool = false
+            match pwsh_persistent.start(root.clone()) {
+                .Err(m) => {
+                    assert m.contains("pwsh not found on PATH (install PowerShell)")
+                    named_ok = true
+                },
+                .Ok(sess) => pwsh_persistent.close(move sess),
+            }
+            assert named_ok
+        }
+    }
+}

@@ -1,0 +1,623 @@
+/// Workflow primitives (phase 5, GAP-MOTOR 2.9 + risk #2).
+///
+/// Documented divergence from upstream: upstream `workflow` runs
+/// model-written JS scripts in a worker realm with a restricted
+/// `agent()`/`parallel()` API. Blood has no JS realm, so v1 is a
+/// declarative `workflow` tool instead of a script runner: a JSON
+/// step list executed by the agent loop as subagent child runs
+/// (agent.blood dispatch arms), plus a `ralph` tool that loops one
+/// child session until a done marker appears. Behavior match, not
+/// sandbox match: steps are prompts handed to child subagents under
+/// the parent approval policy, never code executed by this module.
+///
+/// Parallel mode: NOT executed in v1. `package.blood` caps are
+/// [.Fs, .Env, .Stdio, .Process, .Clock, .Random] (no Tasks cap) and
+/// dispatch has no Tasks cascade; fork+join of child runs would also
+/// race the shared sequential policy state (permission counter,
+/// buffered stdin lines) whose merge-back contract is sequential by
+/// construction. A `parallel` request therefore falls back to
+/// sequential execution and the result header records both the
+/// requested and the executed mode. This module is pure (parsing,
+/// placeholder substitution, marker detection, rendering); all
+/// spawning lives in agent.blood.
+namespace workflow
+
+pub const workflow.MAX_STEPS: u64 = 25u64;
+pub const workflow.DEFAULT_MAX_ITERATIONS: u64 = 10u64;
+pub const workflow.MAX_ITERATIONS_CAP: u64 = 50u64;
+/// Per-step rendered text cap (mirrors agent.SUBAGENT_RESULT_CAP);
+/// the child session log keeps the full text either way.
+pub const workflow.STEP_RESULT_CAP: u64 = 32768u64;
+/// Previous-output tail injected into a ralph continuation prompt.
+pub const workflow.RALPH_TAIL_CAP: u64 = 8192u64;
+
+/// One workflow step: a self-contained child prompt. `agent_type`
+/// is "general" (default), "explore" (read-only) or "acp"
+/// (external ACP agent); `label` defaults to the 1-based index.
+pub struct workflow.Step {
+    pub prompt: str = "",
+    pub agent_type: str = "general",
+    pub label: str = "",
+}
+
+/// Parsed `workflow` arguments: `steps` validated non-empty and at
+/// most `max_steps` entries (default and hard cap 25), `mode`
+/// "sequential" (default) or "parallel".
+pub struct workflow.Args {
+    pub steps: Vec<workflow.Step> = Vec.new(),
+    pub mode: str = "sequential",
+    pub max_steps: u64 = workflow.MAX_STEPS,
+}
+
+/// Parsed `ralph` arguments: `max_iterations` defaulted (10),
+/// validated >= 1 and capped at 50; `done_marker` defaults "DONE".
+pub struct workflow.RalphArgs {
+    pub prompt: str = "",
+    pub max_iterations: u64 = workflow.DEFAULT_MAX_ITERATIONS,
+    pub done_marker: str = "DONE",
+}
+
+/// One finished step for rendering: label, final (or error) text,
+/// and whether the step failed.
+pub struct workflow.StepResult {
+    pub label: str = "",
+    pub text: str = "",
+    pub is_error: bool = false,
+}
+
+/// Pure outcome of planning a ralph loop over canned outputs:
+/// how many outputs were consumed before the marker or the cap.
+pub struct workflow.RalphPlan {
+    pub iterations: u64 = 0u64,
+    pub marker_found: bool = false,
+    pub final_output: str = "",
+}
+
+priv fn workflow.aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn workflow.opt_string(v: std.json.Value, key: str) -> Result<str, str> {
+    match workflow.aget(v.clone(), key) {
+        .Some(.Str { value }) => Result.Ok(value),
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a string"),
+        .None => Result.Ok(""),
+    }
+}
+
+priv fn workflow.opt_u64(v: std.json.Value, key: str, fallback: u64) -> Result<u64, str> {
+    match workflow.aget(v.clone(), key) {
+        .Some(.Number { value }) => try {
+            Result.Ok(std.num.parse_u64(value.text)?)
+        } catch {
+            std.Malformed { .. } => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+            std.Overflow { .. } => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+        },
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a number"),
+        .None => Result.Ok(fallback),
+    }
+}
+
+/// Validates a steps count against the effective cap: non-empty,
+/// at most `max_steps` (itself capped at MAX_STEPS by the caller),
+/// returning the effective cap. Pure.
+pub fn workflow.validate_step_count(count: u64, max_steps: u64) -> Result<u64, str> {
+    if max_steps == 0u64 {
+        return Result.Err("Error: tool arguments: field 'max_steps' must be at least 1")
+    }
+    let cap: u64 = if max_steps > workflow.MAX_STEPS { workflow.MAX_STEPS } else { max_steps }
+    if count == 0u64 {
+        return Result.Err("Error: tool arguments: field 'steps' must be a non-empty array of steps")
+    }
+    if count > cap {
+        return Result.Err("Error: tool arguments: field 'steps' has ${count} entries, exceeding the max_steps cap of ${cap} (hard maximum ${workflow.MAX_STEPS})")
+    }
+    Result.Ok(cap)
+}
+
+/// Parses raw `workflow` arguments JSON `{"steps": [{"prompt": ...,
+/// "agent_type": "general"|"explore"|"acp", "label": ...}],
+/// "mode": "sequential"|"parallel", "max_steps": n}`. Every
+/// violation is a named error so the model can correct the call
+/// before any child runs. `max_steps` above the hard cap is capped
+/// at 25 rather than rejected (mirroring max_turns in task args).
+pub fn workflow.parse_args(arguments: str) -> Result<workflow.Args, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for workflow must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: tool arguments for workflow must be a JSON object"),
+    }
+    let max_steps_raw: u64 = match workflow.opt_u64(root.clone(), "max_steps", workflow.MAX_STEPS) {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    let max_steps: u64 = if max_steps_raw > workflow.MAX_STEPS { workflow.MAX_STEPS } else { max_steps_raw }
+    if max_steps_raw == 0u64 {
+        return Result.Err("Error: tool arguments: field 'max_steps' must be at least 1")
+    }
+    let mode_raw: str = match workflow.opt_string(root.clone(), "mode") {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    let mode: str = if mode_raw.len() == 0u64 {
+        "sequential".clone()
+    } else if mode_raw == "sequential" || mode_raw == "parallel" {
+        mode_raw.clone()
+    } else {
+        return Result.Err("Error: tool arguments: field 'mode' must be 'sequential' or 'parallel' (got '${mode_raw}')")
+    }
+    let steps: Vec<workflow.Step> = Vec.new()
+    match workflow.aget(root.clone(), "steps") {
+        .None => return Result.Err("Error: tool arguments: missing required field 'steps'"),
+        .Some(.List { items }) => {
+            match workflow.validate_step_count(items.len(), max_steps) {
+                .Err(e) => return Result.Err(e),
+                .Ok(_) => (),
+            }
+            let list_val: std.json.Value = .List { items: items.clone() }
+            for i in 0u64..items.len() {
+                let item: std.json.Value = match try list_val.at(i) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                match item.clone() {
+                    .Object { .. } => (),
+                    _ => return Result.Err("Error: tool arguments: field 'steps[${i}]' must be an object with a 'prompt'"),
+                }
+                let prompt: str = match workflow.opt_string(item.clone(), "prompt") {
+                    .Err(e) => return Result.Err(e),
+                    .Ok(v) => v,
+                }
+                if prompt.trim().len() == 0u64 {
+                    return Result.Err("Error: tool arguments: field 'steps[${i}].prompt' must be a non-empty string")
+                }
+                let agent_type_raw: str = match workflow.opt_string(item.clone(), "agent_type") {
+                    .Err(e) => return Result.Err(e),
+                    .Ok(v) => v,
+                }
+                let agent_type: str = if agent_type_raw.len() == 0u64 {
+                    "general".clone()
+                } else if agent_type_raw == "general" || agent_type_raw == "explore" || agent_type_raw == "acp" {
+                    agent_type_raw.clone()
+                } else {
+                    return Result.Err("Error: tool arguments: field 'steps[${i}].agent_type' must be 'general', 'explore' or 'acp' (got '${agent_type_raw}')")
+                }
+                let label: str = match workflow.opt_string(item.clone(), "label") {
+                    .Err(e) => return Result.Err(e),
+                    .Ok(v) => v,
+                }
+                steps.push(workflow.Step { prompt, agent_type, label })
+            }
+        },
+        .Some(_) => return Result.Err("Error: tool arguments: field 'steps' must be an array"),
+    }
+    Result.Ok(workflow.Args { steps, mode, max_steps })
+}
+
+/// Parses raw `ralph` arguments JSON `{"prompt": ..., "max_iterations":
+/// n, "done_marker": "..."}`. `prompt` is required and non-blank;
+/// `max_iterations` defaults to 10, must be >= 1, capped at 50;
+/// `done_marker` defaults to "DONE" when absent or empty.
+pub fn workflow.parse_ralph_args(arguments: str) -> Result<workflow.RalphArgs, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for ralph must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: tool arguments for ralph must be a JSON object"),
+    }
+    let prompt: str = match workflow.opt_string(root.clone(), "prompt") {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    if prompt.trim().len() == 0u64 {
+        return Result.Err("Error: tool arguments: field 'prompt' must be a non-empty string")
+    }
+    let max_iterations_raw: u64 = match workflow.opt_u64(root.clone(), "max_iterations", workflow.DEFAULT_MAX_ITERATIONS) {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    if max_iterations_raw == 0u64 {
+        return Result.Err("Error: tool arguments: field 'max_iterations' must be at least 1")
+    }
+    let max_iterations: u64 = if max_iterations_raw > workflow.MAX_ITERATIONS_CAP { workflow.MAX_ITERATIONS_CAP } else { max_iterations_raw }
+    let marker: str = match workflow.opt_string(root.clone(), "done_marker") {
+        .Err(e) => return Result.Err(e),
+        .Ok(v) => v,
+    }
+    let done_marker: str = if marker.trim().len() == 0u64 { "DONE".clone() } else { marker }
+    Result.Ok(workflow.RalphArgs { prompt, max_iterations, done_marker })
+}
+
+/// True when any step needs the in-process loop context (an "acp"
+/// step carries its own credentials and needs none). Pure.
+pub fn workflow.workflow_needs_ctx(wf: workflow.Args) -> bool {
+    for i in 0u64..wf.steps.len() {
+        if (wf.steps.get_cloned(i) ?? workflow.Step {}).agent_type.clone() != "acp" {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a read-only parent policy must deny the whole workflow
+/// before any spawn: a "general" step would inherit read-only via
+/// child_policy (safe but surprising) and an "acp" step could write
+/// past the boundary entirely, so only all-"explore" workflows run
+/// under a read-only session. Pure.
+pub fn workflow.workflow_readonly_denial(wf: workflow.Args, read_only: bool) -> bool {
+    if !read_only {
+        return false
+    }
+    for i in 0u64..wf.steps.len() {
+        if (wf.steps.get_cloned(i) ?? workflow.Step {}).agent_type.clone() != "explore" {
+            return true
+        }
+    }
+    false
+}
+
+/// Byte length of the UTF-8 char starting with lead byte `b`
+/// (continuation bytes count as 1; the scan never splits a valid
+/// char boundary because callers only land on boundaries).
+priv fn workflow.utf8_len(b: u8) -> u64 {
+    if b < 128u8 {
+        1u64
+    } else if b < 194u8 {
+        1u64
+    } else if b < 224u8 {
+        2u64
+    } else if b < 240u8 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+/// Substitutes `{{steps.N}}` placeholders (0-based index into the
+/// previous step outputs) in `prompt_text` with the corresponding
+/// output. Out-of-range or malformed placeholders are left verbatim
+/// so the model sees exactly what it wrote. Pure.
+pub fn workflow.substitute_steps(prompt_text: str, outputs: Vec<str>) -> str {
+    let out: str = ""
+    let n: u64 = prompt_text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let is_placeholder: bool = i + 8u64 <= n && prompt_text[i..(i + 8u64)].clone() == "{{steps."
+        if is_placeholder {
+            let j: u64 = i + 8u64
+            let idx: u64 = 0u64
+            let digits: u64 = 0u64
+            while j < n {
+                let b: u8 = prompt_text.byte(j)
+                if b >= 48u8 && b <= 57u8 {
+                    if idx < 1000000000u64 {
+                        idx = idx * 10u64 + (b - 48u8).to_u64()
+                    }
+                    digits = digits + 1u64
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 && j + 2u64 <= n && prompt_text[j..(j + 2u64)].clone() == "}}" {
+                if idx < outputs.len() {
+                    out.push(outputs.get_cloned(idx) ?? "")
+                } else {
+                    out.push(prompt_text[i..(j + 2u64)].clone())
+                }
+                i = j + 2u64
+            } else {
+                let end: u64 = if i + workflow.utf8_len(prompt_text.byte(i)) <= n { i + workflow.utf8_len(prompt_text.byte(i)) } else { n }
+                out.push(prompt_text[i..end].clone())
+                i = end
+            }
+        } else {
+            let end2: u64 = if i + workflow.utf8_len(prompt_text.byte(i)) <= n { i + workflow.utf8_len(prompt_text.byte(i)) } else { n }
+            out.push(prompt_text[i..end2].clone())
+            i = end2
+        }
+    }
+    out
+}
+
+/// Caps `text` at `limit` bytes, backing off any split UTF-8
+/// continuation sequence at the cut. Pure.
+pub fn workflow.cap_text(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let cut: u64 = limit
+    while cut > 0u64 {
+        let b: u8 = text.byte(cut)
+        if b < 128u8 || b >= 192u8 {
+            break
+        }
+        cut = cut - 1u64
+    }
+    text[0u64..cut].clone()
+}
+
+/// Last `limit` bytes of `text`, starting on a char boundary
+/// (leading continuation bytes are skipped). Pure.
+pub fn workflow.tail_text(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let start: u64 = text.len() - limit
+    while start < text.len() {
+        let b: u8 = text.byte(start)
+        if b >= 128u8 && b < 192u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    text[start..text.len()].clone()
+}
+
+/// True when any line of `output` (trimmed) equals `marker` exactly:
+/// the loop-until marker must be a line of its own, not a substring.
+/// An empty marker never matches. Pure.
+pub fn workflow.ralph_contains_marker(output: str, marker: str) -> bool {
+    if marker.trim().len() == 0u64 {
+        return false
+    }
+    let lines: Vec<str> = output.lines()
+    for i in 0u64..lines.len() {
+        if (lines.get_cloned(i) ?? "").trim().clone() == marker {
+            return true
+        }
+    }
+    false
+}
+
+/// Plans a ralph loop over canned per-iteration outputs: consumes
+/// outputs until one carries the done marker line or
+/// `max_iterations` is hit, whichever comes first. Pure; the
+/// dispatch arm drives the same stopping rule over live child runs.
+pub fn workflow.ralph_plan(outputs: Vec<str>, marker: str, max_iterations: u64) -> workflow.RalphPlan {
+    let limit: u64 = if outputs.len() < max_iterations { outputs.len() } else { max_iterations }
+    let plan: workflow.RalphPlan = workflow.RalphPlan {}
+    for i in 0u64..limit {
+        let text: str = outputs.get_cloned(i) ?? ""
+        plan.iterations = i + 1u64
+        plan.final_output = text.clone()
+        if workflow.ralph_contains_marker(text.clone(), marker.clone()) {
+            plan.marker_found = true
+            break
+        }
+    }
+    plan
+}
+
+/// Prompt for ralph iteration `iteration` (1-based): the base prompt
+/// plus the marker instruction on turn 1; on later turns a continue
+/// prompt carrying the previous output tail and the iteration count.
+pub fn workflow.ralph_turn_prompt(prompt: str, iteration: u64, max_iterations: u64, done_marker: str, previous_output: str) -> str {
+    if iteration <= 1u64 && previous_output.trim().len() == 0u64 {
+        "${prompt}\n\n[ralph iteration ${iteration}/${max_iterations}] Keep working until the task is fully done, then finish with a line containing only: ${done_marker}"
+    } else {
+        "Continue the task from your previous output. [ralph iteration ${iteration}/${max_iterations}]\n\nPrevious output (tail):\n${workflow.tail_text(previous_output.clone(), workflow.RALPH_TAIL_CAP)}\n\nOriginal task:\n${prompt}\n\nWhen the task is fully done, finish with a line containing only: ${done_marker}"
+    }
+}
+
+/// Renders step results: a mode header naming requested vs executed
+/// mode (parallel requests record the sequential fallback), one
+/// `## step <label>` section per step with its capped text, and a
+/// footer with ok/failed counts. Returns (text, ok_count).
+pub fn workflow.render_results(requested_mode: str, executed_mode: str, results: Vec<workflow.StepResult>) -> (str, u64) {
+    let ok: u64 = 0u64
+    let failed: u64 = 0u64
+    for r in results.clone() {
+        if r.is_error {
+            failed = failed + 1u64
+        } else {
+            ok = ok + 1u64
+        }
+    }
+    let header: str = if requested_mode.clone() == executed_mode.clone() {
+        "[workflow mode=${executed_mode}]".clone()
+    } else {
+        "[workflow mode=${executed_mode} (requested ${requested_mode}: parallel unavailable, sequential fallback)]".clone()
+    }
+    let out: str = header
+    for i in 0u64..results.len() {
+        let r: workflow.StepResult = results.get_cloned(i) ?? workflow.StepResult {}
+        let label: str = if r.label.len() > 0u64 { r.label.clone() } else { "${i + 1u64}".clone() }
+        out.push("\n\n## step ${label}\n")
+        out.push(workflow.cap_text(r.text.clone(), workflow.STEP_RESULT_CAP))
+    }
+    out.push("\n\n[workflow steps=${results.len()} ok=${ok} failed=${failed}]")
+    (out, ok)
+}
+
+/// Renders a ralph outcome: iteration count, whether the done
+/// marker was found, and the capped final output. Pure.
+pub fn workflow.render_ralph(iterations: u64, marker_found: bool, final_output: str) -> str {
+    let found: str = if marker_found { "true".clone() } else { "false".clone() }
+    "[ralph iterations=${iterations} marker_found=${found}]\n${workflow.cap_text(final_output.clone(), workflow.STEP_RESULT_CAP)}"
+}
+
+/// Model-visible spec for the `workflow` tool (appended last in
+/// tools.specs(); dispatch lives in agent.blood).
+pub fn workflow.workflow_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "workflow",
+        description: "Run a sequence of subagent steps and return every step result. steps is an array of {prompt (required), agent_type (general default, explore read-only, or acp external), label} objects; a later step prompt may embed {{steps.N}} (0-based) to insert an earlier step's output. mode sequential (default) runs steps in order, each able to build on previous outputs; mode parallel is accepted but currently executes sequentially (recorded in the result header). max_steps caps the step count (default and hard maximum 25). A failed step shows its error in its section and later steps still run. Workflow is available only at the top level: subagents cannot call it.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"agent_type\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}},\"mode\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"}},\"required\":[\"steps\"]}",
+    }
+}
+
+/// Model-visible spec for the `ralph` tool (appended last in
+/// tools.specs(); dispatch lives in agent.blood).
+pub fn workflow.ralph_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "ralph",
+        description: "Loop one subagent session on a prompt until it finishes with the done marker. Each iteration appends a turn to the same child session (history carries); when an iteration output contains a line with only done_marker (default DONE) the loop stops successfully, otherwise the next iteration continues with the previous output tail. max_iterations defaults to 10 and is capped at 50. Returns the iteration count, whether the marker was found, and the final output.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"max_iterations\":{\"type\":\"integer\"},\"done_marker\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}",
+    }
+}
+
+test "workflow parse_args validates steps mode and caps" {
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"do a\"},{\"prompt\":\"do b\",\"agent_type\":\"explore\",\"label\":\"second\"}]}".clone()) {
+        .Ok(a) => {
+            assert a.steps.len() == 2u64
+            assert a.mode == "sequential"
+            assert a.max_steps == 25u64
+            assert (a.steps.get_cloned(0u64) ?? workflow.Step {}).agent_type == "general"
+            assert (a.steps.get_cloned(1u64) ?? workflow.Step {}).label == "second"
+        },
+        .Err(m) => assert false,
+    }
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"do a\",\"agent_type\":\"acp\"}],\"mode\":\"parallel\"}".clone()) {
+        .Ok(a) => assert a.mode == "parallel",
+        .Err(_) => assert false,
+    }
+    // Empty steps and missing steps are named errors.
+    match workflow.parse_args("{\"steps\":[]}".clone()) {
+        .Err(m) => assert m.contains("'steps'"),
+        .Ok(_) => assert false,
+    }
+    match workflow.parse_args("{}".clone()) {
+        .Err(m) => assert m.contains("missing required field 'steps'"),
+        .Ok(_) => assert false,
+    }
+    // max_steps above the hard cap is capped, not rejected; a step
+    // count above the effective cap is rejected by name.
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"a\"},{\"prompt\":\"b\"}],\"max_steps\":99}".clone()) {
+        .Ok(a) => assert a.max_steps == 25u64,
+        .Err(_) => assert false,
+    }
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"a\"},{\"prompt\":\"b\"}],\"max_steps\":1}".clone()) {
+        .Err(m) => assert m.contains("max_steps"),
+        .Ok(_) => assert false,
+    }
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"a\"}],\"max_steps\":0}".clone()) {
+        .Err(m) => assert m.contains("'max_steps' must be at least 1"),
+        .Ok(_) => assert false,
+    }
+    // Per-step violations name the step index and field.
+    match workflow.parse_args("{\"steps\":[{\"agent_type\":\"general\"}]}".clone()) {
+        .Err(m) => assert m.contains("steps[0].prompt"),
+        .Ok(_) => assert false,
+    }
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"a\",\"agent_type\":\"boss\"}]}".clone()) {
+        .Err(m) => assert m.contains("steps[0].agent_type"),
+        .Ok(_) => assert false,
+    }
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"a\"}],\"mode\":\"random\"}".clone()) {
+        .Err(m) => assert m.contains("'mode'"),
+        .Ok(_) => assert false,
+    }
+    // 26 steps exceed the hard cap even with no max_steps given.
+    match workflow.validate_step_count(26u64, 25u64) {
+        .Err(m) => assert m.contains("exceeding the max_steps cap of 25"),
+        .Ok(_) => assert false,
+    }
+    match workflow.validate_step_count(0u64, 25u64) {
+        .Err(m) => assert m.contains("non-empty"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "workflow placeholder substitution replaces steps.N and leaves the rest verbatim" {
+    let outputs: Vec<str> = Vec.new()
+    outputs.push("alpha".clone())
+    outputs.push("beta gamma".clone())
+    assert workflow.substitute_steps("use {{steps.0}} then {{steps.1}}".clone(), outputs.clone()) == "use alpha then beta gamma"
+    assert workflow.substitute_steps("{{steps.1}}{{steps.0}}".clone(), outputs.clone()) == "beta gammaalpha"
+    // Out-of-range and malformed placeholders stay verbatim.
+    assert workflow.substitute_steps("keep {{steps.9}} and {{steps.x}} and {{steps}}".clone(), outputs.clone()) == "keep {{steps.9}} and {{steps.x}} and {{steps}}"
+    assert workflow.substitute_steps("plain text, no placeholders".clone(), outputs.clone()) == "plain text, no placeholders"
+    assert workflow.substitute_steps("héllo {{steps.0}}".clone(), outputs.clone()) == "héllo alpha"
+}
+
+test "ralph marker detection and iteration planning over canned outputs" {
+    assert workflow.ralph_contains_marker("working\nDONE\n".clone(), "DONE".clone())
+    assert workflow.ralph_contains_marker("  DONE  \nmore".clone(), "DONE".clone())
+    assert !workflow.ralph_contains_marker("DONE-ish work\n".clone(), "DONE".clone())
+    assert !workflow.ralph_contains_marker("still going".clone(), "DONE".clone())
+    assert !workflow.ralph_contains_marker("DONE".clone(), "".clone())
+    let outputs: Vec<str> = Vec.new()
+    outputs.push("first".clone())
+    outputs.push("second\nDONE".clone())
+    outputs.push("never reached".clone())
+    let plan: workflow.RalphPlan = workflow.ralph_plan(outputs.clone(), "DONE".clone(), 10u64)
+    assert plan.iterations == 2u64
+    assert plan.marker_found
+    assert plan.final_output == "second\nDONE"
+    // Cap hits before any marker: iterations stop at the cap.
+    let capped: workflow.RalphPlan = workflow.ralph_plan(outputs.clone(), "DONE".clone(), 1u64)
+    assert capped.iterations == 1u64
+    assert !capped.marker_found
+    assert capped.final_output == "first"
+    // No outputs at all: zero iterations, no marker.
+    let empty: workflow.RalphPlan = workflow.ralph_plan(Vec.new(), "DONE".clone(), 10u64)
+    assert empty.iterations == 0u64
+    assert !empty.marker_found
+    // Turn prompts: first carries the instruction, later turns carry
+    // the previous tail and the iteration count.
+    let first: str = workflow.ralph_turn_prompt("build x".clone(), 1u64, 10u64, "DONE".clone(), "".clone())
+    assert first.contains("build x")
+    assert first.contains("iteration 1/10")
+    assert first.contains("only: DONE")
+    let second: str = workflow.ralph_turn_prompt("build x".clone(), 2u64, 10u64, "DONE".clone(), "partial output".clone())
+    assert second.contains("Continue the task")
+    assert second.contains("partial output")
+    assert second.contains("Original task:\nbuild x")
+}
+
+test "ralph args parsing defaults caps and errors" {
+    match workflow.parse_ralph_args("{\"prompt\":\"build x\"}".clone()) {
+        .Ok(a) => {
+            assert a.max_iterations == 10u64
+            assert a.done_marker == "DONE"
+        },
+        .Err(_) => assert false,
+    }
+    match workflow.parse_ralph_args("{\"prompt\":\"build x\",\"max_iterations\":99,\"done_marker\":\"FINISHED\"}".clone()) {
+        .Ok(a) => {
+            assert a.max_iterations == 50u64
+            assert a.done_marker == "FINISHED"
+        },
+        .Err(_) => assert false,
+    }
+    match workflow.parse_ralph_args("{}".clone()) {
+        .Err(m) => assert m.contains("'prompt'"),
+        .Ok(_) => assert false,
+    }
+    match workflow.parse_ralph_args("{\"prompt\":\"x\",\"max_iterations\":0}".clone()) {
+        .Err(m) => assert m.contains("'max_iterations' must be at least 1"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "workflow and ralph rendering shapes" {
+    let results: Vec<workflow.StepResult> = Vec.new()
+    results.push(workflow.StepResult { label: "first".clone(), text: "alpha".clone(), is_error: false })
+    results.push(workflow.StepResult { label: "".clone(), text: "Error: boom".clone(), is_error: true })
+    let (seq_text, ok): (str, u64) = workflow.render_results("sequential".clone(), "sequential".clone(), results.clone())
+    assert ok == 1u64
+    assert seq_text.contains("[workflow mode=sequential]")
+    assert seq_text.contains("## step first\nalpha")
+    assert seq_text.contains("## step 2\nError: boom")
+    assert seq_text.contains("[workflow steps=2 ok=1 failed=1]")
+    let (par_text, _ok2): (str, u64) = workflow.render_results("parallel".clone(), "sequential".clone(), results.clone())
+    assert par_text.contains("requested parallel: parallel unavailable, sequential fallback")
+    let ralph: str = workflow.render_ralph(3u64, true, "all done\nDONE".clone())
+    assert ralph.contains("[ralph iterations=3 marker_found=true]")
+    assert ralph.contains("all done")
+    let ralph2: str = workflow.render_ralph(10u64, false, "still going".clone())
+    assert ralph2.contains("marker_found=false")
+}

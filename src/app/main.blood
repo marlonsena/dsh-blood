@@ -33,7 +33,7 @@ pub fn app.version_string() -> str {
 }
 
 pub fn app.usage_string() -> str {
-    "usage: dsh-blood <command> [args]\n  --version      print version\n  doctor         check curl, config and session root (no secrets printed)\n  print <prompt> run one prompt and print the assistant response\n  acp            ACP subprocess mode (NDJSON JSON-RPC over stdio)\n"
+    "usage: dsh-blood <command> [args]\n  --version      print version\n  doctor         check curl, config and session root (no secrets printed)\n  print <prompt> run one prompt and print the assistant response\n  acp            ACP subprocess mode (NDJSON JSON-RPC over stdio)\n  serve [--port N] [--host ADDR] [--gui-dir DIR]  Typert gateway v1 (env: DSH_BLOOD_GUI_PORT/HOST/GUI_DIR/TOKEN)\n"
 }
 
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
@@ -279,7 +279,7 @@ priv fn print_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.s
     if app.write_stdout(out) { 0u8 } else { 1u8 }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     std.sys.Process.ignore_sigpipe()
     let first: str = match std.sys.Env.arg(0u64) {
         .Some(s) => s,
@@ -298,6 +298,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.
         "doctor" => app.doctor(),
         "print" => app.print_mode(),
         "acp" => acp.run_loop(),
+        "serve" => app.serve_mode(),
         "" => {
             if app.write_stdout(app.usage_string()) { 0u8 } else { 1u8 }
         },
@@ -315,10 +316,104 @@ pub fn app.main() -> u8 {
     }
 }
 
+/// Pure flag/env precedence core for `serve`: explicit flag value
+/// (non-empty) wins over env, env over the fallback default.
+pub fn app.pick_flag(flag_value: str, env_value: str, fallback: str) -> str {
+    if flag_value.len() > 0u64 {
+        flag_value.clone()
+    } else if env_value.len() > 0u64 {
+        env_value.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+/// `serve` command (gateway v1): flags --port/--host/--gui-dir win
+/// over DSH_BLOOD_GUI_* env, which win over defaults (127.0.0.1:3080,
+/// <cwd>/gui-dist). Resolves settings/credential exactly like print
+/// (key never printed) and blocks in gateway.serve.
+priv fn serve_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let flag_port: str = ""
+    let flag_host: str = ""
+    let flag_gui: str = ""
+    let i: u64 = 1u64
+    while true {
+        match std.sys.Env.arg(i) {
+            .Some(word) => {
+                match word.clone() {
+                    "--port" => {
+                        match std.sys.Env.arg(i + 1u64) {
+                            .Some(v) => flag_port = v,
+                            .None => (),
+                        }
+                    },
+                    "--host" => {
+                        match std.sys.Env.arg(i + 1u64) {
+                            .Some(v) => flag_host = v,
+                            .None => (),
+                        }
+                    },
+                    "--gui-dir" => {
+                        match std.sys.Env.arg(i + 1u64) {
+                            .Some(v) => flag_gui = v,
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .None => break,
+        }
+        i = i + 1u64
+    }
+    let cwd: str = app.env_or("PWD", ".".clone())
+    let port_text: str = app.pick_flag(flag_port.clone(), app.env_value("DSH_BLOOD_GUI_PORT"), "3080".clone())
+    let port: u64 = 3080u64
+    try {
+        port = std.num.parse_u64(port_text.clone())?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: bad --port value: ${port_text}")
+            return 2u8
+        },
+        std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("error: bad --port value: ${port_text}")
+            return 2u8
+        },
+    }
+    let host: str = app.pick_flag(flag_host.clone(), app.env_value("DSH_BLOOD_GUI_HOST"), "127.0.0.1".clone())
+    let gui_dir: str = app.pick_flag(flag_gui.clone(), app.env_value("DSH_BLOOD_GUI_DIR"), "".clone())
+    if gui_dir.len() == 0u64 {
+        gui_dir = std.path.join(cwd.clone(), "gui-dist")
+    }
+    let (s, load_err): (settings.Settings, str) = app.load_settings_or_error(cwd.clone())
+    if load_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("error: ${load_err}")
+        return 1u8
+    }
+    let (api_key, cred_err): (str, str) = app.resolve_key_or_error(s.clone(), cwd.clone())
+    if cred_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("warning: credential unavailable, prompts will fail: ${cred_err}")
+    }
+    let cfg: gateway.Config = gateway.Config {
+        host,
+        port,
+        gui_dir,
+        session_root: app.effective_session_root(s.clone()),
+        token: app.env_value("DSH_BLOOD_GUI_TOKEN"),
+        model: app.effective_model(s.clone()),
+        base_url: app.effective_base_url(s.clone()),
+        api_key,
+        cwd: cwd.clone(),
+    }
+    gateway.serve(cfg.clone())
+}
+
 test "version and usage strings are stable" {
     assert app.version_string() == "dsh-blood 0.1.0"
     assert app.usage_string().contains("doctor")
     assert app.usage_string().contains("print <prompt>")
+    assert app.usage_string().contains("serve [--port N]")
     // Phase-4 CTO decision: CLI print runs the named permissive policy.
     assert app.PRINT_POLICY_MODE == "allow_all"
 }

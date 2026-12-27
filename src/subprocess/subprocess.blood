@@ -19,6 +19,74 @@
 /// hooks (BASH_ENV, ENV, PROMPT_COMMAND). It is a deny-list, not a
 /// whitelist and NOT a sandbox; see the extended note on
 /// `env_name_denied`.
+///
+/// Phase 5 sandbox runner seam (v1, external runner only): when a
+/// wrapper template is configured, `run_argv` / `run_shell` (and
+/// their `_simple` conveniences) run the target THROUGH that
+/// external wrapper instead of spawning it directly. Blood itself
+/// performs no confinement and claims none: the wrapper is a trust
+/// boundary the operator configures, installs and trusts. There is
+/// no in-process sandbox, no syscall filtering and no filesystem
+/// policy in Blood; a misconfigured or permissive wrapper is as
+/// porous as its author left it. Fail-closed: a configured wrapper
+/// that cannot be parsed, is malformed, or is not found on PATH
+/// yields a typed `error == "sandbox"` outcome (with the reason in
+/// `error_message` and `stderr_render`) and NOTHING is spawned;
+/// execution never silently falls back to the unsandboxed target.
+/// A wrapper program that is not found (bare name absent from the
+/// scrubbed PATH, or a path that cannot be executed) is detected
+/// when the wrapped argv itself fails to spawn and is remapped to
+/// the same named sandbox error naming the wrapper program. The
+/// seam reads settings files through its existing spawn capability
+/// (/bin/cat via run_command) rather than std.sys.Fs, so its
+/// capability surface (Env/Process/Clock) is unchanged for the
+/// existing tools-layer callers.
+///
+/// Resolution order (once per run_argv/run_shell call):
+///   1. env DSH_BLOOD_SANDBOX_CMD_JSON: a JSON array of strings
+///      (argv template, argv[0] is the wrapper program). Present
+///      but empty/invalid/not-an-array-of-strings is a sandbox
+///      error, never "no wrapper".
+///   2. settings sandbox_cmd for the run cwd: when cwd is
+///      non-empty the seam reads the `sandbox_cmd` string field
+///      from the layered settings files (user layer under $HOME,
+///      then project layer <cwd>/.dsh-blood/settings.json; project
+///      wins when it sets the field), which holds the SAME JSON
+///      array encoded as a string, e.g.
+///      `"sandbox_cmd": "[\"bwrap\", \"--\"]"`. A malformed
+///      settings file, a non-string sandbox_cmd or invalid JSON
+///      inside the string is likewise a sandbox error. An empty
+///      cwd means "inherit" and skips the settings lookup (there
+///      is no project directory to read). Env always wins.
+///   3. neither configured: no wrapper, historic direct spawn.
+///
+/// Template assembly (`assemble_sandbox_argv`): the target argv is
+/// inserted immediately after the FIRST literal "--" element of
+/// the template when one is present (template tokens after it stay
+/// after the target), otherwise appended at the end. Example
+/// templates (argv written as JSON arrays; the seam does no
+/// placeholder expansion, so write literal paths for your cwd):
+///   bwrap:    ["bwrap","--ro-bind","/","/","--proc","/proc",
+///              "--dev","/dev","--tmpfs","/tmp","--unshare-all",
+///              "--die-with-parent","--"]
+///   firejail: ["firejail","--noprofile","--private=$HOME/sandbox-home"]
+///   docker:   ["docker","run","--rm","-i","--network=none",
+///              "--mount","type=bind,source=/work,target=/work",
+///              "-w","/work","myimage"]
+/// For run_shell the target argv is ["/bin/sh","-c",command], so
+/// docker-style templates end at the image name and the shell
+/// invocation becomes the container command; for run_argv the
+/// caller's argv is the target as-is. The target still runs with
+/// the scrubbed child env, the caller's cwd, own process group and
+/// the same timeout/cancel machinery (applied to the wrapper
+/// leader; group abort kills the group, wrapper included).
+///
+/// Scope v1: this seam covers ONLY run_argv/run_shell executions.
+/// Long-lived/interactive spawns that call std.sys.spawn_io
+/// directly (bash_persistent, terminal, jobs, acp_client) are NOT
+/// wrapped and get no sandbox coverage here; that is a deliberate
+/// non-goal of v1, not a silent gap to rely on: if you configure a
+/// wrapper expecting confinement, those paths run unwrapped.
 namespace subprocess
 
 /// Head+tail stream caps, reused from the bash tool: each captured
@@ -37,8 +105,12 @@ pub const subprocess.DEFAULT_TIMEOUT_MS: u64 = 120000u64;
 /// Outcome of one foreground run. `exit_code` -1 means no exit code
 /// (signal, timeout, cancel, or spawn/infra failure). `error` is ""
 /// on a normal run (including non-zero exits and timeouts), "spawn"
-/// when the child could not be started, and "infra" when the read /
-/// wait machinery failed mid-run.
+/// when the child could not be started, "infra" when the read /
+/// wait machinery failed mid-run, and "sandbox" when a configured
+/// sandbox wrapper could not be resolved/parsed/found (fail-closed:
+/// nothing was spawned; `error_message` names the reason and the
+/// same text is mirrored in `stderr_render` so existing renders
+/// that only look at stderr still surface it).
 pub struct subprocess.Result {
     pub stdout_render: str = "",
     pub stderr_render: str = "",
@@ -48,6 +120,7 @@ pub struct subprocess.Result {
     pub cancelled: bool = false,
     pub truncated: bool = false,
     pub error: str = "",
+    pub error_message: str = "",
 }
 
 /// Resolves a caller timeout: 0 means the subprocess default.
@@ -57,6 +130,255 @@ pub fn subprocess.effective_timeout_ms(timeout_ms: u64) -> u64 {
     } else {
         timeout_ms
     }
+}
+
+/// Env var carrying the sandbox wrapper template as a JSON array
+/// of strings. Highest-precedence sandbox configuration source.
+pub const subprocess.SANDBOX_ENV_VAR: str = "DSH_BLOOD_SANDBOX_CMD_JSON";
+
+/// Builds the fail-closed sandbox outcome: typed `error`, reason in
+/// `error_message`, mirrored into `stderr_render`. Nothing spawned.
+priv fn sandbox_error_result(message: str) -> subprocess.Result {
+    let result: subprocess.Result = subprocess.Result {}
+    result.error = "sandbox"
+    result.error_message = message.clone()
+    result.stderr_render = message.clone()
+    result
+}
+
+/// Outcome of parsing/resolving a sandbox template. A dedicated
+/// struct instead of the generic Result: this namespace's own
+/// `subprocess.Result` shadows the generic `Result` name here.
+/// `error == ""` with `argv` non-empty is a usable template;
+/// `error == ""` with `argv` empty means "no wrapper configured"
+/// (only resolve_* produces that); `error != ""` is the
+/// fail-closed reason naming the configuration source.
+pub struct subprocess.SandboxTemplate {
+    pub argv: Vec<str> = Vec.new(),
+    pub error: str = "",
+}
+
+priv fn subprocess.template_ok(argv: Vec<str>) -> subprocess.SandboxTemplate {
+    let t: subprocess.SandboxTemplate = subprocess.SandboxTemplate {}
+    t.argv = argv.clone()
+    t
+}
+
+priv fn subprocess.template_err(message: str) -> subprocess.SandboxTemplate {
+    let t: subprocess.SandboxTemplate = subprocess.SandboxTemplate {}
+    t.error = message.clone()
+    t
+}
+
+/// Parses one sandbox template text: a JSON array of non-empty
+/// strings (argv[0] is the wrapper program). Pure (no env, no I/O)
+/// so the fail-loud contract is testable without spawning. Empty
+/// text, invalid JSON, a non-array document, an empty array, or a
+/// non-string/blank element are all errors naming the problem; the
+/// caller prefixes the configuration source (env var name or the
+/// settings field/file). There is no Ok(empty) parse: "no wrapper
+/// configured" is represented by the caller not calling this.
+pub fn subprocess.parse_sandbox_template(text: str) -> subprocess.SandboxTemplate {
+    if text.trim().len() == 0u64 {
+        return subprocess.template_err("sandbox template is empty (must be a JSON array of strings)")
+    }
+    let decoded: std.json.Value = try {
+        std.json.decode<std.json.Value>(text.clone())?
+    } catch {
+        std.json.Bad { .. } => return subprocess.template_err("sandbox template must be a JSON array of strings (invalid JSON)"),
+    }
+    match decoded {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return subprocess.template_err("sandbox template must be a non-empty JSON array of strings")
+            }
+            let list_val: std.json.Value = .List { items: items.clone() }
+            let argv: Vec<str> = Vec.new()
+            for i in 0u64..items.len() {
+                let item: std.json.Value = match try list_val.at(i) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                match item {
+                    .Str { value } => {
+                        if value.trim().len() == 0u64 {
+                            return subprocess.template_err("sandbox template must be a JSON array of non-empty strings (element ${i} is blank)")
+                        }
+                        argv.push(value.clone())
+                    },
+                    _ => return subprocess.template_err("sandbox template must be a JSON array of strings (element ${i} is not a string)"),
+                }
+            }
+            subprocess.template_ok(argv.clone())
+        },
+        _ => subprocess.template_err("sandbox template must be a JSON array of strings"),
+    }
+}
+
+/// Assembles the wrapped argv: target inserted immediately after
+/// the FIRST literal "--" element of the template when present
+/// (template tokens after the separator stay after the target),
+/// otherwise appended at the end. Pure.
+pub fn subprocess.assemble_sandbox_argv(template: Vec<str>, target: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let sep_idx: u64 = 0u64
+    let found_sep: bool = false
+    for i in 0u64..template.len() {
+        let tok: str = template.get_cloned(i) ?? ""
+        if !found_sep && tok == "--" {
+            sep_idx = i
+            found_sep = true
+        }
+    }
+    if found_sep {
+        for i in 0u64..template.len() {
+            out.push(template.get_cloned(i) ?? "")
+            if i == sep_idx {
+                for t in target.clone() {
+                    out.push(t.clone())
+                }
+            }
+        }
+    } else {
+        for tok in template.clone() {
+            out.push(tok.clone())
+        }
+        for t in target.clone() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Reads one small text file through the existing spawn machinery
+/// (`/bin/cat` via run_command, scrubbed env, 5s budget): Some(text)
+/// when the file was read, None when it does not exist, Err text
+/// when it exists but cannot be read. Deliberately NOT std.sys.Fs:
+/// adding Fs to this seam's needs would propagate an Fs
+/// requirement onto every existing caller (web curl, jobs kill,
+/// grep) through the tools layer, widening the capability surface
+/// for a read the Process capability already covers. Settings
+/// files are small; the run_command stream cap applies, so a
+/// settings file past the cap surfaces as a loud parse error in
+/// the caller rather than silent truncation of a layer.
+priv fn subprocess.read_settings_text(path: str) -> (Option<str>, str) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cmd: std.sys.Command = std.sys.command("/bin/cat".clone())
+    std.sys.arg(mut cmd, path.clone())
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    let r: subprocess.Result = subprocess.run_command(cmd, 5000u64, std.sync.Atomic.new<bool>(false))
+    if r.timed_out || r.cancelled || r.error.len() > 0u64 {
+        return (Option.None, "cannot read settings file (cat ${r.error} failure)".clone())
+    }
+    if r.exit_code != 0i64 {
+        if r.stderr_render.contains("No such file or directory") {
+            return (Option.None, "".clone())
+        }
+        return (Option.None, "cannot read settings file: ${r.stderr_render.trim()}".clone())
+    }
+    (Option.Some { value: r.stdout_render.clone() }, "".clone())
+}
+
+/// sandbox_cmd from ONE settings file layer, encoded as a
+/// SandboxTemplate: argv == [value] when the layer sets the field
+/// (value may be ""), argv empty when the layer/file is absent or
+/// the field is unset/null, error naming the file when the file
+/// exists but cannot be read or parsed (wrong-typed sandbox_cmd
+/// included: parse_layer requires a string and fails loud).
+priv fn subprocess.settings_layer_sandbox_cmd(path: str) -> subprocess.SandboxTemplate needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let texts: (Option<str>, str) = subprocess.read_settings_text(path.clone())
+    if texts.1.len() > 0u64 {
+        return subprocess.template_err("Error: sandbox wrapper not applied: settings file ${path}: ${texts.1}")
+    }
+    match texts.0.clone() {
+        .None => subprocess.template_ok(Vec.new()),
+        .Some(text) => {
+            let layer: settings.Layer = try {
+                settings.parse_layer(text.clone(), path.clone())?
+            } catch {
+                e => return subprocess.template_err("Error: sandbox wrapper not applied: settings file ${path} failed to parse (${e.message()})"),
+            }
+            match layer.sandbox_cmd.clone() {
+                .Some(v) => {
+                    let argv: Vec<str> = Vec.new()
+                    argv.push(v.clone())
+                    subprocess.template_ok(argv.clone())
+                },
+                .None => subprocess.template_ok(Vec.new()),
+            }
+        },
+    }
+}
+
+/// Resolves the configured sandbox template for one run:
+/// env DSH_BLOOD_SANDBOX_CMD_JSON > settings sandbox_cmd (user
+/// layer under $HOME, then project layer under a non-empty cwd;
+/// project wins when it sets the field, empty cwd = inherit and
+/// no project lookup) > none (empty argv, no error). Every
+/// configured-but-broken source is an error naming the source;
+/// the caller turns it into the fail-closed sandbox outcome.
+priv fn subprocess.resolve_sandbox_template(cwd: str) -> subprocess.SandboxTemplate needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match std.sys.Env.var(subprocess.SANDBOX_ENV_VAR.clone()) {
+        .Some(raw) => {
+            let parsed: subprocess.SandboxTemplate = subprocess.parse_sandbox_template(raw.clone())
+            if parsed.error.len() > 0u64 {
+                return subprocess.template_err("Error: sandbox wrapper not applied: env var ${subprocess.SANDBOX_ENV_VAR} ${parsed.error}")
+            }
+            parsed
+        },
+        .None => {
+            if cwd.trim().len() == 0u64 {
+                return subprocess.template_ok(Vec.new())
+            }
+            let project_path: str = settings.project_settings_path(cwd.clone())
+            let project: subprocess.SandboxTemplate = subprocess.settings_layer_sandbox_cmd(project_path.clone())
+            if project.error.len() > 0u64 {
+                return project
+            }
+            let home: str = match std.sys.Env.var("HOME") {
+                .Some(h) => h.clone(),
+                .None => "".clone(),
+            }
+            let user: subprocess.SandboxTemplate = if home.trim().len() == 0u64 {
+                subprocess.template_ok(Vec.new())
+            } else {
+                subprocess.settings_layer_sandbox_cmd(settings.user_settings_path(home.clone()))
+            }
+            if user.error.len() > 0u64 {
+                return user
+            }
+            let winning: str = if project.argv.len() > 0u64 {
+                project.argv.get_cloned(0u64) ?? ""
+            } else if user.argv.len() > 0u64 {
+                user.argv.get_cloned(0u64) ?? ""
+            } else {
+                "".clone()
+            }
+            if winning.trim().len() == 0u64 {
+                return subprocess.template_ok(Vec.new())
+            }
+            let parsed: subprocess.SandboxTemplate = subprocess.parse_sandbox_template(winning.clone())
+            if parsed.error.len() > 0u64 {
+                return subprocess.template_err("Error: sandbox wrapper not applied: settings field 'sandbox_cmd' in ${project_path} ${parsed.error}; sandbox_cmd must be a string holding a JSON array of strings")
+            }
+            parsed
+        },
+    }
+}
+
+/// Resolves the wrapper for a target argv: empty argv + no error
+/// means no wrapper configured (run target directly); non-empty
+/// argv is the assembled wrapped argv; error is the fail-closed
+/// reason (malformed config). A wrapper program that does not
+/// exist is caught at spawn time by the caller (see run_argv).
+priv fn subprocess.sandbox_wrapped_argv(target: Vec<str>, cwd: str) -> subprocess.SandboxTemplate needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let resolved: subprocess.SandboxTemplate = subprocess.resolve_sandbox_template(cwd.clone())
+    if resolved.error.len() > 0u64 {
+        return resolved
+    }
+    if resolved.argv.len() == 0u64 {
+        return subprocess.template_ok(Vec.new())
+    }
+    subprocess.template_ok(subprocess.assemble_sandbox_argv(resolved.argv.clone(), target.clone()))
 }
 
 /// True when an env var name (case-insensitive) must never reach a
@@ -333,12 +655,10 @@ priv fn run_command(cmd: std.sys.Command, timeout_ms: u64, cancel: std.sync.Atom
     result
 }
 
-/// Runs an explicit argv (argv[0] is the program, looked up on the
-/// scrubbed PATH when bare) in `cwd` (empty = inherit) with the
-/// scrubbed child env, own process group, head+tail output caps and
-/// a cancel token polled between read slices. `timeout_ms` 0 selects
-/// DEFAULT_TIMEOUT_MS; callers apply their own caps via policy.
-pub fn subprocess.run_argv(
+/// Direct argv spawn (no sandbox resolution): the historic core.
+/// `run_argv` reaches this with either the caller's argv (no
+/// wrapper configured) or the assembled wrapped argv.
+priv fn subprocess.run_argv_direct(
     argv: Vec<str>,
     cwd: str,
     timeout_ms: u64,
@@ -360,10 +680,51 @@ pub fn subprocess.run_argv(
     subprocess.run_command(cmd, timeout_ms, cancel)
 }
 
+/// Runs an explicit argv (argv[0] is the program, looked up on the
+/// scrubbed PATH when bare) in `cwd` (empty = inherit) with the
+/// scrubbed child env, own process group, head+tail output caps and
+/// a cancel token polled between read slices. `timeout_ms` 0 selects
+/// DEFAULT_TIMEOUT_MS; callers apply their own caps via policy.
+/// Phase 5: when a sandbox wrapper is configured (env
+/// DSH_BLOOD_SANDBOX_CMD_JSON > settings sandbox_cmd for a
+/// non-empty cwd) the argv runs through the wrapper; a broken or
+/// missing wrapper is a fail-closed "sandbox" error outcome and
+/// the target is never spawned directly. A pre-set cancel token is
+/// still honored inside run_command before anything spawns.
+pub fn subprocess.run_argv(
+    argv: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+    cancel: std.sync.Atomic<bool>,
+) -> subprocess.Result needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let result: subprocess.Result = subprocess.Result {}
+    if argv.len() == 0u64 {
+        result.error = "spawn"
+        return result
+    }
+    let wrapped_t: subprocess.SandboxTemplate = subprocess.sandbox_wrapped_argv(argv.clone(), cwd.clone())
+    if wrapped_t.error.len() > 0u64 {
+        return subprocess.sandbox_error_result(wrapped_t.error.clone())
+    }
+    if wrapped_t.argv.len() > 0u64 {
+        let r: subprocess.Result = subprocess.run_argv_direct(wrapped_t.argv.clone(), cwd.clone(), timeout_ms, cancel)
+        if r.error == "spawn" {
+            return subprocess.sandbox_error_result("Error: sandbox wrapper not applied: wrapper program '${wrapped_t.argv.get_cloned(0u64) ?? ""}' could not be started (not found on PATH or not executable); refusing to run unsandboxed")
+        }
+        r
+    } else {
+        subprocess.run_argv_direct(argv.clone(), cwd.clone(), timeout_ms, cancel)
+    }
+}
+
 /// Runs a shell command string (POSIX `/bin/sh -c -- <script>`) with
 /// the same hardening as `run_argv`. This is the entry point the bash
 /// tool delegates to; behavior is byte-identical to the historic
-/// bash_core spawn loop.
+/// bash_core spawn loop when no sandbox wrapper is configured.
+/// Phase 5: with a wrapper configured, the target argv is
+/// ["/bin/sh","-c",command] assembled through the template (the
+/// bash tool's invocation reaches the wrapper the same way);
+/// broken/missing wrapper config fails closed as in run_argv.
 pub fn subprocess.run_shell(
     command: str,
     cwd: str,
@@ -375,12 +736,28 @@ pub fn subprocess.run_shell(
         result.error = "spawn"
         return result
     }
-    let cmd: std.sys.Command = std.sys.shell_command(command.clone())
-    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
-    if cwd.len() > 0u64 {
-        std.sys.in_dir(mut cmd, cwd.clone())
+    let target: Vec<str> = Vec.new()
+    target.push("/bin/sh".clone())
+    target.push("-c".clone())
+    target.push(command.clone())
+    let wrapped_t: subprocess.SandboxTemplate = subprocess.sandbox_wrapped_argv(target.clone(), cwd.clone())
+    if wrapped_t.error.len() > 0u64 {
+        return subprocess.sandbox_error_result(wrapped_t.error.clone())
     }
-    subprocess.run_command(cmd, timeout_ms, cancel)
+    if wrapped_t.argv.len() > 0u64 {
+        let r: subprocess.Result = subprocess.run_argv_direct(wrapped_t.argv.clone(), cwd.clone(), timeout_ms, cancel)
+        if r.error == "spawn" {
+            return subprocess.sandbox_error_result("Error: sandbox wrapper not applied: wrapper program '${wrapped_t.argv.get_cloned(0u64) ?? ""}' could not be started (not found on PATH or not executable); refusing to run unsandboxed")
+        }
+        r
+    } else {
+        let cmd: std.sys.Command = std.sys.shell_command(command.clone())
+        cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+        if cwd.len() > 0u64 {
+            std.sys.in_dir(mut cmd, cwd.clone())
+        }
+        subprocess.run_command(cmd, timeout_ms, cancel)
+    }
 }
 
 /// Convenience non-cancellable argv run with a never-set token.
@@ -540,4 +917,203 @@ test "env scrub delegate matches bash historic deny list" {
     assert !joined.contains("LD_DEBUG_ALL")
     assert subprocess.env_name_denied("custom_token")
     assert !subprocess.env_name_denied("HOME")
+}
+
+test "sandbox template parse accepts JSON argv and rejects malformed shapes" {
+    let ok: subprocess.SandboxTemplate = subprocess.parse_sandbox_template("[\"bwrap\",\"--ro-bind\",\"/\",\"/\",\"--\"]")
+    assert ok.error == ""
+    assert ok.argv.len() == 5u64
+    assert ok.argv.get_cloned(0u64) == Option.Some { value: "bwrap".clone() }
+    assert ok.argv.get_cloned(4u64) == Option.Some { value: "--".clone() }
+    let bads: Vec<str> = Vec.new()
+    bads.push("".clone())
+    bads.push("not-json".clone())
+    bads.push("{}".clone())
+    bads.push("[]".clone())
+    bads.push("[\"bwrap\",42]".clone())
+    bads.push("[\"bwrap\",\" \"]".clone())
+    bads.push("\"bwrap\"".clone())
+    for bad in bads.clone() {
+        let t: subprocess.SandboxTemplate = subprocess.parse_sandbox_template(bad.clone())
+        assert t.error.len() > 0u64
+        assert t.argv.len() == 0u64
+    }
+}
+
+test "sandbox assemble inserts target after first separator else at end" {
+    let joined: str = ""
+    let check: Vec<str> = subprocess.assemble_sandbox_argv(["bwrap".clone(), "--ro-bind".clone(), "/".clone(), "--".clone()], ["/bin/echo".clone(), "ok".clone()])
+    for a in check.clone() {
+        if joined.len() > 0u64 {
+            joined.push(",")
+        }
+        joined.push(a.clone())
+    }
+    assert joined == "bwrap,--ro-bind,/,--,/bin/echo,ok"
+    let joined2: str = ""
+    let check2: Vec<str> = subprocess.assemble_sandbox_argv(["wrap".clone(), "--".clone(), "tail".clone()], ["t".clone()])
+    for a in check2.clone() {
+        if joined2.len() > 0u64 {
+            joined2.push(",")
+        }
+        joined2.push(a.clone())
+    }
+    assert joined2 == "wrap,--,t,tail"
+    let joined3: str = ""
+    let check3: Vec<str> = subprocess.assemble_sandbox_argv(["wrap".clone(), "-i".clone()], ["t".clone(), "x".clone()])
+    for a in check3.clone() {
+        if joined3.len() > 0u64 {
+            joined3.push(",")
+        }
+        joined3.push(a.clone())
+    }
+    assert joined3 == "wrap,-i,t,x"
+    let joined4: str = ""
+    let check4: Vec<str> = subprocess.assemble_sandbox_argv(["wrap".clone(), "--".clone(), "--".clone()], ["t".clone()])
+    for a in check4.clone() {
+        if joined4.len() > 0u64 {
+            joined4.push(",")
+        }
+        joined4.push(a.clone())
+    }
+    assert joined4 == "wrap,--,t,--"
+}
+
+/// Fake external wrapper used by the sandbox integration tests:
+/// records its argv (and the target after "--") to $WRAP_REC, then
+/// execs the target so stdout/exit pass through the seam.
+priv fn sandbox_test_wrapper_text() -> str {
+    let s: str = ""
+    s.push("import os, sys\n")
+    s.push("raw = sys.argv[1:]\n")
+    s.push("sep = raw.index('--') if '--' in raw else -1\n")
+    s.push("target = raw[sep + 1:] if sep >= 0 else raw\n")
+    s.push("with open(os.environ['WRAP_REC'], 'a') as f:\n")
+    s.push("    f.write('ARGV=' + repr(sys.argv) + '\\n')\n")
+    s.push("    f.write('TARGET=' + ' '.join(target) + '\\n')\n")
+    s.push("os.execvp(target[0], target)\n")
+    s.clone()
+}
+
+test "sandbox wrapper from env wraps run_argv and passes output through" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-sandbox-env")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let wrapper_path: str = std.path.join(td.path(), "fake_wrap.py")
+        let rec_path: str = std.path.join(td.path(), "record.txt")
+        std.sys.write_text(wrapper_path.clone(), sandbox_test_wrapper_text().clone())?
+        let tmpl: str = "[\"/usr/bin/python3\",\""
+        tmpl.push(wrapper_path.clone())
+        tmpl.push("\",\"--\"]")
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("WRAP_REC", rec_path.clone()),
+            ("DSH_BLOOD_SANDBOX_CMD_JSON", tmpl.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let argv: Vec<str> = Vec.new()
+            argv.push("/bin/echo")
+            argv.push("ok")
+            let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "", 5000u64)
+            assert r.error == ""
+            assert r.exit_code == 0i64
+            assert r.stdout_render == "ok\n"
+        }
+        let rec: str = std.sys.Fs.read_text(rec_path.clone())?
+        assert rec.contains("'--'")
+        assert rec.contains("TARGET=/bin/echo ok")
+    }
+}
+
+test "sandbox wrapper from project settings wraps run_argv for that cwd" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-sandbox-settings")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let wrapper_path: str = std.path.join(td.path(), "fake_wrap.py")
+        let rec_path: str = std.path.join(td.path(), "record.txt")
+        std.sys.write_text(wrapper_path.clone(), sandbox_test_wrapper_text().clone())?
+        let proj: str = std.path.join(td.path(), "proj")
+        std.sys.Fs.make_dir_all(std.path.join(proj.clone(), ".dsh-blood"))?
+        let content: str = "{\"sandbox_cmd\":\"[\\\"/usr/bin/python3\\\",\\\""
+        content.push(wrapper_path.clone())
+        content.push("\\\",\\\"--\\\"]\"}")
+        std.sys.write_text(settings.project_settings_path(proj.clone()), content.clone())?
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("WRAP_REC", rec_path.clone()),
+            ("HOME", std.path.join(td.path(), "nohome")),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let argv: Vec<str> = Vec.new()
+            argv.push("/bin/echo")
+            argv.push("via-settings")
+            let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), proj.clone(), 8000u64)
+            assert r.error == ""
+            assert r.exit_code == 0i64
+            assert r.stdout_render == "via-settings\n"
+        }
+        let rec: str = std.sys.Fs.read_text(rec_path.clone())?
+        assert rec.contains("TARGET=/bin/echo via-settings")
+    }
+}
+
+test "malformed sandbox env template fails closed naming the env var and spawns nothing" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("DSH_BLOOD_SANDBOX_CMD_JSON", "not-json"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let argv: Vec<str> = Vec.new()
+            argv.push("/bin/echo")
+            argv.push("should-not-run")
+            let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "", 5000u64)
+            assert r.error == "sandbox"
+            assert r.error_message.contains("DSH_BLOOD_SANDBOX_CMD_JSON")
+            assert r.stderr_render.contains("DSH_BLOOD_SANDBOX_CMD_JSON")
+            assert r.stdout_render == ""
+            assert r.exit_code == -1i64
+        }
+    }
+}
+
+test "malformed settings sandbox_cmd fails closed naming the field" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-sandbox-badsettings")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), ".dsh-blood"))?
+        std.sys.write_text(settings.project_settings_path(td.path()), "{\"sandbox_cmd\":\"not-json\"}")?
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", std.path.join(td.path(), "nohome")),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let argv: Vec<str> = Vec.new()
+            argv.push("/bin/echo")
+            argv.push("should-not-run")
+            let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), td.path(), 5000u64)
+            assert r.error == "sandbox"
+            assert r.error_message.contains("sandbox_cmd")
+            assert r.stdout_render == ""
+        }
+    }
+}
+
+test "missing sandbox wrapper program fails closed naming the wrapper" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("DSH_BLOOD_SANDBOX_CMD_JSON", "[\"/nonexistent/dsh-wrap-xyz\",\"--\"]"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let argv: Vec<str> = Vec.new()
+            argv.push("/bin/echo")
+            argv.push("should-not-run")
+            let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "", 5000u64)
+            assert r.error == "sandbox"
+            assert r.error_message.contains("/nonexistent/dsh-wrap-xyz")
+            assert r.stdout_render == ""
+            assert r.exit_code == -1i64
+        }
+    }
 }

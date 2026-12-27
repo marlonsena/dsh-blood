@@ -1,0 +1,609 @@
+/// External PreToolUse/PostToolUse command hooks (GAP-MOTOR 2.3,
+/// phase 5): the Claude Code hook protocol subset v1. Hooks are
+/// declared in settings (`settings.hooks`, see settings.blood) as
+/// `{event, matcher, command, timeout_ms?}` records and run as shell
+/// commands (`bash -c <command>`) around every tool execution in
+/// agent dispatch:
+///
+///   validate -> plan gate -> approval consult -> internal data
+///   hooks -> external PreToolUse -> execute -> external
+///   PostToolUse -> guard reminder
+///
+/// Protocol v1 (deliberately small):
+/// - Each hook receives one JSON payload on stdin:
+///   PreToolUse:  {tool_name, tool_input: <parsed args object>, cwd}
+///   PostToolUse: same, plus {tool_result: <result text>, is_error}
+/// - PreToolUse decision is read from stdout JSON when present:
+///   `{"continue": false, "reason": "..."}` denies the call with
+///   that reason; Claude-style `{"decision": "deny", "reason": ...}`
+///   is also honored. `{"continue": true}`, empty stdout and invalid
+///   JSON on stdout all ALLOW (invalid stdout is not a failure: the
+///   hook ran fine, it just did not speak the decision protocol;
+///   stderr on a zero exit is ignored).
+/// - Fail closed on hook crash: a nonzero exit, a timeout, or a
+///   spawn failure DENIES the call (PreToolUse), with the hook
+///   command and a stderr excerpt as the reason. A hook that cannot
+///   run must never silently become an allow.
+/// - PostToolUse never fails the turn: stdout text (trimmed) is
+///   appended to the tool result as `\n[hook:<command>] <stdout>`,
+///   and any hook failure appends `\n[hook error <command>: ...]`
+///   instead. The appended text rides the existing tool/result
+///   session event, so model-visible implies logged with no new
+///   event type. PostToolUse stdout is appended verbatim (there is
+///   no blocking decision in v1; a PostToolUse `continue:false`
+///   does not retroactively un-run the tool).
+///
+/// Execution seam: hooks run through `std.sys.spawn_io` with a stdin
+/// pipe (payload written, then stdin closed), the scrubbed child
+/// env from the shared subprocess capability, own process group (a
+/// timeout aborts the whole group), and head-capped capture
+/// (64KiB per stream, the rest drained and discarded). The
+/// foreground helpers in subprocess.blood close stdin immediately
+/// and cannot feed a payload, so this module keeps its own small
+/// spawn loop over the same std.sys primitives and the same scrub.
+/// One documented v1 limit: the payload write happens before the
+/// read loop, so a hook that floods stdout before reading stdin
+/// with a >64KiB payload could deadlock; real hooks read stdin
+/// first (the Claude Code protocol shape), and payloads are the
+/// tool arguments/result, normally far below pipe capacity.
+namespace hooks
+
+/// Default per-hook timeout when a hook sets none (or 0).
+pub const hooks.DEFAULT_TIMEOUT_MS: u64 = 5000u64;
+
+/// Hard cap per hook, whatever settings say.
+pub const hooks.MAX_TIMEOUT_MS: u64 = 30000u64;
+
+/// Captured stdout/stderr cap per run (the rest is drained).
+pub const hooks.CAPTURE_CAP_BYTES: u64 = 65536u64;
+
+/// One external hook rule, as written in settings. `event` is
+/// "PreToolUse" or "PostToolUse"; `matcher` is a tool-name glob
+/// ("*" or "" matches every tool, one `*` wildcard segment is
+/// supported anywhere: "bash*", "*_create", "ba*h"); `command` is a
+/// shell command line run via `bash -c`; `timeout_ms` 0 selects
+/// DEFAULT_TIMEOUT_MS and larger values clamp to MAX_TIMEOUT_MS at
+/// run time (settings stores the written value verbatim).
+pub struct hooks.ExtHook {
+    pub event: str = "PreToolUse",
+    pub matcher: str = "*",
+    pub command: str = "",
+    pub timeout_ms: u64 = 0u64,
+}
+
+/// Outcome of a PreToolUse consultation: `allowed` false carries
+/// the hook-provided `reason` (or a default) and the denying
+/// `command`. Hook crashes/timeouts come back as Err(reason)
+/// instead; dispatch treats both as deny (see module docs).
+pub struct hooks.HookDecision {
+    pub allowed: bool = true,
+    pub reason: str = "",
+    pub command: str = "",
+}
+
+/// Raw outcome of one hook command run.
+pub struct hooks.RunResult {
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub exit_code: i64 = -1i64,
+    pub signal: u64 = 0u64,
+    pub timed_out: bool = false,
+    pub spawn_failed: bool = false,
+}
+
+/// Effective timeout for a hook: 0 means the default, anything
+/// above the cap clamps to it. Pure.
+pub fn hooks.effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        hooks.DEFAULT_TIMEOUT_MS
+    } else if timeout_ms > hooks.MAX_TIMEOUT_MS {
+        hooks.MAX_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+/// Tool-name glob match: `*` matches any (possibly empty) run of
+/// characters, every other byte matches literally; "*" and ""
+/// match everything. Single-star backtracking scan over bytes.
+pub fn hooks.matcher_matches(matcher: str, tool_name: str) -> bool {
+    if matcher.len() == 0u64 || matcher.clone() == "*" {
+        return true
+    }
+    let mlen: u64 = matcher.len()
+    let tlen: u64 = tool_name.len()
+    let mi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_star: bool = false
+    let star_mi: u64 = 0u64
+    let star_ti: u64 = 0u64
+    while ti < tlen {
+        if mi < mlen && matcher.byte(mi) != 42u8 && matcher.byte(mi) == tool_name.byte(ti) {
+            mi = mi + 1u64
+            ti = ti + 1u64
+        } else if mi < mlen && matcher.byte(mi) == 42u8 {
+            has_star = true
+            star_mi = mi
+            star_ti = ti
+            mi = mi + 1u64
+        } else if has_star {
+            mi = star_mi + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while mi < mlen && matcher.byte(mi) == 42u8 {
+        mi = mi + 1u64
+    }
+    mi == mlen
+}
+
+/// True when `hook` applies to `event` + `tool_name`. Pure.
+pub fn hooks.applies(hook: hooks.ExtHook, event: str, tool_name: str) -> bool {
+    if hook.event.clone() != event {
+        return false
+    }
+    hooks.matcher_matches(hook.matcher.clone(), tool_name.clone())
+}
+
+priv fn hooks.js(s: str) -> str {
+    match try wire.json_string(s) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"",
+    }
+}
+
+/// The parsed tool-arguments object re-encoded as JSON, or "null"
+/// when `args_json` is not parseable JSON (dispatch validates
+/// arguments before hooks run; direct callers get null rather than
+/// a malformed payload).
+priv fn hooks.args_object_json(args_json: str) -> str {
+    let v: std.json.Value = try {
+        std.json.decode<std.json.Value>(args_json.clone())?
+    } catch {
+        std.json.Bad { .. } => return "null".clone(),
+    }
+    std.json.Value.encode(v.clone())
+}
+
+priv fn hooks.pre_payload(tool_name: str, args_json: str, cwd: str) -> str {
+    "{\"tool_name\":${hooks.js(tool_name.clone())},\"tool_input\":${hooks.args_object_json(args_json.clone())},\"cwd\":${hooks.js(cwd.clone())}}"
+}
+
+priv fn hooks.post_payload(tool_name: str, args_json: str, result_text: str, is_error: bool, cwd: str) -> str {
+    let err: str = if is_error { "true".clone() } else { "false".clone() }
+    "{\"tool_name\":${hooks.js(tool_name.clone())},\"tool_input\":${hooks.args_object_json(args_json.clone())},\"cwd\":${hooks.js(cwd.clone())},\"tool_result\":${hooks.js(result_text.clone())},\"is_error\":${err}}"
+}
+
+/// Appends `chunk` to `cur` up to the capture cap (byte-wise; a cut
+/// multi-byte UTF-8 sequence at the cap boundary is repaired by the
+/// lossy decode at materialization time in the caller, which keeps
+/// `cur` as str so the slice here relies on str slicing semantics).
+priv fn hooks.append_capped(move cur: str, chunk: str) -> str {
+    if cur.len() >= hooks.CAPTURE_CAP_BYTES || chunk.len() == 0u64 {
+        return cur
+    }
+    let room: u64 = hooks.CAPTURE_CAP_BYTES - cur.len()
+    let take: u64 = if chunk.len() < room { chunk.len() } else { room }
+    let out: str = cur.clone()
+    out.push(chunk[0u64..take].clone())
+    out
+}
+
+/// Short single excerpt of hook stderr/stdout for error text:
+/// trimmed, capped at 500 chars.
+priv fn hooks.excerpt(text: str) -> str {
+    let t: str = text.trim().clone()
+    if t.len() <= 500u64 {
+        t
+    } else {
+        t[0u64..500u64].clone()
+    }
+}
+
+/// Runs one hook command via `bash -c` with `payload` on stdin,
+/// scrubbed env, own process group, per-hook timeout and capped
+/// capture. Mirrors the subprocess.blood loop shape (50ms stdout
+/// slices, timeout aborts the group, buffered pipe output drained
+/// after a clean exit).
+priv fn hooks.run_command(command: str, payload: str, cwd: str, timeout_ms: u64) -> hooks.RunResult needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let result: hooks.RunResult = hooks.RunResult {}
+    if command.len() == 0u64 {
+        result.spawn_failed = true
+        return result
+    }
+    let cmd: std.sys.Command = std.sys.command("bash".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, command.clone())
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(_) => {
+            result.spawn_failed = true
+            return result
+        },
+    }
+    // Feed the payload, then close stdin so the hook sees EOF.
+    let written: bool = try {
+        child.write_all(payload.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    child.close_stdin()
+    if !written {
+        std.sys.IoChild.abort(move child)
+        result.spawn_failed = true
+        return result
+    }
+    let out_text: str = ""
+    let err_text: str = ""
+    let scratch_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started: u64 = std.sys.Clock.now()
+    let exited: bool = false
+    while !exited {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+        if elapsed_ms > timeout_ms {
+            result.timed_out = true
+            break
+        }
+        let n_out: u64 = match try child.read_stdout_within(mut scratch_out, 50_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => 0u64,
+                }
+            },
+        }
+        if n_out > 0u64 {
+            out_text = hooks.append_capped(out_text.clone(), std.text.from_utf8_lossy(scratch_out.view_of()))
+            scratch_out.clear()
+        }
+        let n_err: u64 = match try child.read_stderr_within(mut scratch_err, 1_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => 0u64,
+                }
+            },
+        }
+        if n_err > 0u64 {
+            err_text = hooks.append_capped(err_text.clone(), std.text.from_utf8_lossy(scratch_err.view_of()))
+            scratch_err.clear()
+        }
+        match try child.try_wait() {
+            .Ok(.Some(exit)) => {
+                exited = true
+                match exit {
+                    std.sys.Exit.Code { code } => result.exit_code = code.to_i64(),
+                    std.sys.Exit.Signal { number } => result.signal = number.to_u64(),
+                    std.sys.Exit.Unknown => (),
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => (),
+        }
+    }
+    if result.timed_out {
+        std.sys.IoChild.abort(move child)
+        result.stdout = out_text
+        result.stderr = err_text
+        return result
+    }
+    // Drain whatever is still buffered after a clean exit, then
+    // close (feeding any remainder the close returns, exactly like
+    // subprocess.blood does).
+    let drain_rounds: u64 = 0u64
+    while drain_rounds < 1000u64 {
+        let a: u64 = match try child.read_stdout_some(mut scratch_out) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        if a > 0u64 {
+            out_text = hooks.append_capped(out_text.clone(), std.text.from_utf8_lossy(scratch_out.view_of()))
+            scratch_out.clear()
+        }
+        let b: u64 = match try child.read_stderr_some(mut scratch_err) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        if b > 0u64 {
+            err_text = hooks.append_capped(err_text.clone(), std.text.from_utf8_lossy(scratch_err.view_of()))
+            scratch_err.clear()
+        }
+        if a == 0u64 && b == 0u64 {
+            break
+        }
+        drain_rounds = drain_rounds + 1u64
+    }
+    let out: std.sys.Output = match try std.sys.IoChild.close(move child) {
+        .Ok(o) => o,
+        .Err(_) => {
+            result.stdout = out_text
+            result.stderr = err_text
+            return result
+        },
+    }
+    if out.stdout.len() > 0u64 {
+        out_text = hooks.append_capped(out_text.clone(), std.text.from_utf8_lossy(out.stdout.clone()))
+    }
+    if out.stderr.len() > 0u64 {
+        err_text = hooks.append_capped(err_text.clone(), std.text.from_utf8_lossy(out.stderr.clone()))
+    }
+    if out.timed_out {
+        result.timed_out = true
+    }
+    result.stdout = out_text
+    result.stderr = err_text
+    result
+}
+
+priv fn hooks.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+/// Parses a PreToolUse stdout decision: (deny, reason). Anything
+/// that is not an explicit deny (empty, invalid JSON, continue
+/// true, decision allow/other, non-object) allows.
+priv fn hooks.pre_stdout_decision(stdout: str) -> (bool, str) {
+    let text: str = stdout.trim().clone()
+    if text.len() == 0u64 {
+        return (false, "".clone())
+    }
+    let v: std.json.Value = try {
+        std.json.decode<std.json.Value>(text.clone())?
+    } catch {
+        std.json.Bad { .. } => return (false, "".clone()),
+    }
+    match v.clone() {
+        .Object { .. } => (),
+        _ => return (false, "".clone()),
+    }
+    let reason: str = match hooks.jget(v.clone(), "reason") {
+        .Some(.Str { value }) => value,
+        _ => "".clone(),
+    }
+    match hooks.jget(v.clone(), "continue") {
+        .Some(.Bool { value }) => {
+            if value {
+                (false, "".clone())
+            } else {
+                (true, reason.clone())
+            }
+        },
+        .None => match hooks.jget(v.clone(), "decision") {
+            .Some(.Str { value }) => {
+                if value.clone() == "deny" {
+                    (true, reason.clone())
+                } else {
+                    (false, "".clone())
+                }
+            },
+            _ => (false, "".clone()),
+        },
+        .Some(_) => (false, "".clone()),
+    }
+}
+
+/// Runs every matching PreToolUse hook in order. The first explicit
+/// deny wins; a hook crash/timeout/spawn failure denies fail-closed
+/// as Err(command + excerpt). Ok(allowed) means no hook objected.
+pub fn hooks.run_pre_hooks(hook_list: Vec<hooks.ExtHook>, tool_name: str, args_json: str, cwd: str) -> Result<hooks.HookDecision, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let payload: str = hooks.pre_payload(tool_name.clone(), args_json.clone(), cwd.clone())
+    for hook in hook_list.clone() {
+        if !hooks.applies(hook.clone(), "PreToolUse", tool_name.clone()) {
+            continue
+        }
+        let limit_ms: u64 = hooks.effective_timeout_ms(hook.timeout_ms)
+        let r: hooks.RunResult = hooks.run_command(hook.command.clone(), payload.clone(), cwd.clone(), limit_ms)
+        if r.spawn_failed {
+            return Result.Err("hook '${hook.command}' failed to run (spawn/write failure)")
+        }
+        if r.timed_out {
+            return Result.Err("hook '${hook.command}' timed out after ${limit_ms}ms")
+        }
+        if r.exit_code != 0i64 {
+            let why: str = hooks.excerpt(r.stderr.clone())
+            if why.len() > 0u64 {
+                return Result.Err("hook '${hook.command}' exited ${r.exit_code}: ${why}")
+            }
+            return Result.Err("hook '${hook.command}' exited ${r.exit_code}")
+        }
+        let (deny, reason_in): (bool, str) = hooks.pre_stdout_decision(r.stdout.clone())
+        if deny {
+            let reason: str = if reason_in.len() > 0u64 { reason_in.clone() } else { "denied by hook".clone() }
+            return Result.Ok(hooks.HookDecision { allowed: false, reason, command: hook.command.clone() })
+        }
+    }
+    Result.Ok(hooks.HookDecision { allowed: true, reason: "".clone(), command: "".clone() })
+}
+
+/// Runs every matching PostToolUse hook in order against the
+/// current result text (each hook sees prior hooks' appends) and
+/// returns the augmented text. Never signals failure: hook output
+/// appends as `[hook:<command>] <stdout>`, hook failures as
+/// `[hook error <command>: <excerpt>]`.
+pub fn hooks.run_post_hooks(hook_list: Vec<hooks.ExtHook>, tool_name: str, args_json: str, result_text: str, is_error: bool, cwd: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out: str = result_text.clone()
+    for hook in hook_list.clone() {
+        if !hooks.applies(hook.clone(), "PostToolUse", tool_name.clone()) {
+            continue
+        }
+        let payload: str = hooks.post_payload(tool_name.clone(), args_json.clone(), out.clone(), is_error, cwd.clone())
+        let limit_ms: u64 = hooks.effective_timeout_ms(hook.timeout_ms)
+        let r: hooks.RunResult = hooks.run_command(hook.command.clone(), payload.clone(), cwd.clone(), limit_ms)
+        if r.spawn_failed {
+            out.push("\n[hook error ${hook.command}: failed to run (spawn/write failure)]")
+            continue
+        }
+        if r.timed_out {
+            out.push("\n[hook error ${hook.command}: timed out after ${limit_ms}ms]")
+            continue
+        }
+        if r.exit_code != 0i64 {
+            let why: str = hooks.excerpt(r.stderr.clone())
+            if why.len() > 0u64 {
+                out.push("\n[hook error ${hook.command}: exited ${r.exit_code}: ${why}]")
+            } else {
+                out.push("\n[hook error ${hook.command}: exited ${r.exit_code}]")
+            }
+            continue
+        }
+        let text: str = r.stdout.trim().clone()
+        if text.len() > 0u64 {
+            out.push("\n[hook:${hook.command}] ${text}")
+        }
+    }
+    out
+}
+
+test "matcher_matches covers star, exact, prefix, suffix and infix globs" {
+    assert hooks.matcher_matches("*", "bash")
+    assert hooks.matcher_matches("", "bash")
+    assert hooks.matcher_matches("bash", "bash")
+    assert !hooks.matcher_matches("bash", "bash_persistent")
+    assert hooks.matcher_matches("bash*", "bash_persistent")
+    assert hooks.matcher_matches("*_create", "terminal_create")
+    assert !hooks.matcher_matches("*_create", "terminal_read")
+    assert hooks.matcher_matches("ba*h", "bash")
+    assert !hooks.matcher_matches("ba*h", "read")
+    assert hooks.matcher_matches("*", "")
+}
+
+test "effective_timeout_ms defaults 0 and clamps to the cap" {
+    assert hooks.effective_timeout_ms(0u64) == 5000u64
+    assert hooks.effective_timeout_ms(1200u64) == 1200u64
+    assert hooks.effective_timeout_ms(99999u64) == 30000u64
+    assert hooks.effective_timeout_ms(30000u64) == 30000u64
+}
+
+test "pre_stdout_decision: continue false and decision deny deny, the rest allows" {
+    let (d1, r1): (bool, str) = hooks.pre_stdout_decision("{\"continue\":false,\"reason\":\"nope\"}")
+    assert d1
+    assert r1 == "nope"
+    let (d2, _r2): (bool, str) = hooks.pre_stdout_decision("{\"continue\":true}")
+    assert !d2
+    let (d3, r3): (bool, str) = hooks.pre_stdout_decision("{\"decision\":\"deny\",\"reason\":\"bad\"}")
+    assert d3
+    assert r3 == "bad"
+    let (d4, _r4): (bool, str) = hooks.pre_stdout_decision("not json at all")
+    assert !d4
+    let (d5, _r5): (bool, str) = hooks.pre_stdout_decision("")
+    assert !d5
+    let (d6, _r6): (bool, str) = hooks.pre_stdout_decision("[1,2]")
+    assert !d6
+}
+
+test "run_pre_hooks feeds the stdin payload and allows a silent hook" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        // Exits 9 (crash-deny) unless the payload names the tool and
+        // carries the parsed args object: proves stdin is fed.
+        list.push(hooks.ExtHook { event: "PreToolUse", matcher: "bash", command: "python3 -c \"import sys; d=sys.stdin.read(); sys.exit(0 if ('\\\"tool_name\\\": \\\"bash\\\"' in d or '\\\"tool_name\\\":\\\"bash\\\"' in d) and 'echo hi' in d else 9)\"", timeout_ms: 5000u64 })
+        match hooks.run_pre_hooks(list.clone(), "bash", "{\"command\":\"echo hi\"}", "/tmp") {
+            .Ok(dec) => assert dec.allowed,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "run_pre_hooks denies on continue:false with the hook reason" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        list.push(hooks.ExtHook { event: "PreToolUse", matcher: "*", command: "python3 -c \"import json; print(json.dumps({'continue': False, 'reason': 'nope'}))\"", timeout_ms: 5000u64 })
+        match hooks.run_pre_hooks(list.clone(), "read", "{\"file_path\":\"x\"}", "/tmp") {
+            .Ok(dec) => {
+                assert !dec.allowed
+                assert dec.reason == "nope"
+                assert dec.command.contains("continue")
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "run_pre_hooks denies fail-closed when the hook crashes" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        list.push(hooks.ExtHook { event: "PreToolUse", matcher: "*", command: "python3 -c \"import sys; sys.stderr.write('boom'); sys.exit(3)\"", timeout_ms: 5000u64 })
+        match hooks.run_pre_hooks(list.clone(), "read", "{}", "/tmp") {
+            .Ok(dec) => assert dec.allowed == false && false,
+            .Err(e) => {
+                assert e.contains("boom")
+                assert e.contains("exited 3")
+            },
+        }
+    }
+}
+
+test "run_pre_hooks denies with a timeout reason when the hook sleeps" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        list.push(hooks.ExtHook { event: "PreToolUse", matcher: "*", command: "sleep 10", timeout_ms: 300u64 })
+        let started: u64 = std.sys.Clock.now()
+        match hooks.run_pre_hooks(list.clone(), "bash", "{}", "/tmp") {
+            .Ok(dec) => assert dec.allowed == false && false,
+            .Err(e) => assert e.contains("timed out"),
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000u64
+        assert elapsed_ms < 5000u64
+    }
+}
+
+test "run_pre_hooks allows invalid stdout JSON and skips non-matching hooks" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        list.push(hooks.ExtHook { event: "PreToolUse", matcher: "read", command: "exit 3", timeout_ms: 5000u64 })
+        list.push(hooks.ExtHook { event: "PreToolUse", matcher: "*", command: "echo not-json", timeout_ms: 5000u64 })
+        list.push(hooks.ExtHook { event: "PostToolUse", matcher: "*", command: "exit 4", timeout_ms: 5000u64 })
+        match hooks.run_pre_hooks(list.clone(), "bash", "{}", "/tmp") {
+            .Ok(dec) => assert dec.allowed,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "run_post_hooks appends stdout and never fails on hook errors" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        list.push(hooks.ExtHook { event: "PostToolUse", matcher: "*", command: "echo hook-out", timeout_ms: 5000u64 })
+        list.push(hooks.ExtHook { event: "PostToolUse", matcher: "*", command: "echo oops 1>&2; exit 2", timeout_ms: 5000u64 })
+        list.push(hooks.ExtHook { event: "PreToolUse", matcher: "*", command: "exit 5", timeout_ms: 5000u64 })
+        let out: str = hooks.run_post_hooks(list.clone(), "bash", "{\"command\":\"true\"}", "result-text", false, "/tmp")
+        assert out.starts_with("result-text")
+        assert out.contains("\n[hook:echo hook-out] hook-out")
+        assert out.contains("[hook error echo oops 1>&2; exit 2: exited 2: oops]")
+    }
+}
+
+test "run_post_hooks payload carries tool_result and is_error" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        list.push(hooks.ExtHook { event: "PostToolUse", matcher: "bash", command: "python3 -c \"import sys; print('PAYLOAD:' + sys.stdin.read())\"", timeout_ms: 5000u64 })
+        let out: str = hooks.run_post_hooks(list.clone(), "bash", "{}", "result-text", false, "/tmp")
+        assert out.contains("[hook:")
+        assert out.contains("PAYLOAD:")
+        assert out.contains("result-text")
+        assert out.contains("is_error")
+    }
+}

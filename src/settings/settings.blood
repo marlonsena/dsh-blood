@@ -11,7 +11,13 @@
 /// permission_timeout_s, stream_max_s, session_root, compression
 /// ("zstd" | "none"), credentials (name -> env var name, either a
 /// shorthand string or {"env": "VAR"}), presets (name -> subset of
-/// the scalar fields). JSON null for a scalar field means "not set
+/// the scalar fields), hooks (Phase 5 external PreToolUse/PostToolUse
+/// command hooks: an array of {event, matcher, command,
+/// timeout_ms?} objects, run by src/hooks/hooks.blood; a layer that
+/// sets the field replaces the whole list, sandbox_cmd (Phase 5 runner seam: a STRING
+/// holding a JSON array of strings, the external wrapper argv
+/// template consumed by the subprocess seam; see the sandbox note
+/// in src/subprocess/subprocess.blood). JSON null for a scalar field means "not set
 /// in this layer" (the lower layer/default still applies). Numbers
 /// must be non-negative integers exactly as written (1.5, -5 and
 /// "30" are loud errors, not coercions). Credentials merge per
@@ -48,9 +54,14 @@ pub struct settings.Settings {
     pub stream_max_s: u64 = 600u64,
     pub session_root: str = "",
     pub compression: str = "zstd",
+    pub sandbox_cmd: str = "",
     pub sources: Vec<(str, str)> = Vec.new(),
     pub credentials: Vec<(str, str)> = Vec.new(),
     pub presets: Vec<(str, settings.Preset)> = Vec.new(),
+    /// External command hooks (phase 5; see hooks.blood). A layer
+    /// that sets `hooks` replaces the whole list (even with []);
+    /// a layer that omits it inherits the lower layer's list.
+    pub hooks: Vec<hooks.ExtHook> = Vec.new(),
 }
 
 /// One named preset: a subset of the scalar fields. Fields left as
@@ -64,6 +75,7 @@ pub struct settings.Preset {
     pub stream_max_s: Option<u64> = Option.None,
     pub session_root: Option<str> = Option.None,
     pub compression: Option<str> = Option.None,
+    pub sandbox_cmd: Option<str> = Option.None,
 }
 
 /// One settings file layer before merging: every scalar optional,
@@ -77,8 +89,13 @@ pub struct settings.Layer {
     pub stream_max_s: Option<u64> = Option.None,
     pub session_root: Option<str> = Option.None,
     pub compression: Option<str> = Option.None,
+    pub sandbox_cmd: Option<str> = Option.None,
     pub credentials: Vec<(str, str)> = Vec.new(),
     pub presets: Vec<(str, settings.Preset)> = Vec.new(),
+    pub hooks: Vec<hooks.ExtHook> = Vec.new(),
+    /// True when this layer explicitly set `hooks` (even to []):
+    /// apply_layer then replaces the resolved list wholesale.
+    pub has_hooks: bool = false,
 }
 
 /// Typed settings failures. Messages name the file and the field
@@ -118,9 +135,11 @@ pub fn settings.default() -> settings.Settings {
         stream_max_s: settings.DEFAULT_STREAM_MAX_S,
         session_root: "".clone(),
         compression: settings.DEFAULT_COMPRESSION.clone(),
+        sandbox_cmd: "".clone(),
         sources: Vec.new(),
         credentials: Vec.new(),
         presets: Vec.new(),
+        hooks: Vec.new(),
     }
     let s: settings.Settings = settings.with_source(move s, "model", "default")
     let s: settings.Settings = settings.with_source(move s, "effort", "default")
@@ -129,7 +148,9 @@ pub fn settings.default() -> settings.Settings {
     let s: settings.Settings = settings.with_source(move s, "permission_timeout_s", "default")
     let s: settings.Settings = settings.with_source(move s, "stream_max_s", "default")
     let s: settings.Settings = settings.with_source(move s, "session_root", "default")
-    settings.with_source(move s, "compression", "default")
+    let s: settings.Settings = settings.with_source(move s, "compression", "default")
+    let s: settings.Settings = settings.with_source(move s, "sandbox_cmd", "default")
+    settings.with_source(move s, "hooks", "default")
 }
 
 priv fn settings.with_source(move s: settings.Settings, field: str, source: str) -> settings.Settings {
@@ -180,7 +201,7 @@ pub fn settings.summary(s: settings.Settings) -> str {
         }
         presets.push(pair.0.clone())
     }
-    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} credentials=[${names}] presets=[${presets}]"
+    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()}"
 }
 
 /// User settings path for a HOME value; "" when HOME is unset or
@@ -207,7 +228,7 @@ priv fn settings.aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
 
 priv fn settings.is_known_top_key(key: str) -> bool {
     match key {
-        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "credentials" | "presets" => true,
+        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "credentials" | "presets" | "hooks" => true,
         _ => false,
     }
 }
@@ -256,6 +277,7 @@ priv fn settings.parse_scalars(root: std.json.Value, path: str, label_prefix: st
         stream_max_s: settings.opt_u64_field(root.clone(), "stream_max_s", "${label_prefix}stream_max_s", path.clone())?,
         session_root: settings.opt_str_field(root.clone(), "session_root", "${label_prefix}session_root", path.clone())?,
         compression: settings.check_compression(settings.opt_str_field(root.clone(), "compression", "${label_prefix}compression", path.clone())?, "${label_prefix}compression", path.clone())?,
+        sandbox_cmd: settings.opt_str_field(root.clone(), "sandbox_cmd", "${label_prefix}sandbox_cmd", path.clone())?,
     }
     p
 }
@@ -302,6 +324,60 @@ priv fn settings.parse_credential_entry(name: str, v: std.json.Value, path: str)
     }
 }
 
+/// One hooks entry: an object with exactly the keys event,
+/// matcher, command, timeout_ms. `event` and `command` are required
+/// non-empty strings; event must be "PreToolUse" or "PostToolUse".
+/// `matcher` absent/null/empty means "*" (every tool);
+/// `timeout_ms` absent/null means 0 (hooks.DEFAULT_TIMEOUT_MS at
+/// run time; the written value is stored verbatim and clamped when
+/// the hook runs). Unknown inner keys fail loud like every other
+/// nested shape in this file.
+priv fn settings.parse_hook_entry(idx: u64, move v: std.json.Value, path: str) -> hooks.ExtHook fails { settings.SettingsError } {
+    let label: str = "hooks[${idx}]"
+    let obj: std.json.Value = settings.require_object(move v, label.clone(), path.clone())?
+    match obj.clone() {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k: str = keys.get(i)
+                match k.clone() {
+                    "event" | "matcher" | "command" | "timeout_ms" => (),
+                    _ => fail settings.SettingsError.UnknownKey { path: path.clone(), key: "${label}.${k}" },
+                }
+            }
+        },
+        _ => fail settings.SettingsError.WrongType { path: path.clone(), field: label.clone() },
+    }
+    let event: str = match settings.opt_str_field(obj.clone(), "event", "${label}.event", path.clone())? {
+        .Some(e) => {
+            if e.clone() != "PreToolUse" && e.clone() != "PostToolUse" {
+                fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.event", value: e.clone() }
+            }
+            e.clone()
+        },
+        .None => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.event" },
+    }
+    let command: str = match settings.opt_str_field(obj.clone(), "command", "${label}.command", path.clone())? {
+        .Some(c) => {
+            if c.len() == 0u64 {
+                fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.command", value: c.clone() }
+            }
+            c.clone()
+        },
+        .None => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.command" },
+    }
+    let matcher: str = match settings.opt_str_field(obj.clone(), "matcher", "${label}.matcher", path.clone())? {
+        .Some(m) => {
+            if m.len() == 0u64 { "*".clone() } else { m.clone() }
+        },
+        .None => "*".clone(),
+    }
+    let timeout_ms: u64 = match settings.opt_u64_field(obj.clone(), "timeout_ms", "${label}.timeout_ms", path.clone())? {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    hooks.ExtHook { event, matcher, command, timeout_ms }
+}
+
 /// Parses one settings file's text into a Layer. Pure (no I/O):
 /// the loud-failure contract for malformed JSON, unknown keys and
 /// wrong types lives here so load() is a thin file wrapper.
@@ -333,8 +409,11 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
         stream_max_s: scalars.stream_max_s.clone(),
         session_root: scalars.session_root.clone(),
         compression: scalars.compression.clone(),
+        sandbox_cmd: scalars.sandbox_cmd.clone(),
         credentials: Vec.new(),
         presets: Vec.new(),
+        hooks: Vec.new(),
+        has_hooks: false,
     }
     match settings.aget(root.clone(), "credentials") {
         .None | .Some(.Null) => (),
@@ -369,7 +448,7 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
                                 for j in 0u64..pkeys.len() {
                                     let k: str = pkeys.get(j)
                                     match k.clone() {
-                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" => (),
+                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" => (),
                                         _ => fail settings.SettingsError.UnknownKey { path: path.clone(), key: "presets.${name}.${k}" },
                                     }
                                 }
@@ -381,6 +460,24 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
                     }
                 },
                 _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "presets".clone() },
+            }
+        },
+    }
+    match settings.aget(root.clone(), "hooks") {
+        .None | .Some(.Null) => (),
+        .Some(hv) => {
+            match hv.clone() {
+                .List { items } => {
+                    layer.has_hooks = true
+                    for i in 0u64..items.len() {
+                        let item: std.json.Value = match try hv.at(i) {
+                            .Ok(v) => v.clone(),
+                            .Err(_) => fail settings.SettingsError.WrongType { path: path.clone(), field: "hooks".clone() },
+                        }
+                        layer.hooks.push(settings.parse_hook_entry(i, item.clone(), path.clone())?)
+                    }
+                },
+                _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "hooks".clone() },
             }
         },
     }
@@ -444,6 +541,13 @@ priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, so
         },
         .None => (),
     }
+    match p.sandbox_cmd.clone() {
+        .Some(v) => {
+            s.sandbox_cmd = v
+            s = settings.with_source(move s, "sandbox_cmd", source_label.clone())
+        },
+        .None => (),
+    }
     s
 }
 
@@ -460,6 +564,7 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         stream_max_s: layer.stream_max_s.clone(),
         session_root: layer.session_root.clone(),
         compression: layer.compression.clone(),
+        sandbox_cmd: layer.sandbox_cmd.clone(),
     }
     let out: settings.Settings = settings.apply_scalars(move s.clone(), p, source_label.clone())
     for pair in layer.credentials.clone() {
@@ -467,6 +572,10 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
     }
     for pair in layer.presets.clone() {
         out.presets = settings.upsert_preset(out.presets.clone(), pair.0.clone(), pair.1.clone())
+    }
+    if layer.has_hooks {
+        out.hooks = layer.hooks.clone()
+        out = settings.with_source(move out, "hooks", source_label.clone())
     }
     out
 }
@@ -569,8 +678,11 @@ priv fn settings.read_layer(path: str) -> settings.Layer needs { std.sys.Fs } fa
             stream_max_s: Option.None,
             session_root: Option.None,
             compression: Option.None,
+            sandbox_cmd: Option.None,
             credentials: Vec.new(),
             presets: Vec.new(),
+            hooks: Vec.new(),
+            has_hooks: false,
         }
     }
     let text: str = try {
@@ -620,6 +732,7 @@ test "default() matches the pre-settings hardcoded fallbacks" {
     assert s.stream_max_s == 600u64
     assert s.session_root == ""
     assert s.compression == "zstd"
+    assert s.sandbox_cmd == ""
     assert settings.source_of(s.clone(), "model") == "default"
     assert settings.source_of(s.clone(), "nosuchfield") == ""
     assert settings.user_settings_path("/home/x") == "/home/x/.dsh-blood/settings.json"
@@ -687,6 +800,11 @@ test "unknown keys, wrong types and bad values fail loud with file and field" {
         false
     } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "compression" && value == "zip", _ => false }
     assert bad_compression
+    let bad_sandbox_type: bool = try {
+        let _ = settings.parse_layer("{\"sandbox_cmd\":[\"bwrap\",\"--\"]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "sandbox_cmd", _ => false }
+    assert bad_sandbox_type
     let bad_preset_key: bool = try {
         let _ = settings.parse_layer("{\"presets\":{\"p\":{\"bogus\":1}}}", "f.json")?
         false
@@ -717,6 +835,18 @@ test "malformed JSON fails loud naming the file, never silently defaults" {
     assert msg.contains("broken.json")
     assert msg.contains("malformed")
     assert msg != "NOERROR"
+}
+
+test "sandbox_cmd is a string scalar layered like the other fields" {
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"sandbox_cmd\":\"[\\\"bwrap\\\",\\\"--\\\"]\",\"presets\":{\"sb\":{\"sandbox_cmd\":\"[\\\"firejail\\\",\\\"--noprofile\\\"]\"}}}", "f.json")?, "project")
+    assert s.sandbox_cmd == "[\"bwrap\",\"--\"]"
+    assert settings.source_of(s.clone(), "sandbox_cmd") == "project"
+    let sb: settings.Settings = settings.with_preset(s.clone(), "sb")?
+    assert sb.sandbox_cmd == "[\"firejail\",\"--noprofile\"]"
+    assert settings.source_of(sb.clone(), "sandbox_cmd") == "preset:sb"
+    let n: settings.Settings = settings.apply_layer(s.clone(), settings.parse_layer("{\"sandbox_cmd\":null}", "p.json")?, "user")
+    assert n.sandbox_cmd == "[\"bwrap\",\"--\"]"
 }
 
 test "preset merge applies only set fields and unknown preset lists available" {
@@ -787,4 +917,77 @@ test "load(cwd) picks up the project layer under cwd" {
         assert s.model == "loaded-model"
         assert settings.source_of(s.clone(), "model") == "project"
     }
+}
+
+test "hooks parse: valid entries, matcher and timeout defaults" {
+    let layer: settings.Layer = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"matcher\":\"bash*\",\"command\":\"echo hi\",\"timeout_ms\":1234},{\"event\":\"PostToolUse\",\"command\":\"./hook.sh\"}]}", "f.json")?
+    assert layer.has_hooks
+    assert layer.hooks.len() == 2u64
+    let h0: hooks.ExtHook = layer.hooks.get_cloned(0u64) ?? hooks.ExtHook {}
+    assert h0.event == "PreToolUse"
+    assert h0.matcher == "bash*"
+    assert h0.command == "echo hi"
+    assert h0.timeout_ms == 1234u64
+    let h1: hooks.ExtHook = layer.hooks.get_cloned(1u64) ?? hooks.ExtHook {}
+    assert h1.event == "PostToolUse"
+    assert h1.matcher == "*"
+    assert h1.timeout_ms == 0u64
+    let absent: settings.Layer = settings.parse_layer("{\"model\":\"m\"}", "f.json")?
+    assert !absent.has_hooks
+    let nulled: settings.Layer = settings.parse_layer("{\"hooks\":null}", "f.json")?
+    assert !nulled.has_hooks
+}
+
+test "hooks layering: a layer setting hooks replaces the list, even empty" {
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"u1\"}]}", "u.json")?, "user")
+    assert s.hooks.len() == 1u64
+    assert settings.source_of(s.clone(), "hooks") == "user"
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"model\":\"m2\"}", "p.json")?, "project")
+    assert s.hooks.len() == 1u64
+    assert settings.source_of(s.clone(), "hooks") == "user"
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"hooks\":[{\"event\":\"PostToolUse\",\"command\":\"p1\"},{\"event\":\"PreToolUse\",\"command\":\"p2\"}]}", "p.json")?, "project")
+    assert s.hooks.len() == 2u64
+    assert s.hooks.get_cloned(0u64).map({ move h => h.command }) == Option.Some { value: "p1".clone() }
+    assert settings.source_of(s.clone(), "hooks") == "project"
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"hooks\":[]}", "p.json")?, "project")
+    assert s.hooks.len() == 0u64
+}
+
+test "hooks invalid shapes fail loud naming file and field" {
+    let not_array: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":{\"event\":\"PreToolUse\"}}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { path, field } => path == "f.json" && field == "hooks", _ => false }
+    assert not_array
+    let unknown_inner: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"x\",\"bogus\":1}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "hooks[0].bogus", _ => false }
+    assert unknown_inner
+    let bad_event: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"SessionStart\",\"command\":\"x\"}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "hooks[0].event" && value == "SessionStart", _ => false }
+    assert bad_event
+    let missing_command: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\"}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].command", _ => false }
+    assert missing_command
+    let bad_timeout: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"x\",\"timeout_ms\":\"5s\"}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].timeout_ms", _ => false }
+    assert bad_timeout
+    let bad_matcher: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"x\",\"matcher\":7}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].matcher", _ => false }
+    assert bad_matcher
+    let entry_not_object: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":[\"x\"]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0]", _ => false }
+    assert entry_not_object
 }
