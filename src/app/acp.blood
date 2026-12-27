@@ -1,0 +1,895 @@
+/// ACP subprocess mode (`dsh-blood acp`): NDJSON JSON-RPC 2.0 over stdio,
+/// stdout carries protocol only, diagnostics go to stderr. Wire shapes follow
+/// the official DSH ACP bridge (`packages/acp/acp/src`) and the driver in
+/// `packages/subagent/subagent-acp/src/run.ts` against
+/// `@agentclientprotocol/sdk` protocol version 1: `initialize`,
+/// `session/new|list|resume|close|set_config_option|prompt|cancel`,
+/// committed `session/update` notifications, and `session/request_permission`
+/// requests from agent to client.
+///
+/// Phase-2 limits (documented, not hidden):
+/// - The loop is sequential: `session/prompt` runs the phase-1 agent loop to
+///   completion before the next stdin line is read, so `session/cancel`
+///   cannot abort a curl call already in flight (the transport exposes no
+///   external cancel seam). A cancel line is still consumed and logged.
+/// - Updates are committed events replayed from the session log after the
+///   turn finishes, mirroring the bridge draining its output tail before
+///   settling `session/prompt` — never raw provider deltas.
+/// - Each prompt is a fresh agent run (no multi-turn history carryover yet);
+///   MCP servers supplied to `session/new` are rejected, not mounted.
+/// - `session/list` covers sessions created on this connection only.
+namespace acp
+
+pub const acp.PROTOCOL_VERSION: u64 = 1u64;
+pub const acp.AGENT_NAME: str = "dsh-blood-acp";
+
+pub const acp.ERR_PARSE: i64 = -32700i64;
+pub const acp.ERR_INVALID_REQUEST: i64 = -32600i64;
+pub const acp.ERR_METHOD_NOT_FOUND: i64 = -32601i64;
+pub const acp.ERR_INVALID_PARAMS: i64 = -32602i64;
+pub const acp.ERR_INTERNAL: i64 = -32603i64;
+
+pub struct acp.SessionRec {
+    pub session_id: str = "",
+    pub cwd: str = "",
+    pub model: str = "",
+    pub prompt_count: u64 = 0u64,
+}
+
+pub struct acp.Server {
+    pub sessions: Vec<acp.SessionRec>,
+    pub counter: u64,
+    pub api_key: str,
+    pub base_url: str,
+    pub model: str,
+    pub root: str,
+}
+
+pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp.Server {
+    acp.Server {
+        sessions: Vec.new(),
+        counter: 0u64,
+        api_key: api_key.clone(),
+        base_url: base_url.clone(),
+        model: model.clone(),
+        root: root.clone(),
+    }
+}
+
+/// Permission policy seam: the default (and only phase-2) policy answers every
+/// `session/request_permission` with the `cancelled` outcome. It never
+/// auto-approves, least of all `bash` tool calls. A future approval hook in
+/// the agent loop calls this before emitting the request built by
+/// [[acp.request_permission_line]]; the phase-1 loop has no approval hook, so
+/// no permission request is emitted yet and tools run unattended exactly as
+/// in `print` mode.
+pub fn acp.permission_decision(tool_name: str) -> str {
+    let _ = tool_name.clone()
+    "cancelled"
+}
+
+/// Lossy turn-end to ACP stop-reason mapping, mirroring the bridge codec
+/// (`turnEndToStopReason` in `packages/acp/acp/src/codec.ts`): `completed`
+/// maps to `end_turn`, `max-turns` (our budget exhaustion) to
+/// `max_turn_requests`, and every other ending collapses to `end_turn`
+/// because `cancelled` is reserved for explicit client cancellation.
+pub fn acp.stop_reason_for_turn_end(reason: str) -> str {
+    match reason.clone() {
+        "completed" => "end_turn",
+        "max-turns" => "max_turn_requests",
+        _ => "end_turn",
+    }
+}
+
+priv fn js(s: str) -> str {
+    match try wire.json_string(s) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"",
+    }
+}
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    match acp.jget(v, key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn jhas(v: std.json.Value, key: str) -> bool {
+    match acp.jget(v.clone(), key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn jat(v: std.json.Value, i: u64) -> std.json.Value {
+    try {
+        v.at(i)?
+    } catch {
+        NotFound { .. } => std.json.Value.Null,
+    }
+}
+
+/// Raw JSON token for a request id, echoed verbatim in the response so
+/// numeric and string ids both round-trip. Missing ids become `null`.
+priv fn id_raw(v: std.json.Value) -> str {
+    match acp.jget(v, "id") {
+        .Some(.Str { value }) => acp.js(value),
+        .Some(.Number { value }) => value.text.clone(),
+        .Some(.Bool { value }) => if value { "true" } else { "false" },
+        _ => "null",
+    }
+}
+
+priv fn result_line(id_token: str, result_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_token.clone())
+    out.push(",\"result\":")
+    out.push(result_json.clone())
+    out.push("}")
+    out
+}
+
+priv fn error_line(id_token: str, code: i64, message: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_token.clone())
+    out.push(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push(",\"message\":")
+    out.push(acp.js(message.clone()))
+    out.push("}}")
+    out
+}
+
+priv fn update_line(session_id: str, update_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":"
+    out.push(acp.js(session_id.clone()))
+    out.push(",\"update\":")
+    out.push(update_json.clone())
+    out.push("}}")
+    out
+}
+
+/// Builds the agent-to-client `session/request_permission` request with the
+/// same one-shot options the official bridge offers (`allow-once` /
+/// `reject-once`). Phase 2 never sends it (see [[acp.permission_decision]]).
+pub fn acp.request_permission_line(id_token: str, session_id: str, tool_call_id: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_token.clone())
+    out.push(",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":")
+    out.push(acp.js(session_id.clone()))
+    out.push(",\"toolCall\":{\"toolCallId\":")
+    out.push(acp.js(tool_call_id.clone()))
+    out.push("},\"options\":[")
+    out.push("{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},")
+    out.push("{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}")
+    out.push("]}}")
+    out
+}
+
+/// Reads the client's `session/request_permission` response outcome:
+/// `selected`, `cancelled`, or `unknown` for anything else. Pure.
+pub fn acp.permission_outcome(response_line: str) -> str {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(response_line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .None => "unknown",
+        .Some(v) => {
+            match acp.jget(v.clone(), "result") {
+                .Some(result) => {
+                    match acp.jget(result, "outcome") {
+                        .Some(outcome) => {
+                            let kind: str = acp.jstr(outcome, "outcome")
+                            if kind == "selected" || kind == "cancelled" {
+                                kind
+                            } else {
+                                "unknown"
+                            }
+                        },
+                        .None => "unknown",
+                    }
+                },
+                .None => "unknown",
+            }
+        },
+    }
+}
+
+priv fn config_options_json(model: str) -> str {
+    let out: str = "[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":"
+    out.push(acp.js(model.clone()))
+    out.push(",\"options\":[{\"value\":")
+    out.push(acp.js(model.clone()))
+    out.push(",\"name\":")
+    out.push(acp.js(model.clone()))
+    out.push("}]}]")
+    out
+}
+
+priv fn find_session(s: acp.Server, session_id: str) -> Option<acp.SessionRec> {
+    for i in 0u64..s.sessions.len() {
+        let rec: acp.SessionRec = s.sessions.get_cloned(i) ?? acp.SessionRec {}
+        if rec.session_id == session_id {
+            return Option.Some { value: rec }
+        }
+    }
+    Option.None
+}
+
+priv fn replace_session(sessions: Vec<acp.SessionRec>, updated: acp.SessionRec) -> Vec<acp.SessionRec> {
+    let out: Vec<acp.SessionRec> = Vec.new()
+    for i in 0u64..sessions.len() {
+        let rec: acp.SessionRec = sessions.get_cloned(i) ?? acp.SessionRec {}
+        if rec.session_id == updated.session_id.clone() {
+            out.push(updated.clone())
+        } else {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+priv fn without_session(sessions: Vec<acp.SessionRec>, session_id: str) -> Vec<acp.SessionRec> {
+    let out: Vec<acp.SessionRec> = Vec.new()
+    for i in 0u64..sessions.len() {
+        let rec: acp.SessionRec = sessions.get_cloned(i) ?? acp.SessionRec {}
+        if rec.session_id != session_id {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+/// Text of the `prompt` content blocks, joined with newlines. Non-text
+/// blocks contribute nothing (image prompting is not advertised).
+priv fn prompt_text(params: std.json.Value) -> str {
+    let text: str = ""
+    match acp.jget(params, "prompt") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let block: std.json.Value = acp.jat(acp.jget(params.clone(), "prompt") ?? std.json.Value.Null, i)
+                if acp.jstr(block.clone(), "type") == "text" {
+                    let piece: str = acp.jstr(block, "text")
+                    if piece.len() > 0u64 {
+                        if text.len() > 0u64 {
+                            text.push("\n")
+                        }
+                        text.push(piece)
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    text
+}
+
+priv fn has_nonempty_list(v: std.json.Value, key: str) -> bool {
+    match acp.jget(v, key) {
+        .Some(.List { items }) => items.len() > 0u64,
+        _ => false,
+    }
+}
+
+/// Replays one finished prompt's committed session events as ACP updates,
+/// in log order, and derives the stop reason from the `turn/end` event.
+priv fn updates_from_log(
+    root: str,
+    cwd: str,
+    internal_id: str,
+    session_id: str,
+) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let lines: Vec<str> = Vec.new()
+    let failed: bool = false
+    try {
+        lines = session.read_lines(session.session_path(root, cwd.clone(), internal_id.clone()))?
+    } catch {
+        std.sys.IoError { .. } => failed = true,
+        std.Malformed { .. } => failed = true,
+    }
+    let _ = failed
+    let out: Vec<str> = Vec.new()
+    let stop_reason: str = "end_turn"
+    for li in 0u64..lines.len() {
+        let line: str = lines.get_cloned(li) ?? ""
+        let root_v: Option<std.json.Value> = try {
+            Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        match root_v {
+            .None => (),
+            .Some(ev) => {
+                let data: std.json.Value = match acp.jget(ev.clone(), "data") {
+                    .Some(d) => d,
+                    .None => std.json.Value.Null,
+                }
+                match acp.jstr(ev, "type").clone() {
+                    "assistant/message" => {
+                        let step: str = match acp.jget(data.clone(), "step") {
+                            .Some(.Number { value }) => value.text.clone(),
+                            _ => "0".clone(),
+                        }
+                        match acp.jget(data.clone(), "stream") {
+                            .Some(.List { items }) => {
+                                for bi in 0u64..items.len() {
+                                    let block: std.json.Value = acp.jat(match acp.jget(data.clone(), "stream") { .Some(sv) => sv, .None => std.json.Value.Null }, bi)
+                                    let kind: str = acp.jstr(block.clone(), "kind")
+                                    let text: str = acp.jstr(block, "text")
+                                    if text.len() > 0u64 && kind == "text" {
+                                        let upd: str = "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":"
+                                        upd.push(acp.js("m${step}".clone()))
+                                        upd.push(",\"content\":{\"type\":\"text\",\"text\":")
+                                        upd.push(acp.js(text.clone()))
+                                        upd.push("}}")
+                                        out.push(acp.update_line(session_id.clone(), upd))
+                                    } else if text.len() > 0u64 && kind == "reasoning" {
+                                        let upd: str = "{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":"
+                                        upd.push(acp.js("m${step}".clone()))
+                                        upd.push(",\"content\":{\"type\":\"text\",\"text\":")
+                                        upd.push(acp.js(text.clone()))
+                                        upd.push("}}")
+                                        out.push(acp.update_line(session_id.clone(), upd))
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                    },
+                    "tool/call" => {
+                        let upd: str = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":"
+                        upd.push(acp.js(acp.jstr(data.clone(), "callId")))
+                        upd.push(",\"title\":")
+                        upd.push(acp.js(acp.jstr(data.clone(), "name")))
+                        upd.push(",\"kind\":\"other\",\"status\":\"in_progress\",\"rawInput\":")
+                        let raw_args: str = acp.jstr(data.clone(), "arguments")
+                        let parsed: bool = try {
+                            let _v: std.json.Value = std.json.decode<std.json.Value>(raw_args.clone())?
+                            true
+                        } catch {
+                            std.json.Bad { .. } => false,
+                        }
+                        if parsed {
+                            upd.push(raw_args.clone())
+                        } else {
+                            upd.push(acp.js(raw_args.clone()))
+                        }
+                        upd.push("}")
+                        out.push(acp.update_line(session_id.clone(), upd))
+                    },
+                    "tool/result" => {
+                        let is_error: bool = match acp.jget(data.clone(), "isError") {
+                            .Some(.Bool { value }) => value,
+                            _ => false,
+                        }
+                        let message: std.json.Value = match acp.jget(data.clone(), "message") {
+                            .Some(m) => m,
+                            .None => std.json.Value.Null,
+                        }
+                        let upd: str = "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":"
+                        upd.push(acp.js(acp.jstr(message.clone(), "tool_call_id")))
+                        upd.push(",\"status\":")
+                        upd.push(acp.js(if is_error { "failed" } else { "completed" }))
+                        upd.push(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
+                        upd.push(acp.js(acp.jstr(message, "content")))
+                        upd.push("}}]}")
+                        out.push(acp.update_line(session_id.clone(), upd))
+                    },
+                    "turn/end" => {
+                        stop_reason = acp.stop_reason_for_turn_end(acp.jstr(data, "reason"))
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    (out, stop_reason)
+}
+
+priv fn initialize_result() -> str {
+    let out: str = "{\"protocolVersion\":"
+    out.push_u64(acp.PROTOCOL_VERSION)
+    out.push(",\"agentInfo\":{\"name\":")
+    out.push(acp.js(acp.AGENT_NAME.clone()))
+    out.push(",\"version\":")
+    out.push(acp.js(app.VERSION.clone()))
+    out.push("},\"agentCapabilities\":{\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"sessionCapabilities\":{\"close\":{},\"list\":{},\"resume\":{}}},\"authMethods\":[]}")
+    out
+}
+
+/// Handles one prompt request after validation: runs the agent loop, replays
+/// committed updates, and appends the `session/prompt` result line.
+priv fn run_prompt(
+    s: acp.Server,
+    id_token: str,
+    rec: acp.SessionRec,
+    params: std.json.Value,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let out: Vec<str> = Vec.new()
+    if s.api_key.len() == 0u64 {
+        out.push(acp.error_line(id_token, acp.ERR_INTERNAL, "DEEPSEEK_API_KEY is not set"))
+        return out
+    }
+    let prompt: str = acp.prompt_text(params.clone())
+    if prompt.len() == 0u64 {
+        out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "prompt has no text content"))
+        return out
+    }
+    let internal_id: str = "${rec.session_id}-p${rec.prompt_count + 1u64}"
+    let done_text: str = ""
+    let err_msg: str = ""
+    try {
+        done_text = agent.run_once(
+            s.api_key.clone(),
+            s.base_url.clone(),
+            rec.model.clone(),
+            rec.cwd.clone(),
+            s.root.clone(),
+            internal_id.clone(),
+            prompt.clone(),
+        )?
+    } catch {
+        deepseek.ProviderError { message, .. } => err_msg = message.clone(),
+        std.sys.IoError { .. } => err_msg = "session or file I/O failed",
+        std.Malformed { .. } => err_msg = "internal JSON encoding failed",
+    }
+    let _ = done_text.clone()
+    if err_msg.len() > 0u64 {
+        out.push(acp.error_line(id_token, acp.ERR_INTERNAL, err_msg.clone()))
+        return out
+    }
+    let (updates, stop_reason): (Vec<str>, str) = acp.updates_from_log(
+        s.root.clone(),
+        rec.cwd.clone(),
+        internal_id.clone(),
+        rec.session_id.clone(),
+    )
+    for line in updates {
+        out.push(line.clone())
+    }
+    let result: str = "{\"stopReason\":"
+    result.push(acp.js(stop_reason.clone()))
+    result.push("}")
+    out.push(acp.result_line(id_token, result))
+    out
+}
+
+/// Dispatches one NDJSON line and returns the protocol lines to write
+/// (possibly empty for notifications). Pure framing plus, for
+/// `session/prompt`, one agent run; see the module header for limits.
+pub fn acp.Server.handle_line(
+    mut s: acp.Server,
+    line: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let out: Vec<str> = Vec.new()
+    if line.len() == 0u64 {
+        return out
+    }
+    let root_v: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root_v {
+        .None => {
+            out.push(acp.error_line("null", acp.ERR_PARSE, "parse error"))
+            out
+        },
+        .Some(root) => {
+            let method: str = acp.jstr(root.clone(), "method")
+            let id_token: str = acp.id_raw(root.clone())
+            let params: std.json.Value = match acp.jget(root.clone(), "params") {
+                .Some(p) => p,
+                .None => std.json.Value.Null,
+            }
+            if method.len() == 0u64 {
+                // A response to an agent-originated request (phase 2 sends
+                // none) or a malformed envelope: nothing to answer.
+                if acp.jhas(root.clone(), "id") {
+                    std.sys.Stdio.eprintln("dsh-blood acp: ignoring message without method")
+                }
+                return out
+            }
+            match method.clone() {
+                "initialize" => {
+                    out.push(acp.result_line(id_token, acp.initialize_result()))
+                },
+                "authenticate" => {
+                    out.push(acp.result_line(id_token, "{}"))
+                },
+                "session/new" => {
+                    let cwd: str = acp.jstr(params.clone(), "cwd")
+                    if !cwd.starts_with("/") {
+                        out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "cwd must be an absolute path: ${cwd}"))
+                    } else if acp.has_nonempty_list(params.clone(), "mcpServers") {
+                        out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "mcpServers is not supported"))
+                    } else if acp.has_nonempty_list(params.clone(), "additionalDirectories") {
+                        out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "additionalDirectories is not supported"))
+                    } else {
+                        s.counter = s.counter + 1u64
+                        let session_id: str = "acp-${s.counter}"
+                        s.sessions.push(acp.SessionRec {
+                            session_id: session_id.clone(),
+                            cwd: cwd.clone(),
+                            model: s.model.clone(),
+                            prompt_count: 0u64,
+                        })
+                        let result: str = "{\"sessionId\":"
+                        result.push(acp.js(session_id.clone()))
+                        result.push(",\"configOptions\":")
+                        result.push(acp.config_options_json(s.model.clone()))
+                        result.push("}")
+                        out.push(acp.result_line(id_token, result))
+                    }
+                },
+                "session/list" => {
+                    let cwd_filter: str = acp.jstr(params.clone(), "cwd")
+                    if cwd_filter.len() > 0u64 && !cwd_filter.starts_with("/") {
+                        out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "cwd must be an absolute path: ${cwd_filter}"))
+                    } else {
+                        let offset: u64 = 0u64
+                        let cursor: str = acp.jstr(params.clone(), "cursor")
+                        if cursor.len() > 0u64 {
+                            offset = try {
+                                std.num.parse_u64(cursor.clone())?
+                            } catch {
+                                std.Malformed { .. } => 0u64,
+                                std.Overflow { .. } => 0u64,
+                            }
+                            if parse_failed(cursor.clone()) {
+                                out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "session/list cursor is invalid"))
+                            }
+                        }
+                        if out.len() == 0u64 {
+                            let result: str = "{\"sessions\":["
+                            let first: bool = true
+                            for i in offset..s.sessions.len() {
+                                let rec: acp.SessionRec = s.sessions.get_cloned(i) ?? acp.SessionRec {}
+                                if cwd_filter.len() == 0u64 || rec.cwd == cwd_filter {
+                                    if !first {
+                                        result.push(",")
+                                    }
+                                    first = false
+                                    result.push("{\"sessionId\":")
+                                    result.push(acp.js(rec.session_id.clone()))
+                                    result.push(",\"cwd\":")
+                                    result.push(acp.js(rec.cwd.clone()))
+                                    result.push("}")
+                                }
+                            }
+                            result.push("]}")
+                            out.push(acp.result_line(id_token, result))
+                        }
+                    }
+                },
+                "session/resume" => {
+                    let session_id: str = acp.jstr(params.clone(), "sessionId")
+                    match acp.find_session(s.clone(), session_id.clone()) {
+                        .Some(rec) => {
+                            let result: str = "{\"configOptions\":"
+                            result.push(acp.config_options_json(rec.model.clone()))
+                            result.push("}")
+                            out.push(acp.result_line(id_token, result))
+                        },
+                        .None => {
+                            out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "session is not resumable: ${session_id}"))
+                        },
+                    }
+                },
+                "session/close" => {
+                    let session_id: str = acp.jstr(params.clone(), "sessionId")
+                    match acp.find_session(s.clone(), session_id.clone()) {
+                        .Some(_) => {
+                            s.sessions = acp.without_session(s.sessions.clone(), session_id.clone())
+                            out.push(acp.result_line(id_token, "{}"))
+                        },
+                        .None => {
+                            out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "unknown session: ${session_id}"))
+                        },
+                    }
+                },
+                "session/set_config_option" => {
+                    let session_id: str = acp.jstr(params.clone(), "sessionId")
+                    let config_id: str = acp.jstr(params.clone(), "configId")
+                    let value: str = acp.jstr(params.clone(), "value")
+                    match acp.find_session(s.clone(), session_id.clone()) {
+                        .None => {
+                            out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "unknown session: ${session_id}"))
+                        },
+                        .Some(rec) => {
+                            if config_id != "model" {
+                                out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "unknown session config option: ${config_id}"))
+                            } else if value.len() == 0u64 {
+                                out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "model requires a select value"))
+                            } else {
+                                let updated: acp.SessionRec = acp.SessionRec {
+                                    session_id: rec.session_id.clone(),
+                                    cwd: rec.cwd.clone(),
+                                    model: value.clone(),
+                                    prompt_count: rec.prompt_count,
+                                }
+                                s.sessions = acp.replace_session(s.sessions.clone(), updated.clone())
+                                let result: str = "{\"configOptions\":"
+                                result.push(acp.config_options_json(value.clone()))
+                                result.push("}")
+                                out.push(acp.result_line(id_token, result))
+                            }
+                        },
+                    }
+                },
+                "session/prompt" => {
+                    let session_id: str = acp.jstr(params.clone(), "sessionId")
+                    match acp.find_session(s.clone(), session_id.clone()) {
+                        .None => {
+                            out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "unknown session: ${session_id}"))
+                        },
+                        .Some(rec) => {
+                            let lines: Vec<str> = acp.run_prompt(s.clone(), id_token.clone(), rec.clone(), params.clone())
+                            for l in lines {
+                                out.push(l.clone())
+                            }
+                            let bumped: acp.SessionRec = acp.SessionRec {
+                                session_id: rec.session_id.clone(),
+                                cwd: rec.cwd.clone(),
+                                model: rec.model.clone(),
+                                prompt_count: rec.prompt_count + 1u64,
+                            }
+                            s.sessions = acp.replace_session(s.sessions.clone(), bumped)
+                        },
+                    }
+                },
+                "session/cancel" => {
+                    // Notification: never answered. Sequential loop means no
+                    // prompt is in flight while this line is read; the phase-1
+                    // transport has no cancel seam, so mid-curl abort is a
+                    // documented phase-2 limitation, not silent success.
+                    std.sys.Stdio.eprintln("dsh-blood acp: session/cancel for ${acp.jstr(params.clone(), "sessionId")} (no in-flight turn to abort)")
+                },
+                _ => {
+                    if acp.jhas(root.clone(), "id") {
+                        out.push(acp.error_line(id_token, acp.ERR_METHOD_NOT_FOUND, "method not found: ${method}"))
+                    } else {
+                        std.sys.Stdio.eprintln("dsh-blood acp: ignoring unknown notification: ${method}")
+                    }
+                },
+            }
+            out
+        },
+    }
+}
+
+priv fn parse_failed(cursor: str) -> bool {
+    let ok: bool = try {
+        let _n: u64 = std.num.parse_u64(cursor.clone())?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+    !ok
+}
+
+priv fn first_newline(b: std.bytes.Bytes) -> (bool, u64) {
+    let found: bool = false
+    let pos: u64 = 0u64
+    for i in 0u64..b.len() {
+        if b.byte(i) == 10u8 {
+            found = true
+            pos = i
+            break
+        }
+    }
+    (found, pos)
+}
+
+/// Splits every complete `\n`-terminated line out of `buf`; the returned
+/// bytes keep any partial trailing line. Carriage returns are stripped.
+pub fn acp.drain_lines(buf: std.bytes.Bytes) -> (Vec<str>, std.bytes.Bytes) {
+    let lines: Vec<str> = Vec.new()
+    let cur: std.bytes.Bytes = buf.clone()
+    loop {
+        let (found, pos): (bool, u64) = acp.first_newline(cur.clone())
+        if !found {
+            break
+        }
+        let chunk: Vec<u8> = cur.view_of()[0u64..pos].to_vec()
+        let line: str = std.text.from_utf8_lossy(chunk.view_of())
+        if line.ends_with("\r") {
+            line = line[0u64..line.len() - 1u64].clone()
+        }
+        lines.push(line)
+        let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+        rest.push_bytes(cur.view_of()[pos + 1u64..cur.len()])
+        cur = rest
+    }
+    (lines, cur)
+}
+
+priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(text) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Stdio NDJSON loop: reads stdin lines until EOF, writes only protocol
+/// lines to stdout, diagnostics to stderr. EOF (the driver's dispose tier 1)
+/// exits cleanly with 0; SIGTERM default disposition terminates.
+pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let api_key: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let base_url: str = match std.sys.Env.var("DEEPSEEK_BASE_URL") {
+        .Some(s) => if s.len() > 0u64 { s } else { app.DEFAULT_BASE_URL.clone() },
+        .None => app.DEFAULT_BASE_URL.clone(),
+    }
+    let model: str = match std.sys.Env.var("DSH_BLOOD_MODEL") {
+        .Some(s) => if s.len() > 0u64 { s } else { app.DEFAULT_MODEL.clone() },
+        .None => app.DEFAULT_MODEL.clone(),
+    }
+    let srv: acp.Server = acp.new_server(api_key, base_url, model, session.default_root())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("dsh-blood acp: stdin read failed")
+                return 1u8
+            },
+        }
+        if n == 0u64 {
+            if buf.len() > 0u64 {
+                let tail: Vec<u8> = buf.view_of()[0u64..buf.len()].to_vec()
+                let line: str = std.text.from_utf8_lossy(tail.view_of())
+                for resp in srv.handle_line(line.clone()) {
+                    let wire_line: str = resp.clone()
+                    wire_line.push("\n")
+                    if !acp.write_line(wire_line) {
+                        return 1u8
+                    }
+                }
+            }
+            return 0u8
+        }
+        let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(buf.clone())
+        buf = rest
+        for line in lines {
+            for resp in srv.handle_line(line.clone()) {
+                let wire_line: str = resp.clone()
+                wire_line.push("\n")
+                if !acp.write_line(wire_line) {
+                    return 1u8
+                }
+            }
+        }
+    }
+}
+
+test "drain_lines splits complete lines and keeps the partial tail" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move std.bytes.of_str("one\ntwo\r\npartial"))
+    let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(buf)
+    assert lines.len() == 2u64
+    assert (lines.get_cloned(0u64) ?? "") == "one"
+    assert (lines.get_cloned(1u64) ?? "") == "two"
+    let tail: Vec<u8> = rest.view_of()[0u64..rest.len()].to_vec()
+    assert std.text.from_utf8_lossy(tail.view_of()) == "partial"
+    let buf2: std.bytes.Bytes = std.bytes.Bytes.from_vec(move std.bytes.of_str("done\n"))
+    let (lines2, _rest2): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(buf2)
+    assert lines2.len() == 1u64
+    assert (lines2.get_cloned(0u64) ?? "") == "done"
+}
+
+test "initialize answers protocol version 1 and echoes numeric and string ids" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        let out: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}")
+        assert out.len() == 1u64
+        let line: str = out.get_cloned(0u64) ?? ""
+        assert line.contains("\"id\":1")
+        assert line.contains("\"protocolVersion\":1")
+        assert line.contains("\"name\":\"dsh-blood-acp\"")
+        assert line.contains("\"sessionCapabilities\"")
+        let out2: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"method\":\"initialize\",\"params\":{}}")
+        assert out2.len() == 1u64
+        assert (out2.get_cloned(0u64) ?? "").contains("\"id\":\"req-9\"")
+    }
+}
+
+test "session lifecycle: new, list, resume, set_config_option, close" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        let bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"relative/path\",\"mcpServers\":[]}}")
+        assert (bad.get_cloned(0u64) ?? "").contains("\"code\":-32602")
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/proj\",\"mcpServers\":[]}}")
+        assert created.len() == 1u64
+        let created_line: str = created.get_cloned(0u64) ?? ""
+        assert created_line.contains("\"sessionId\":\"acp-1\"")
+        assert created_line.contains("\"configOptions\"")
+        assert created_line.contains("deepseek-v4-flash")
+        let listed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}")
+        assert (listed.get_cloned(0u64) ?? "").contains("\"sessionId\":\"acp-1\"")
+        let resumed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"acp-1\",\"cwd\":\"/work/proj\"}}")
+        assert (resumed.get_cloned(0u64) ?? "").contains("\"configOptions\"")
+        let resume_bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"acp-99\",\"cwd\":\"/work\"}}")
+        assert (resume_bad.get_cloned(0u64) ?? "").contains("\"code\":-32602")
+        let set_ok: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"acp-1\",\"configId\":\"model\",\"value\":\"deepseek-v4-pro\"}}")
+        assert (set_ok.get_cloned(0u64) ?? "").contains("deepseek-v4-pro")
+        let set_bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"acp-1\",\"configId\":\"nope\",\"value\":\"x\"}}")
+        assert (set_bad.get_cloned(0u64) ?? "").contains("\"code\":-32602")
+        let set_unknown: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"acp-99\",\"configId\":\"model\",\"value\":\"m\"}}")
+        assert (set_unknown.get_cloned(0u64) ?? "").contains("\"code\":-32602")
+        let closed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/close\",\"params\":{\"sessionId\":\"acp-1\"}}")
+        assert (closed.get_cloned(0u64) ?? "").contains("\"result\":{}")
+        let listed_after: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/list\",\"params\":{}}")
+        assert (listed_after.get_cloned(0u64) ?? "") == "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"sessions\":[]}}"
+    }
+}
+
+test "prompt dispatch validates session and API key without network" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        let unknown: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"acp-9\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        assert (unknown.get_cloned(0u64) ?? "").contains("\"code\":-32602")
+        let _created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let no_key: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"acp-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        assert no_key.len() == 1u64
+        assert (no_key.get_cloned(0u64) ?? "").contains("\"code\":-32603")
+        assert (no_key.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY is not set")
+    }
+}
+
+test "cancel is a silent notification; unknown methods and bad JSON answer errors" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        let _created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let cancelled: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"acp-1\"}}")
+        assert cancelled.len() == 0u64
+        let unknown_method: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"bogus/method\",\"params\":{}}")
+        assert (unknown_method.get_cloned(0u64) ?? "").contains("\"code\":-32601")
+        let unknown_note: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"bogus/note\",\"params\":{}}")
+        assert unknown_note.len() == 0u64
+        let garbage: Vec<str> = srv.handle_line("not json at all")
+        assert garbage.len() == 1u64
+        assert (garbage.get_cloned(0u64) ?? "").contains("\"id\":null")
+        assert (garbage.get_cloned(0u64) ?? "").contains("\"code\":-32700")
+        let blank: Vec<str> = srv.handle_line("")
+        assert blank.len() == 0u64
+    }
+}
+
+test "permission policy never auto-approves and framing parses both outcomes" {
+    assert acp.permission_decision("bash") == "cancelled"
+    assert acp.permission_decision("read") == "cancelled"
+    assert acp.permission_decision("") == "cancelled"
+    let req: str = acp.request_permission_line("42", "acp-1", "call-1")
+    assert req.contains("\"method\":\"session/request_permission\"")
+    assert req.contains("\"toolCallId\":\"call-1\"")
+    assert req.contains("\"optionId\":\"allow-once\"")
+    assert req.contains("\"optionId\":\"reject-once\"")
+    let selected: str = "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}}"
+    assert acp.permission_outcome(selected) == "selected"
+    let cancelled: str = "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+    assert acp.permission_outcome(cancelled) == "cancelled"
+    assert acp.permission_outcome("garbage") == "unknown"
+}
+
+test "stop reason codec mirrors the lossy wire mapping" {
+    assert acp.stop_reason_for_turn_end("completed") == "end_turn"
+    assert acp.stop_reason_for_turn_end("max-tokens") == "end_turn"
+    assert acp.stop_reason_for_turn_end("aborted") == "end_turn"
+    assert acp.stop_reason_for_turn_end("interrupted") == "end_turn"
+    assert acp.stop_reason_for_turn_end("max-turns") == "max_turn_requests"
+    assert acp.stop_reason_for_turn_end("something-else") == "end_turn"
+}

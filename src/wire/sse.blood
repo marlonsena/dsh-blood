@@ -1,0 +1,218 @@
+/// SSE framing per SPEC-motor section 1.3: incremental UTF-8 decode over
+/// arbitrary byte chunk splits, dispatch on blank line only, [DONE] required.
+namespace wire
+
+@derive(std.Eq)
+pub enum wire.SseError {
+    StreamClosed,
+    Truncated,
+    Malformed { message: str },
+    EmptyResponse,
+}
+
+@derive(std.Eq)
+pub struct wire.SseEvent {
+    pub data: str = "",
+    pub is_done: bool = false,
+}
+
+pub struct wire.SseParser {
+    pub pending: Vec<u8> = Vec.new(),
+    pub buf: str = "",
+    pub event_data: str = "",
+    pub has_data: bool = false,
+    pub done: bool = false,
+    pub bom_checked: bool = false,
+}
+
+pub fn wire.SseParser.new() -> wire.SseParser {
+    wire.SseParser {}
+}
+
+/// Length of the longest prefix of `bytes` ending on a UTF-8 scalar boundary.
+/// Bytes of an incomplete trailing sequence are left for the next chunk.
+priv fn utf8_safe_len(bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        let need: u64 = if b < 0x80u8 {
+            1u64
+        } else if b >= 0xC2u8 && b <= 0xDFu8 {
+            2u64
+        } else if b >= 0xE0u8 && b <= 0xEFu8 {
+            3u64
+        } else if b >= 0xF0u8 && b <= 0xF4u8 {
+            4u64
+        } else {
+            1u64
+        }
+        if i + need > n {
+            return i
+        }
+        i = i + need
+    }
+    n
+}
+
+priv fn strip_bom_once(mut p: wire.SseParser) {
+    if p.bom_checked {
+        return
+    }
+    p.bom_checked = true
+    if p.buf.len() >= 3u64 && p.buf.byte(0u64) == 0xEFu8 && p.buf.byte(1u64) == 0xBBu8 && p.buf.byte(2u64) == 0xBFu8 {
+        p.buf = p.buf[3u64..p.buf.len()].clone()
+    }
+}
+
+/// Feeds one byte chunk; returns events dispatched by blank-line terminators.
+pub fn wire.SseParser.feed(mut p: wire.SseParser, chunk: [u8]) -> Vec<wire.SseEvent> fails { wire.SseError } {
+    let events: Vec<wire.SseEvent> = Vec.new()
+    if p.done {
+        return events
+    }
+    for i in 0u64..chunk.len() {
+        p.pending.push(chunk[i])
+    }
+    let safe: u64 = utf8_safe_len(p.pending.view_of())
+    if safe > 0u64 {
+        let head: Vec<u8> = p.pending.slice(0u64, safe)
+        let rest: Vec<u8> = p.pending.slice(safe, p.pending.len())
+        p.pending = rest
+        let text: str = try {
+            std.text.from_utf8_slice(head.view_of())?
+        } catch {
+            std.Malformed { .. } => fail wire.SseError.Malformed { message: "invalid UTF-8 in SSE stream" },
+        }
+        p.buf.push(text)
+        strip_bom_once(mut p)
+    }
+    while true {
+        let found: bool = false
+        let idx: u64 = 0u64
+        for i in 0u64..p.buf.len() {
+            if p.buf.byte(i) == 10u8 {
+                found = true
+                idx = i
+                break
+            }
+        }
+        if !found {
+            break
+        }
+        let line: str = p.buf[0u64..idx].clone()
+        p.buf = p.buf[idx + 1u64..p.buf.len()].clone()
+        if line.ends_with("\r") {
+            line = line[0u64..line.len() - 1u64].clone()
+        }
+        if line.len() == 0u64 {
+            if p.has_data {
+                let is_done: bool = p.event_data == "[DONE]"
+                events.push(wire.SseEvent { data: p.event_data.clone(), is_done })
+                p.event_data = ""
+                p.has_data = false
+                if is_done {
+                    p.done = true
+                    return events
+                }
+            }
+        } else if line.starts_with(":") {
+            // Comment line: transport activity only, never payload.
+        } else if line.starts_with("data:") {
+            let value: str = line[5u64..line.len()].clone()
+            if value.starts_with(" ") {
+                value = value[1u64..value.len()].clone()
+            }
+            if p.has_data {
+                p.event_data.push("\n")
+                p.event_data.push(value)
+            } else {
+                p.event_data = value
+                p.has_data = true
+            }
+        } else {
+            // Non-data fields (event:, id:, retry:) are skipped.
+        }
+    }
+    events
+}
+
+/// End-of-stream check: [DONE] seen is success; an undispatched event or a
+/// partial line is truncation; a clean EOF without [DONE] is StreamClosed.
+pub fn wire.SseParser.finish(p: wire.SseParser) -> () fails { wire.SseError } {
+    if p.done {
+        return ()
+    }
+    if p.has_data || p.buf.len() > 0u64 || p.pending.len() > 0u64 {
+        fail wire.SseError.Truncated
+    }
+    fail wire.SseError.StreamClosed
+}
+
+test "split multibyte UTF-8 across chunks decodes intact" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let full: str = "data: {\"c\":\"café-😀\"}\n\n"
+    let bytes: Vec<u8> = std.bytes.of_str(full)
+    let events: Vec<wire.SseEvent> = Vec.new()
+    for i in 0u64..bytes.len() {
+        let one: Vec<u8> = Vec.new()
+        one.push(bytes[i])
+        let evs: Vec<wire.SseEvent> = p.feed(one.view_of())?
+        for e in evs {
+            events.push(e.clone())
+        }
+    }
+    assert events.len() == 1u64
+    assert events[0].data == "{\"c\":\"café-😀\"}"
+    assert !events[0].is_done
+}
+
+test "missing DONE at clean EOF is StreamClosed" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let _ = p.feed(std.bytes.of_str("data: {}\n\n").view_of())?
+    let r: Result<(), wire.SseError> = try wire.SseParser.finish(p)
+    assert r is .Err(wire.SseError.StreamClosed)
+}
+
+test "unterminated tail at EOF is Truncated" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let _ = p.feed(std.bytes.of_str("data: {}\n").view_of())?
+    let r: Result<(), wire.SseError> = try wire.SseParser.finish(p)
+    assert r is .Err(wire.SseError.Truncated)
+}
+
+test "partial line at EOF is Truncated" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let _ = p.feed(std.bytes.of_str("data: {\"x\":").view_of())?
+    let r: Result<(), wire.SseError> = try wire.SseParser.finish(p)
+    assert r is .Err(wire.SseError.Truncated)
+}
+
+test "DONE dispatches as final event and finish passes" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let evs: Vec<wire.SseEvent> = p.feed(std.bytes.of_str("data: {}\n\ndata: [DONE]\n\n").view_of())?
+    assert evs.len() == 2u64
+    assert evs[1].is_done
+    wire.SseParser.finish(p)?
+}
+
+test "CRLF, comments, other fields and multi-data joining" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let evs: Vec<wire.SseEvent> = p.feed(std.bytes.of_str(": ping\r\nevent: message\r\ndata: line1\r\ndata: line2\r\n\r\n").view_of())?
+    assert evs.len() == 1u64
+    assert evs[0].data == "line1\nline2"
+}
+
+test "BOM at stream start is stripped" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push(0xEFu8)
+    bytes.push(0xBBu8)
+    bytes.push(0xBFu8)
+    for b in std.bytes.of_str("data: x\n\n") {
+        bytes.push(b)
+    }
+    let evs: Vec<wire.SseEvent> = p.feed(bytes.view_of())?
+    assert evs.len() == 1u64
+    assert evs[0].data == "x"
+}

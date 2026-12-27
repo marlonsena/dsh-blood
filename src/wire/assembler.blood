@@ -1,0 +1,345 @@
+/// Chat-completion chunk assembly per SPEC-motor 1.2: tool-call deltas merge
+/// by index (''/null id and name mean unchanged), usage is mapped with the
+/// cache-hit subtraction, finish and usage stay deferred until [DONE], and a
+/// stop with zero opened blocks is EmptyResponse.
+namespace wire
+
+@derive(std.Eq)
+pub struct wire.ToolCall {
+    pub index: u64 = 0u64,
+    pub id: str = "",
+    pub name: str = "",
+    pub arguments: str = "",
+}
+
+@derive(std.Eq, Copy)
+pub enum wire.FinishKind {
+    Stop,
+    ToolCalls,
+    MaxTokens,
+}
+
+pub struct wire.Usage {
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cache_read_tokens: u64 = 0u64,
+    pub reasoning_tokens: u64 = 0u64,
+    pub total_tokens: Option<u64> = Option.None,
+}
+
+pub enum wire.Delta {
+    Text { text: str },
+    Reasoning { text: str },
+    ToolCall { call: wire.ToolCall },
+}
+
+pub struct wire.Assembled {
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub calls: Vec<wire.ToolCall> = Vec.new(),
+    pub finish: wire.FinishKind = wire.FinishKind.Stop,
+    pub usage: Option<wire.Usage> = Option.None,
+    pub opened_any: bool = false,
+}
+
+pub struct wire.Assembler {
+    pub acc: wire.Assembled = wire.Assembled {},
+    pub pending_finish: Option<wire.FinishKind> = Option.None,
+    pub pending_usage: Option<wire.Usage> = Option.None,
+}
+
+pub fn wire.Assembler.new() -> wire.Assembler {
+    wire.Assembler {}
+}
+
+pub struct wire.WireMessage {
+    pub role: str = "",
+    pub content: str = "",
+    pub reasoning: Option<str> = Option.None,
+    pub tool_calls: Vec<wire.ToolCall> = Vec.new(),
+    pub tool_call_id: str = "",
+}
+
+pub struct wire.ToolSpec {
+    pub name: str = "",
+    pub description: str = "",
+    pub parameters: str = "{}",
+}
+
+priv fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn vopt_str(v: std.json.Value, key: str) -> Option<str> {
+    match vget(v, key) {
+        .Some(.Str { value }) => Option.Some { value },
+        _ => Option.None,
+    }
+}
+
+priv fn vnum(v: std.json.Value, key: str) -> Option<u64> {
+    match vget(v, key) {
+        .Some(.Number { value }) => try {
+            Option.Some { value: std.num.parse_u64(value.text)? }
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn vnum_or(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match vnum(v, key) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn map_usage(u: std.json.Value) -> wire.Usage {
+    let hit: u64 = vnum_or(u, "prompt_cache_hit_tokens", 0u64)
+    if hit == 0u64 {
+        match vget(u, "prompt_tokens_details") {
+            .Some(detail) => hit = vnum_or(detail, "cached_tokens", 0u64),
+            .None => (),
+        }
+    }
+    let prompt: u64 = vnum_or(u, "prompt_tokens", 0u64)
+    let completion: u64 = vnum_or(u, "completion_tokens", 0u64)
+    let reasoning: u64 = 0u64
+    match vget(u, "completion_tokens_details") {
+        .Some(detail) => reasoning = vnum_or(detail, "reasoning_tokens", 0u64),
+        .None => (),
+    }
+    let total: Option<u64> = Option.None
+    match vnum(u, "total_tokens") {
+        .Some(wire_total) => {
+            if prompt + completion == wire_total {
+                total = Option.Some { value: prompt + completion }
+            }
+        },
+        .None => (),
+    }
+    wire.Usage {
+        input_tokens: if hit > prompt { 0u64 } else { prompt - hit },
+        output_tokens: completion,
+        cache_read_tokens: hit,
+        reasoning_tokens: reasoning,
+        total_tokens: total,
+    }
+}
+
+priv fn clone_call(c: wire.ToolCall) -> wire.ToolCall {
+    wire.ToolCall { index: c.index, id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() }
+}
+
+/// Applies one SSE data payload (not [DONE]). Finish and usage are recorded
+/// as pending and only surface from `finish`.
+pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Delta> fails { wire.SseError } {
+    let deltas: Vec<wire.Delta> = Vec.new()
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(payload)?
+    } catch {
+        std.json.Bad { .. } => fail wire.SseError.Malformed { message: "malformed JSON chunk payload" },
+    }
+    match vget(root, "usage") {
+        .Some(u) => {
+            if !(u is .Null) {
+                a.pending_usage = Option.Some { value: map_usage(u) }
+            }
+        },
+        .None => (),
+    }
+    let choice: std.json.Value = match vget(root, "choices") {
+        .Some(.List { items }) => {
+            if items.len() == 0u64 {
+                return deltas
+            }
+            items.get(0u64).clone()
+        },
+        _ => return deltas,
+    }
+    match vopt_str(choice.clone(), "finish_reason") {
+        .Some(fr) => {
+            if fr.len() > 0u64 {
+                if fr == "stop" {
+                    a.pending_finish = Option.Some { value: wire.FinishKind.Stop }
+                } else if fr == "tool_calls" {
+                    a.pending_finish = Option.Some { value: wire.FinishKind.ToolCalls }
+                } else if fr == "length" {
+                    a.pending_finish = Option.Some { value: wire.FinishKind.MaxTokens }
+                } else {
+                    fail wire.SseError.Malformed { message: "unknown finish_reason: ${fr}" }
+                }
+            }
+        },
+        .None => (),
+    }
+    let delta: std.json.Value = match vget(choice, "delta") {
+        .Some(d) => d,
+        .None => return deltas,
+    }
+    match vopt_str(delta.clone(), "content") {
+        .Some(text) => {
+            if text.len() > 0u64 {
+                a.acc.text.push(text.clone())
+                a.acc.opened_any = true
+                deltas.push(wire.Delta.Text { text })
+            }
+        },
+        .None => (),
+    }
+    match vopt_str(delta.clone(), "reasoning_content") {
+        .Some(text) => {
+            if text.len() > 0u64 {
+                a.acc.reasoning.push(text.clone())
+                a.acc.opened_any = true
+                deltas.push(wire.Delta.Reasoning { text })
+            }
+        },
+        .None => (),
+    }
+    match vget(delta, "tool_calls") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let tc: std.json.Value = items.get(i).clone()
+                let idx: u64 = vnum_or(tc.clone(), "index", 0u64)
+                let id_opt: Option<str> = match vopt_str(tc.clone(), "id") {
+                    .Some(s) => if s.len() > 0u64 { Option.Some { value: s } } else { Option.None },
+                    .None => Option.None,
+                }
+                let name_opt: Option<str> = Option.None
+                let args_frag: str = ""
+                match vget(tc.clone(), "function") {
+                    .Some(f) => {
+                        match vopt_str(f.clone(), "name") {
+                            .Some(s) => {
+                                if s.len() > 0u64 {
+                                    name_opt = Option.Some { value: s }
+                                }
+                            },
+                            .None => (),
+                        }
+                        match vopt_str(f, "arguments") {
+                            .Some(s) => args_frag = s,
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                let pos: u64 = a.acc.calls.len()
+                for j in 0u64..a.acc.calls.len() {
+                    // Clone-free index read goes through a snapshot below.
+                    let snap: wire.ToolCall = clone_call(a.acc.calls.get_cloned(j) ?? wire.ToolCall {})
+                    if snap.index == idx {
+                        pos = j
+                        break
+                    }
+                }
+                if pos == a.acc.calls.len() {
+                    let fresh: wire.ToolCall = wire.ToolCall {
+                        index: idx,
+                        id: match id_opt {
+                            .Some(s) => s,
+                            .None => "",
+                        },
+                        name: match name_opt {
+                            .Some(s) => s,
+                            .None => "",
+                        },
+                        arguments: args_frag.clone(),
+                    }
+                    a.acc.calls.push(fresh)
+                    a.acc.opened_any = true
+                } else {
+                    let cur: wire.ToolCall = a.acc.calls.get_cloned(pos) ?? wire.ToolCall {}
+                    match id_opt {
+                        .Some(s) => cur.id = s,
+                        .None => (),
+                    }
+                    match name_opt {
+                        .Some(s) => cur.name = s,
+                        .None => (),
+                    }
+                    cur.arguments.push(args_frag)
+                    a.acc.calls[pos] = cur
+                    a.acc.opened_any = true
+                }
+                let snap2: wire.ToolCall = clone_call(a.acc.calls.get_cloned(pos) ?? wire.ToolCall {})
+                deltas.push(wire.Delta.ToolCall { call: snap2 })
+            }
+        },
+        _ => (),
+    }
+    deltas
+}
+
+/// Terminal assembly at [DONE]: deferred finish/usage surface here.
+pub fn wire.Assembler.finish(move a: wire.Assembler) -> wire.Assembled fails { wire.SseError } {
+    let wire.Assembler { acc, pending_finish, pending_usage } = move a
+    if !acc.opened_any {
+        fail wire.SseError.EmptyResponse
+    }
+    let out: wire.Assembled = acc
+    match pending_finish {
+        .Some(f) => out.finish = f,
+        .None => (),
+    }
+    match pending_usage {
+        .Some(u) => out.usage = Option.Some { value: u },
+        .None => (),
+    }
+    out
+}
+
+test "tool-call deltas merge by index with empty identity unchanged" {
+    let a: wire.Assembler = wire.Assembler.new()
+    let _ = a.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"file\"}}]}}]}")?
+    let _ = a.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"_path\\\":\\\"a.blood\\\"}\"}}]}}]}")?
+    let _ = a.apply("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")?
+    let done: wire.Assembled = a.finish()?
+    assert done.calls.len() == 1u64
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "call_1"
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).name == "read"
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).arguments == "{\"file_path\":\"a.blood\"}"
+    assert done.finish is wire.FinishKind.ToolCalls
+}
+
+test "empty initial reasoning opens nothing and empty completion fails" {
+    let a: wire.Assembler = wire.Assembler.new()
+    let _ = a.apply("{\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"content\":null}}]}")?
+    let _ = a.apply("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}")?
+    let r: Result<wire.Assembled, wire.SseError> = try a.finish()
+    assert r is .Err(wire.SseError.EmptyResponse)
+}
+
+test "usage mapping subtracts cache hits and checks total" {
+    let a: wire.Assembler = wire.Assembler.new()
+    let _ = a.apply("{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_cache_hit_tokens\":30,\"total_tokens\":120,\"completion_tokens_details\":{\"reasoning_tokens\":5}}}")?
+    let done: wire.Assembled = a.finish()?
+    let u: wire.Usage = done.usage ?? wire.Usage {}
+    assert u.input_tokens == 70u64
+    assert u.output_tokens == 20u64
+    assert u.cache_read_tokens == 30u64
+    assert u.reasoning_tokens == 5u64
+    assert u.total_tokens == Option.Some { value: 120u64 }
+}
+
+test "malformed chunk payload is Malformed" {
+    let a: wire.Assembler = wire.Assembler.new()
+    let r: Result<Vec<wire.Delta>, wire.SseError> = try a.apply("{not json")
+    assert r is .Err(wire.SseError.Malformed { .. })
+}
+
+test "reasoning then text accumulate" {
+    let a: wire.Assembler = wire.Assembler.new()
+    let _ = a.apply("{\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}")?
+    let _ = a.apply("{\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}")?
+    let done: wire.Assembled = a.finish()?
+    assert done.reasoning == "think"
+    assert done.text == "answer"
+}

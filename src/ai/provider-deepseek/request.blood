@@ -1,0 +1,218 @@
+/// DeepSeek chat-completions request building per SPEC-motor 1.1. Pure.
+namespace deepseek
+
+@derive(std.Eq, Copy)
+pub enum deepseek.ErrKind {
+    EmptyResponse,
+    RateLimit,
+    Server,
+    Timeout,
+    Transport,
+    Auth,
+    InvalidRequest,
+    MalformedResponse,
+    StreamClosed,
+    Other,
+}
+
+@derive(std.Eq)
+pub struct deepseek.ProviderError {
+    pub kind: deepseek.ErrKind = deepseek.ErrKind.Other,
+    pub message: str = "",
+    pub status: u64 = 0u64,
+    pub retry_after_ms: Option<u64> = Option.None,
+}
+
+pub struct deepseek.RequestConfig {
+    pub model: str = "",
+    pub thinking: Option<str> = Option.None,
+    pub effort: Option<str> = Option.None,
+    pub max_tokens: Option<u64> = Option.None,
+}
+
+/// Resolved wire thinking type: "enabled", "disabled", or "" when unresolved
+/// (field omitted). Effort "off" resolves to disabled and never reaches the
+/// wire as an effort value.
+pub fn deepseek.resolve_thinking(cfg: deepseek.RequestConfig) -> str {
+    match cfg.effort {
+        .Some("off") => return "disabled",
+        _ => (),
+    }
+    match cfg.thinking {
+        .Some(t) => {
+            if t == "enabled" || t == "disabled" {
+                return t.clone()
+            }
+        },
+        .None => (),
+    }
+    match cfg.effort {
+        .Some("low") => "enabled",
+        .Some("high") => "enabled",
+        .Some("max") => "enabled",
+        _ => "",
+    }
+}
+
+priv fn resolved_effort(cfg: deepseek.RequestConfig) -> str {
+    if deepseek.resolve_thinking(cfg) != "enabled" {
+        return ""
+    }
+    match cfg.effort {
+        .Some("low") => "low",
+        .Some("high") => "high",
+        .Some("max") => "max",
+        _ => "",
+    }
+}
+
+pub fn deepseek.message_json(m: wire.WireMessage) -> str fails { std.Malformed } {
+    let out: str = "{\"role\":"
+    out.push(wire.json_string(m.role)?)
+    if m.role == "tool" {
+        out.push(",\"tool_call_id\":")
+        out.push(wire.json_string(m.tool_call_id)?)
+        let body: str = if m.content.len() == 0u64 { "(no output)" } else { m.content.clone() }
+        out.push(",\"content\":")
+        out.push(wire.json_string(body)?)
+        out.push("}")
+        return out
+    }
+    out.push(",\"content\":")
+    out.push(wire.json_string(m.content)?)
+    match m.reasoning {
+        .Some(r) => {
+            out.push(",\"reasoning_content\":")
+            out.push(wire.json_string(r)?)
+        },
+        .None => (),
+    }
+    if m.tool_calls.len() > 0u64 {
+        out.push(",\"tool_calls\":[")
+        for i in 0u64..m.tool_calls.len() {
+            let c: wire.ToolCall = m.tool_calls.get_cloned(i) ?? wire.ToolCall {}
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push("{\"id\":")
+            out.push(wire.json_string(c.id)?)
+            out.push(",\"type\":\"function\",\"function\":{\"name\":")
+            out.push(wire.json_string(c.name)?)
+            out.push(",\"arguments\":")
+            out.push(wire.json_string(c.arguments)?)
+            out.push("}}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn deepseek.build_request(
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> str fails { std.Malformed } {
+    let out: str = "{\"model\":"
+    out.push(wire.json_string(cfg.model)?)
+    out.push(",\"messages\":[")
+    for i in 0u64..messages.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let m: wire.WireMessage = messages.get_cloned(i) ?? wire.WireMessage {}
+        out.push(deepseek.message_json(m)?)
+    }
+    out.push("],\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    let thinking: str = deepseek.resolve_thinking(cfg.clone())
+    if thinking.len() > 0u64 {
+        out.push(",\"thinking\":{\"type\":")
+        out.push(wire.json_string(thinking)?)
+        out.push("}")
+    }
+    let effort: str = resolved_effort(cfg.clone())
+    if effort.len() > 0u64 {
+        out.push(",\"reasoning_effort\":")
+        out.push(wire.json_string(effort)?)
+    }
+    match cfg.max_tokens {
+        .Some(n) => {
+            out.push(",\"max_tokens\":")
+            out.push_u64(n)
+        },
+        .None => (),
+    }
+    if tools.len() > 0u64 {
+        out.push(",\"tools\":[")
+        for i in 0u64..tools.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let t: wire.ToolSpec = tools.get_cloned(i) ?? wire.ToolSpec {}
+            out.push("{\"type\":\"function\",\"function\":{\"name\":")
+            out.push(wire.json_string(t.name)?)
+            out.push(",\"description\":")
+            out.push(wire.json_string(t.description)?)
+            out.push(",\"parameters\":")
+            out.push(t.parameters.clone())
+            out.push("}}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+test "request defaults omit thinking effort and tools" {
+    let cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "deepseek-v4-flash" }
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "user", content: "hi" })
+    let body: str = deepseek.build_request(cfg, msgs, Vec.new())?
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"include_usage\":true")
+    assert !body.contains("thinking")
+    assert !body.contains("reasoning_effort")
+    assert !body.contains("\"tools\"")
+}
+
+test "thinking resolves only when set and effort off disables" {
+    let on: deepseek.RequestConfig = deepseek.RequestConfig {
+        model: "m", thinking: Option.Some { value: "enabled" }, effort: Option.Some { value: "high" },
+    }
+    assert deepseek.resolve_thinking(on.clone()) == "enabled"
+    let body: str = deepseek.build_request(on, Vec.new(), Vec.new())?
+    assert body.contains("\"thinking\":{\"type\":\"enabled\"}")
+    assert body.contains("\"reasoning_effort\":\"high\"")
+    let off: deepseek.RequestConfig = deepseek.RequestConfig {
+        model: "m", effort: Option.Some { value: "off" },
+    }
+    let body2: str = deepseek.build_request(off, Vec.new(), Vec.new())?
+    assert body2.contains("\"thinking\":{\"type\":\"disabled\"}")
+    assert !body2.contains("reasoning_effort")
+}
+
+test "assistant content is never null and tool replay shape is kept" {
+    let call: wire.ToolCall = wire.ToolCall {}
+    call.id = "c1"
+    call.name = "read"
+    call.arguments = "{}"
+    let calls: Vec<wire.ToolCall> = Vec.new()
+    calls.push(call)
+    let a: wire.WireMessage = wire.WireMessage {
+        role: "assistant", content: "", reasoning: Option.Some { value: "why" }, tool_calls: calls,
+    }
+    let s: str = deepseek.message_json(a)?
+    assert s.contains("\"content\":\"\"")
+    assert !s.contains("null")
+    assert s.contains("\"reasoning_content\":\"why\"")
+    assert s.contains("\"tool_calls\":[{\"id\":\"c1\"")
+    let t: wire.WireMessage = wire.WireMessage { role: "tool", content: "", tool_call_id: "c1" }
+    assert deepseek.message_json(t)? == "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"(no output)\"}"
+}
+
+test "tools serialize in function shape with raw parameters" {
+    let tools: Vec<wire.ToolSpec> = Vec.new()
+    tools.push(wire.ToolSpec { name: "read", description: "read files", parameters: "{\"type\":\"object\"}" })
+    let body: str = deepseek.build_request(deepseek.RequestConfig { model: "m" }, Vec.new(), tools)?
+    assert body.contains("\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"read files\",\"parameters\":{\"type\":\"object\"}}}]")
+}

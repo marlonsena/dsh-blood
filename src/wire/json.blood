@@ -1,0 +1,47 @@
+/// Minimal JSON string escaping used by the request builder and the JSONL
+/// writer. Pure byte work over validated str input.
+namespace wire
+
+pub fn wire.json_escape(s: str) -> str fails { std.Malformed } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hex: str = "0123456789abcdef"
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            let hi: u64 = (b.to_u64() / 16u64)
+            let lo: u64 = (b.to_u64() % 16u64)
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str()?
+}
+
+pub fn wire.json_string(s: str) -> str fails { std.Malformed } {
+    let out: str = "\""
+    out.push(wire.json_escape(s)?)
+    out.push("\"")
+    out
+}
+
+test "json_escape covers quote backslash and controls" {
+    assert wire.json_escape("a\"b\\c\nd")? == "a\\\"b\\\\c\\nd"
+    assert wire.json_string("x")? == "\"x\""
+}

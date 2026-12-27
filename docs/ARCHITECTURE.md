@@ -43,14 +43,17 @@ Justification per package:
   stream flag), consumes a `Transport` interface, maps SSE events to the
   normalized stream events the agent loop consumes (text delta, tool-call
   delta, finish reason, usage), and owns error typing and retry policy.
-  Transport is an interface (`std.sys.Process`-backed curl in phase 1) so a
-  native implementation later changes one package, not the loop.
+  Transport is an interface (curl subprocess via the `spawn_io` seam in
+  phase 1, section 2) so a native implementation later changes one package,
+  not the loop.
 - `tools` — one file per tool behind a common contract
   (`name, description, input schema, run(input, ctx) -> result`). Phase 1:
-  `read`, `write`, `edit`, `bash` only. Bash runs through
-  `std.sys.process` (`std.sys.Process.run` / capture batch) with a budget
-  object (timeout, output cap); the rest are plain `std.fs` operations with
-  path confinement to the workspace root. No tool knows about the provider.
+  `read`, `write`, `edit`, `bash` only. Bash runs through the `spawn_io`
+  seam (`std.sys.spawn_io` / `IoChild`, section 2) with a budget object
+  (timeout, output cap): `read_stdout_within` reads incrementally so partial
+  stdout survives a timeout, which `Process.run` capture-to-completion
+  cannot do. The rest are plain `std.fs` operations with path confinement
+  to the workspace root. No tool knows about the provider.
 - `session` — the append-only writer/reader (section 3). Owns the envelope
   fields, sequencing, and flush/fsync policy. The agent loop emits events;
   `session` decides how they hit disk. A reader exists from phase 1 for
@@ -68,7 +71,8 @@ Justification per package:
   without process or network access.
 
 Dependencies point one way: `app -> agent -> {ai, tools, session} -> wire`.
-No package imports `app`. Blood stdlib used: `std.json`, `std.sys.process`,
+No package imports `app`. Blood stdlib used: `std.json`, `std.sys`
+(`spawn_io` / `IoChild` in `std/sys.blood`, section 2),
 `std.compress.zstd` (section 3), `std.text`/`std.buf` for SSE buffering.
 
 ## 2. Transport decision: DeepSeek HTTPS/SSE
@@ -77,34 +81,59 @@ Options considered:
 
 | Criterion | curl subprocess (streaming) | Blood native TLS (`pkg/tls` + `pkg/http`) | FFI to OpenSSL/libcurl |
 |---|---|---|---|
-| Secret hygiene | Key on stdin via config/env file descriptor; argv carries only URL and flags. Precedent: Bloodborne. `ps` shows no secret. | Key in process memory only; cleanest in theory. | Key in memory; FFI string handling in Blood is new surface to audit. |
-| Streaming flush | `curl -N` (no buffer) over a pipe; read line-by-line. Known-good SSE behavior. | `pkg/http/sse.blood` exists with tests, but end-to-end SSE-over-TLS against a live API is unproven here. | Streaming callbacks across FFI; most code to write and debug. |
-| Error semantics | curl exit codes + stderr are coarse; HTTP status needs `-w` plumbing. Mappable, but lossy. | Typed errors from `pkg/http`; best long-term. | libcurl error buffer per handle; good, but FFI lifecycle (easy handle cleanup on cancel) is fiddly. |
+| Secret hygiene | Key in a private 0600 temp config file (`-K <path>`), body in a private 0600 temp file referenced from that config; argv carries only file paths and flags. Child env is a whitelist (`Some(env)`) without `DEEPSEEK_API_KEY`. Key on stdin via `-K -` is impossible together with a body on stdin: one stdin, two consumers. | Key in process memory only; cleanest in theory. | Key in memory; FFI string handling in Blood is new surface to audit. |
+| Streaming flush | `curl -N` (no buffer) over a pipe, spawned via `std.sys.spawn_io`; stdout read incrementally with `read_stdout_within` and fed to the SSE parser as bytes, not line-buffered text. Known-good SSE behavior. | `pkg/http/sse.blood` has a parser and request-string builder with tests, but no live SSE-over-TLS client path to a real endpoint is built yet. | Streaming callbacks across FFI; most code to write and debug. |
+| Error semantics | curl exit codes + stderr are coarse; HTTP status comes from a `-w` trailing marker appended to stdout (carries only `http_code`, so `Retry-After` is not captured in phase 1). Mappable, but lossy. | Typed errors from `pkg/http`; best long-term. | libcurl error buffer per handle; good, but FFI lifecycle (easy handle cleanup on cancel) is fiddly. |
 | Security posture | System curl uses the OS trust store and a maintained TLS stack (OpenSSL 3.x). No unaudited crypto in our binary. Dependency is a ubiquitous system binary; absence is a clear startup error. | `pkg/tls` is functional but unaudited; Blood `SECURITY.md` guidance says terminate TLS externally or link an audited native library in production. Shipping this in a repo that may go public is the wrong default. | Audited TLS, but linking via FFI in a 0.0.24 toolchain is the largest unknown; build portability (dev machines without libcurl headers) suffers. |
 
 Decision for phase 1: curl subprocess streaming, following the Bloodborne
 precedent.
 
 - Spawn `/usr/bin/curl` (resolved once at startup; fail early with a clear
-  error if missing) via `std.sys.process` with pipes for stdin/stdout.
-- Request body and the `Authorization` header go through stdin-fed curl
-  config (`-K -`, with `header = "Authorization: Bearer ..."` and
-  `data-binary @-` semantics arranged so the key is never in argv, never in
-  the process environment of the child beyond the pipe, and never written
-  to disk). The key is read from `DEEPSEEK_API_KEY` in the parent only.
-- Flags: `-sS -N --no-buffer`, stream response to stdout; capture HTTP
-  status via `-w` to a side channel (fd/file) so 4xx/5xx bodies still parse
-  as provider errors instead of looking like an empty stream.
-- The provider package reads stdout line-by-line, feeds complete SSE events
-  to `wire`, and treats EOF without `[DONE]`/finish as truncation error
-  (per spec semantics), killing the child on cancel/timeout.
+  error if missing) through the `spawn_io` seam in `std/sys.blood`:
+  `std.sys.spawn_io(cmd, SpawnOptions.piped())` returns an `IoChild` whose
+  `read_stdout_within` reads the pipe incrementally. Not `Process.run` /
+  capture batch, which buffers to completion, has no stdin field, and loses
+  partial output on timeout.
+- Secret hygiene as implemented: the `curl -K` config file (containing the
+  `Authorization` header) and the request body file (`data-binary
+  "@<path>"`) live in a private 0700 temp dir as 0600 files, removed after
+  the attempt; argv carries only the config path and flags, never the key
+  or the body. The child environment is `Some(whitelist)` built from the
+  parent env (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_*`, `SSL_CERT_FILE`,
+  `SSL_CERT_DIR`, `XDG_CACHE_HOME`) with `DEEPSEEK_API_KEY` explicitly
+  excluded: `env = .None` would inherit the parent env and leak the key via
+  `/proc/<pid>/environ`. The key is read from `DEEPSEEK_API_KEY` in the
+  parent only. Tradeoff accepted in phase 1: the secret touches disk
+  briefly (0600, private dir), because stdin cannot carry both the config
+  and the body.
+- Flags: `-sS -N`, stream response to stdout; HTTP status via a `-w`
+  trailing marker (`__DSH_BLOOD_HTTP__:%{http_code}`) appended to the
+  stdout stream and split off by the parser, so 4xx/5xx bodies still parse
+  as provider errors instead of looking like an empty stream. Known
+  limitation: the marker carries only `http_code`, so the `Retry-After`
+  response header is not captured in phase 1 and provider retry-after
+  delays are unavailable. Phase-2 fix: curl `-D` header dump to a file in
+  the same private temp dir, parsed for `Retry-After` per request.
+- The provider package reads stdout incrementally as bytes via
+  `read_stdout_within`, feeds chunks to the byte-oriented SSE parser in
+  `wire` (events spanning reads and multi-byte UTF-8 split across reads
+  must survive; never line-buffered text decoding), and treats EOF without
+  `[DONE]`/finish as truncation error (per spec semantics), aborting the
+  child (`IoChild.abort`) on cancel/timeout.
 - Retry policy (429/5xx, transport reset) lives in `ai/provider-deepseek`,
   not in curl flags, so semantics stay identical when transport changes.
+- Windows is out of scope for this transport in phase 1: `/usr/bin/curl`
+  is a POSIX path, and Blood Windows launches run `.exe`/`.com` via
+  CreateProcessW with experimental support upstream. No Windows curl
+  resolution, signal, or `MAX_PATH` story exists yet.
 
 Migration path: the `Transport` interface in `ai/provider-deepseek` is the
 seam. When `pkg/tls` gains an audit (or per Blood guidance an audited
-native lib is linked), swap the curl implementation for a native
-`pkg/http` client without touching `wire`, `agent`, or `tools`. FFI to
+native lib is linked), replace the curl implementation with a native
+client without touching `wire`, `agent`, or `tools`. Budget this as new
+work, not a drop-in swap: `pkg/http` today provides an SSE parser and a
+request-string builder, not a wired live client. FFI to
 libcurl is kept as fallback only if native TLS stalls but curl subprocess
 becomes a measured bottleneck. Revisit at phase 4 with recorded reasons.
 
@@ -118,40 +147,69 @@ itself is not a blocker. DSH's JSONL v2 framing/generation semantics are
 the blocker: task #2 is still extracting them, and guessing them now would
 bake in a format we then have to migrate.
 
-Decision: phase 1 writes a new append-only JSONL format that reuses DSH
-envelope field names where cheap (event type, role/content shape, tool
-call/result linkage, timestamps, model/usage fields). Concretely:
+Decision (phase 1, as implemented in `src/session/`): plain append-only
+JSONL on a dedicated root (`DSH_BLOOD_SESSION_ROOT`, else
+`~/.dsh-blood/sessions`), with NO official-DSH compatibility claim. Header
+and envelope fields follow SPEC-motor section 4.1 where cheap (strict
+header key set: `type`, `version`, `id`, `createdAt`, `isSeeded`,
+`delegationDepth`, optional absolute `cwd`; per-event `type`/`seq`/`time`/
+`data` plus surface fields), so a later migration is deliberate, not free:
+DSH refuses unknown header keys, and fields outside the DSH key set would
+make phase 3 a rewrite plus converter, not an additive extension.
 
 - One JSON object per line, appended and flushed per event (line-buffered;
-  no fsync per event in phase 1, fsync on turn end).
-- Header line first: format name/version, session id, workspace root,
-  model, client version. Every later line carries the cheap envelope
-  fields from the spec; unknown-to-Blood fields are simply absent in
-  phase 1, never invented.
-- No compression in phase 1. Plain JSONL can be inspected with `bjq`,
-  tailed, and recovered line-by-line after a crash, which matters more
-  than size while the format is moving.
+  no fsync per event in phase 1, fsync on turn end). Plain JSONL on the
+  dedicated root can be inspected with `bjq`, tailed, and recovered
+  line-by-line after a crash, which matters more than size while the
+  format is moving. The dedicated root is load-bearing: a default
+  zstd-configured DSH backend rejects any plain `.jsonl` artifact in its
+  root (filename-suffix check before body decode; one plain file poisons
+  root-wide listing), so phase-1 files must never land in the default
+  root. Official DSH can read them only when pointed at the dedicated
+  root with a `compression: none` profile (`docs/SESSION-COMPAT.md` §2.2).
+- Session root placement: keep the root on the native Linux filesystem
+  (`/home/...`). POSIX `flock` on `session.lock` is not reliable on a
+  WSL2 `/mnt/c` (9p/drvfs) root; a root there risks silent lock failure.
 
-Tradeoff: we give up byte-level DSH compatibility and zstd size in
-phase 1. We gain a format we fully control, trivial crash recovery, and a
-free migration window: once envelope fields stabilize, phase 3 adds
-(a) a DSH-compatible reader (decode DSH JSONL+zstd, including generations)
-and (b) an optional zstd mode for our own files using
-`std.compress.zstd.Encoder` streaming (one frame per generation/chunk, not
-one frame per line: per-line frames waste more than they save and break
-streaming append). Interop must be proven against the reference `zstd`
-binary (present on this machine, 1.5.5) with round-trip tests before any
+What DSH-compatible zstd writing actually requires (phase 3, per
+`docs/SESSION-COMPAT.md` §2.1): concatenated independent zstd frames,
+header line in its own frame, first event batch as a second frame, then
+one frame per durable append batch, checksum flag on every frame
+(`ZSTD_c_checksumFlag = 1`, xxHash64 low 32 bits). NOT one frame per
+generation: a single long-lived streaming frame is unreadable mid-flight,
+since DSH treats an incomplete final frame as a torn tail and truncates
+it on repair. Phase 3 therefore adds (a) a DSH-compatible reader (decode
+DSH JSONL+zstd, including generations) and (b) real zstd writing via
+`std.compress.zstd` `Encoder`: `push` + `finish` for the header frame,
+then per batch `reset` + `push` + `finish` (checksum on by default,
+`content_size: .None`, file fsync per batch and directory fsync on
+create), with a converter between plain phase-1 files and zstd frames.
+Interop must be proven by decoding a Blood-written sample with the
+reference `zstd` binary and opening it with official DSH before any
 compressed mode is default.
 
-Non-goal for phase 1: resuming a DSH-written session file. Resume of our
-own JSONL is required; cross-resume arrives with the phase 3 reader.
+Open decision (blocks the phase-3 compat writer): version skew. The
+checkout this spec was extracted from is session format v2
+(`SESSION_FORMAT_VERSION = 2`), but the DSH installed on this machine
+writes v4 (1122 of 1289 sampled live artifacts; header key sets identical,
+v4 adds `system/message`/`developer/message` surface types). Pick the
+acceptance oracle (v2 checkout vs installed v4) before writing the compat
+writer; a v2 reader hard-refuses v4 files, and v2-into-v4 migration-on-read
+is observed but unverified (`docs/SESSION-COMPAT.md` §5.1).
+
+Non-goal for phase 1: resuming a DSH-written session file, and any claim
+that official DSH can resume a phase-1 file under its default profile.
+Resume of our own JSONL is required; cross-resume arrives with the phase 3
+reader (and, for writing, option (b) above).
 
 ## 4. Subagent seam (ACP)
 
 Goal: the compiled Blood binary can be spawned by official DSH drivers as
 a subprocess agent speaking ACP over stdio, the same seam
-`packages/subagent/subagent-acp` + `packages/acp` define on the DSH side
-(task #2 extracts the exact method set). Designed from the Blood side:
+`packages/subagent/subagent-acp` + `packages/acp` define on the DSH side.
+The protocol below is the real one from SPEC-motor section 5, not an
+invented subset; an implementation against any other method or capability
+shape fails the official driver's handshake.
 
 - Binary mode: `dsh-blood acp` (chosen in `app`). Stdout is reserved for
   JSON-RPC messages only, one framed message per line (newline-delimited
@@ -161,20 +219,45 @@ a subprocess agent speaking ACP over stdio, the same seam
   response line, flush immediately. Unknown method: standard
   method-not-found error, never a crash. Malformed line: parse error
   response if an id is recoverable, else log to stderr and continue.
-- Lifecycle mapping (exact method names per spec): initialize/handshake
-  first (capabilities: tools supported, session resume yes/no), then
-  session create/load, then prompt turns. Each prompt turn runs the normal
-  agent loop and streams notifications back (text deltas, tool-call
-  start/result, finish) as ACP session updates; the turn ends with a
-  result carrying stop reason and usage. Cancel notification aborts the
-  in-flight provider stream (kills the curl child) and tool call.
-- Tools: in ACP mode the Blood binary still executes its own tools
-  locally (read/write/edit/bash in the workspace); tool *activity* is
-  reported as notifications, matching this seam's precedent. If the
-  driver's protocol expects client-side tool calls over the same pipe,
-  that is a protocol-level addition decided from the spec's method list,
-  not a phase 1 assumption. Phase 1 ACP scope: handshake, one session,
-  prompt turns with streamed updates, cancel, clean EOF shutdown.
+- Lifecycle (exact method set per SPEC-motor section 5): the driver first
+  sends `initialize` with `{protocolVersion, clientCapabilities: {}}` (no
+  optional client capabilities: the child self-serves filesystem and
+  terminal in its own process). The server replies `{protocolVersion,
+  agentInfo, agentCapabilities: {mcpCapabilities, promptCapabilities,
+  sessionCapabilities: {close, list, resume}}, authMethods: []}`;
+  `authenticate` is a no-op. Sessions are `session/new`
+  (`{cwd, mcpServers: []}` -> `{sessionId, configOptions}`),
+  `session/list`, `session/resume` (refuses subagent-origin or parented
+  persisted sessions and cwd mismatch), `session/close`, and
+  `session/setConfigOption`. Prompt turns are `session/prompt` (one prompt
+  in flight per session; a second is `invalidParams`) ending in
+  `{stopReason}` through the lossy codec (`completed` -> `end_turn`,
+  `max-tokens` -> `max_tokens`, `interrupted` -> `cancelled`, while
+  `aborted`/`blocked`/`error` also collapse to `end_turn`; `cancelled` is
+  reserved for explicit cancel and disposal).
+- Updates are derived from committed session events only, never live
+  deltas: the server subscribes to `session/event` and translates durable
+  events into `session/update` notifications (`agent_message_chunk`,
+  `agent_thought_chunk`, `tool_call`, `tool_call_update`,
+  `usage_update`). Nothing reaches the ACP client that is not already in
+  the session log (model-visible implies logged, applied to the seam).
+- Permissions: `session/request_permission` travels over the same pipe.
+  When Blood drives ACP children (the `subagent-acp` client pattern), it
+  answers by configured allow/reject policy (default reject, or no allow
+  option, answers outcome `cancelled`); as a server it honors the driver's
+  answer to any permission request it sends.
+- Cancel and dispose: `session/cancel` is a best-effort notification that
+  aborts the in-flight provider stream (aborts the curl child) and tool
+  call; process teardown stays authoritative (close stdin, EOF grace
+  6000 ms, then SIGTERM, then SIGKILL after the 3000 ms signal grace).
+- Tools: in ACP mode the Blood binary executes its own tools locally
+  (read/write/edit/bash in the workspace; no client-side tool execution is
+  requested, matching `clientCapabilities: {}`), and tool activity is
+  reported through the committed-event updates above, not live calls over
+  the pipe. Phase 2 ACP scope: the method set above as server, plus the
+  client pattern (spawn, initialize, new, prompt, fold
+  `agent_message_chunk` text, answer permissions, cancel, dispose) for
+  Blood's own children.
 - Secrets: the API key still comes from the parent process environment,
   passed by the driver that spawned us, or inherited env. Never accept a
   key as a JSON-RPC param and never echo it in logs/notifications.
@@ -182,10 +265,14 @@ a subprocess agent speaking ACP over stdio, the same seam
   3), so ACP mode and CLI mode share one motor. ACP is a transport skin
   on `agent`, exactly like the CLI skin in `app`.
 
-Acceptance is a scripted stdio transcript test: spawn `dsh-blood acp`,
-handshake, send a prompt with a fake-provider build, assert streamed
-notifications and final result, send cancel mid-stream, close stdin, assert
-clean exit and a valid session file.
+Acceptance is a scripted stdio transcript test that speaks the real
+protocol above: spawn `dsh-blood acp`, `initialize` with empty client
+capabilities, `session/new`, a prompt against a fake-provider build,
+assert committed-event-derived `session/update` notifications and the
+codec-mapped final `stopReason`, answer a `session/request_permission`
+exchange, send `session/cancel` mid-stream, close stdin, assert clean
+exit and a valid session file. A transcript against an invented protocol
+proves nothing about interop with `subagent-acp`.
 
 ## 5. Phases 0-4
 
@@ -195,7 +282,11 @@ LOC estimates are Blood source lines including tests, rough by design.
 
 - Repo layout per section 1, build script pinned to Blood 0.0.24 +
   clang (`BLOOD_CC`), `docs/` with this file, spec, legal. Empty packages
-  compile; `app` prints version.
+  compile; `app` prints version. Installer pinning is part of the build
+  definition: pin the Blood installer to the 0.0.24 tag/commit and verify
+  its hash before running it. Fetching unpinned `HEAD` install script and
+  piping it to `sh` is a supply-chain risk this repo does not take; one
+  clang version is stated everywhere (README included).
 - Acceptance: clean build from scratch produces a binary under 5 MB;
   `blood test` (or project test runner) runs an empty suite green; README
   states the clang prerequisite.
@@ -206,7 +297,9 @@ LOC estimates are Blood source lines including tests, rough by design.
 - `ai/provider-deepseek`: curl transport (section 2), request build,
   SSE-to-event mapping, typed errors, bounded retry.
 - `tools`: read, write, edit, bash (process budget, output caps).
-- `session`: append-only JSONL writer + reader, DSH envelope fields.
+- `session`: append-only plain JSONL writer + reader on a dedicated root
+  (section 3; phase 1 makes no official-compatibility claim), DSH envelope
+  fields.
 - `agent`: turn loop with tool dispatch, cancellation, usage accounting.
 - `app`: one-shot CLI (`dsh-blood "prompt"` and stdin prompt), config via
   env/flags, key never in argv.
@@ -214,29 +307,45 @@ LOC estimates are Blood source lines including tests, rough by design.
   read and a bash call completes end-to-end; recorded-fixture parser tests
   cover split chunks, `[DONE]`, truncation-without-finish, and 4xx/5xx;
   tool tests cover path confinement and bash timeout/output cap; session
-  file replays to the same event sequence; `ps`-visible argv contains no
-  key (asserted in a transport test).
+  file replays to the same event sequence under our own reader (phase 1
+  claims no official-DSH readability); transport test audits argv +
+  child environ + `/proc/<pid>/fd` and finds no key in any of them (and no
+  `Retry-After` capture yet, per the phase-1 `-w` limitation in section 2).
 
 ### Phase 2: ACP subagent mode (about 400-600 LOC)
 
-- JSON-RPC stdio loop in `app`, handshake/session/prompt/cancel per
-  section 4, streamed session-update notifications.
+- JSON-RPC stdio loop in `app`, the real method/capability set per
+  section 4 (initialize with empty client capabilities, session
+  new/list/resume/close/setConfigOption/prompt/cancel,
+  `session/request_permission` answering, lossy stop-reason codec),
+  committed-event-derived session-update notifications.
 - Acceptance: transcript test from section 4 passes; a DSH driver (or a
-  transcript-equivalent harness) drives one full turn, cancels one
-  mid-stream turn, and shuts down cleanly on EOF.
+  harness implementing SPEC-motor section 5) drives one full turn,
+  cancels one mid-stream turn, and shuts down cleanly on EOF.
 
 ### Phase 3: session compatibility and compression (about 600-900 LOC)
 
 - DSH JSONL+zstd reader (generations per spec), resume of DSH sessions;
-  optional zstd write mode via `std.compress.zstd` streaming encoder;
-  converter CLI (`dsh-blood convert`) between formats.
+  zstd write mode with correct DSH framing (header own frame, one frame
+  per append batch, checksum on) via `std.compress.zstd` `Encoder`
+  `push`/`finish`/`reset` per batch (section 3, option (b)); converter
+  CLI (`dsh-blood convert`) between plain phase-1 files and zstd frames.
+  Blocked on the version-skew oracle decision in section 3 (checkout v2
+  vs installed v4) for the compat writer.
 - Acceptance: a golden DSH session fixture resumes and continues with an
-  equivalent next-turn request; zstd round-trip matches reference `zstd`
-  bytes semantically (decode-equal, not byte-equal); plain-JSONL writing
-  remains available behind a flag.
+  equivalent next-turn request; a Blood-written zstd sample decodes under
+  the reference `zstd` binary and opens in official DSH (decode-equal,
+  not byte-equal); plain-JSONL writing remains available behind a flag on
+  the dedicated root.
 
 ### Phase 4: hardening and transport revisit (about 500-800 LOC)
 
+- Windows support decision, currently out of scope: POSIX-only pieces are
+  `/usr/bin/curl` resolution, SIGTERM/SIGKILL teardown, and the `flock`
+  session lease (DSH uses a named semaphore on Windows, no lock file);
+  Blood Windows launches accept only `.exe`/`.com` and upstream support is
+  experimental in 0.x. State support or non-support explicitly before
+  shipping, including `MAX_PATH` vs the 251-char project-key slug risk.
 - Prompt/tool-result size budgets, permission prompts surface in CLI/ACP,
   `pkg/watch`-based file-change events if the spec requires them,
   structured logging to stderr, crash-recovery tests (kill -9 mid-turn,

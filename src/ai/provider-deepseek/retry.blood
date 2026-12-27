@@ -1,0 +1,119 @@
+/// Retry policy per SPEC-motor 1.4: up to 5 attempts total, backoff 500ms
+/// doubling to a 10s cap, symmetric jitter ratio 0.1, provider retry-after
+/// honored up to the cap (above the cap normal mode gives up). Pure.
+namespace deepseek
+
+pub const deepseek.MAX_ATTEMPTS: u64 = 5u64;
+pub const deepseek.BASE_DELAY_MS: u64 = 500u64;
+pub const deepseek.MAX_DELAY_MS: u64 = 10000u64;
+
+pub struct deepseek.RetryDecision {
+    pub retry: bool = false,
+    pub delay_ms: u64 = 0u64,
+}
+
+pub fn deepseek.is_retryable(kind: deepseek.ErrKind) -> bool {
+    match kind {
+        deepseek.ErrKind.EmptyResponse => true,
+        deepseek.ErrKind.RateLimit => true,
+        deepseek.ErrKind.Server => true,
+        deepseek.ErrKind.Timeout => true,
+        deepseek.ErrKind.Transport => true,
+        _ => false,
+    }
+}
+
+/// `attempt` is the 0-based index of the attempt that just failed.
+/// `jitter_unit` is in [-1, 1]; the applied factor is 1 + unit * 0.1.
+pub fn deepseek.retry_decision(
+    attempt: u64,
+    kind: deepseek.ErrKind,
+    retry_after_ms: Option<u64>,
+    jitter_unit: f64,
+) -> deepseek.RetryDecision {
+    if !deepseek.is_retryable(kind) {
+        return deepseek.RetryDecision {}
+    }
+    if attempt + 1u64 >= deepseek.MAX_ATTEMPTS {
+        return deepseek.RetryDecision {}
+    }
+    match retry_after_ms {
+        .Some(v) => {
+            if v > 0u64 && v <= deepseek.MAX_DELAY_MS {
+                return deepseek.RetryDecision { retry: true, delay_ms: v }
+            }
+            if v > deepseek.MAX_DELAY_MS {
+                return deepseek.RetryDecision {}
+            }
+        },
+        .None => (),
+    }
+    let base: u64 = deepseek.BASE_DELAY_MS
+    let i: u64 = 0u64
+    while i < attempt {
+        base = base * 2u64
+        if base > deepseek.MAX_DELAY_MS {
+            base = deepseek.MAX_DELAY_MS
+        }
+        i = i + 1u64
+    }
+    let unit: f64 = if jitter_unit > 1.0 {
+        1.0
+    } else if jitter_unit < -1.0 {
+        -1.0
+    } else {
+        jitter_unit
+    }
+    let jittered: f64 = base.to_f64() * (1.0 + unit * 0.1)
+    let delay: u64 = jittered.to_u64()
+    if delay > deepseek.MAX_DELAY_MS {
+        delay = deepseek.MAX_DELAY_MS
+    }
+    if delay == 0u64 {
+        delay = 1u64
+    }
+    deepseek.RetryDecision { retry: true, delay_ms: delay }
+}
+
+/// Maps an arbitrary nonnegative integer (e.g. a clock reading) to a jitter
+/// unit in [-1, 1] without any randomness source in the pure policy.
+pub fn deepseek.jitter_unit_from(value: u64) -> f64 {
+    let scaled: u64 = value % 2001u64
+    (scaled.to_f64() - 1000.0) / 1000.0
+}
+
+test "retryable kinds are exactly the five spec codes" {
+    assert deepseek.is_retryable(deepseek.ErrKind.RateLimit)
+    assert deepseek.is_retryable(deepseek.ErrKind.EmptyResponse)
+    assert deepseek.is_retryable(deepseek.ErrKind.Server)
+    assert deepseek.is_retryable(deepseek.ErrKind.Timeout)
+    assert deepseek.is_retryable(deepseek.ErrKind.Transport)
+    assert !deepseek.is_retryable(deepseek.ErrKind.Auth)
+    assert !deepseek.is_retryable(deepseek.ErrKind.InvalidRequest)
+    assert !deepseek.is_retryable(deepseek.ErrKind.MalformedResponse)
+}
+
+test "backoff doubles from 500ms and caps at 10s" {
+    let d0: deepseek.RetryDecision = deepseek.retry_decision(0u64, deepseek.ErrKind.Server, Option.None, 0.0)
+    assert d0.retry && d0.delay_ms == 500u64
+    let d1: deepseek.RetryDecision = deepseek.retry_decision(1u64, deepseek.ErrKind.Server, Option.None, 0.0)
+    assert d1.delay_ms == 1000u64
+    let d3: deepseek.RetryDecision = deepseek.retry_decision(3u64, deepseek.ErrKind.Server, Option.None, 0.0)
+    assert d3.delay_ms == 4000u64
+    let dmax: deepseek.RetryDecision = deepseek.retry_decision(3u64, deepseek.ErrKind.Server, Option.None, 1.0)
+    assert dmax.delay_ms == 4400u64
+    let dmin: deepseek.RetryDecision = deepseek.retry_decision(0u64, deepseek.ErrKind.Server, Option.None, -1.0)
+    assert dmin.delay_ms == 450u64
+}
+
+test "attempt budget is five total attempts" {
+    let last: deepseek.RetryDecision = deepseek.retry_decision(4u64, deepseek.ErrKind.Transport, Option.None, 0.0)
+    assert !last.retry
+}
+
+test "retry-after wins up to cap and gives up above it" {
+    let inside: deepseek.RetryDecision = deepseek.retry_decision(0u64, deepseek.ErrKind.RateLimit, Option.Some { value: 3000u64 }, 0.0)
+    assert inside.retry && inside.delay_ms == 3000u64
+    let above: deepseek.RetryDecision = deepseek.retry_decision(0u64, deepseek.ErrKind.RateLimit, Option.Some { value: 60000u64 }, 0.0)
+    assert !above.retry
+}

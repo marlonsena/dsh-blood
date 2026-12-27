@@ -1,0 +1,172 @@
+/// dsh-blood CLI: --version, doctor, print one-shot mode, acp subprocess
+/// mode. The API key comes from the DEEPSEEK_API_KEY environment variable
+/// only, never from argv.
+namespace app
+
+pub const app.VERSION: str = "0.1.0";
+pub const app.DEFAULT_MODEL: str = "deepseek-v4-flash";
+pub const app.DEFAULT_BASE_URL: str = "https://api.deepseek.com";
+pub const app.CURL_PATH: str = "/usr/bin/curl";
+
+pub fn app.version_string() -> str {
+    "dsh-blood ${app.VERSION}"
+}
+
+pub fn app.usage_string() -> str {
+    "usage: dsh-blood <command> [args]\n  --version      print version\n  doctor         check curl, config and session root (no secrets printed)\n  print <prompt> run one prompt and print the assistant response\n  acp            ACP subprocess mode (NDJSON JSON-RPC over stdio)\n"
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(text) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(s) => {
+            if s.len() > 0u64 { s } else { fallback.clone() }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn doctor() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let curl_ok: bool = match try std.sys.Fs.exists(app.CURL_PATH) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let key_state: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
+        .Some(s) => if s.len() > 0u64 { "set (hidden)" } else { "not set" },
+        .None => "not set",
+    }
+    let out: str = "${app.version_string()}\n"
+    out.push("curl: ${app.CURL_PATH} (${if curl_ok { "found" } else { "MISSING" }})\n")
+    out.push("DEEPSEEK_API_KEY: ${key_state}\n")
+    out.push("DEEPSEEK_BASE_URL: ${app.env_or("DEEPSEEK_BASE_URL", app.DEFAULT_BASE_URL)}\n")
+    out.push("model: ${app.env_or("DSH_BLOOD_MODEL", app.DEFAULT_MODEL)}\n")
+    out.push("session root: ${session.default_root()}\n")
+    if !app.write_stdout(out) {
+        return 1u8
+    }
+    if curl_ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_mapped(
+    api_key: str,
+    base_url: str,
+    model: str,
+    cwd: str,
+    root: str,
+    session_id: str,
+    prompt: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    try {
+        agent.run_once(api_key, base_url, model, cwd, root, session_id, prompt)?
+    } catch {
+        std.sys.IoError { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "session or file I/O failed" },
+        std.Malformed { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "internal JSON encoding failed" },
+        deepseek.ProviderError { kind, message, status, retry_after_ms } => fail deepseek.ProviderError { kind, message, status, retry_after_ms },
+    }
+}
+
+priv fn print_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let prompt: str = ""
+    let i: u64 = 1u64
+    while true {
+        match std.sys.Env.arg(i) {
+            .Some(word) => {
+                if prompt.len() > 0u64 {
+                    prompt.push(" ")
+                }
+                prompt.push(word)
+            },
+            .None => break,
+        }
+        i = i + 1u64
+    }
+    if prompt.len() == 0u64 {
+        std.sys.Stdio.eprintln("error: print needs a prompt argument")
+        return 2u8
+    }
+    let api_key: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
+        .Some(s) => s,
+        .None => "",
+    }
+    if api_key.len() == 0u64 {
+        std.sys.Stdio.eprintln("error: DEEPSEEK_API_KEY is not set in the environment; export it before running print")
+        return 1u8
+    }
+    let base_url: str = app.env_or("DEEPSEEK_BASE_URL", app.DEFAULT_BASE_URL)
+    let model: str = app.env_or("DSH_BLOOD_MODEL", app.DEFAULT_MODEL)
+    let cwd: str = app.env_or("PWD", "")
+    let root: str = session.default_root()
+    let session_id: str = "s-"
+    session_id.push_u64(std.sys.Process.pid().to_u64())
+    session_id.push("-")
+    session_id.push_u64(std.sys.Clock.now())
+    let result: Result<str, deepseek.ProviderError> = try app.run_mapped(
+        api_key.clone(),
+        base_url.clone(),
+        model.clone(),
+        cwd.clone(),
+        root.clone(),
+        session_id,
+        prompt.clone(),
+    )
+    let text: str = match result {
+        .Ok(t) => t,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        },
+    }
+    let out: str = text
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    if app.write_stdout(out) { 0u8 } else { 1u8 }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    std.sys.Process.ignore_sigpipe()
+    let first: str = match std.sys.Env.arg(0u64) {
+        .Some(s) => s,
+        .None => "",
+    }
+    match first.clone() {
+        "--version" => {
+            if app.write_stdout("${app.version_string()}\n") { 0u8 } else { 1u8 }
+        },
+        "-V" => {
+            if app.write_stdout("${app.version_string()}\n") { 0u8 } else { 1u8 }
+        },
+        "version" => {
+            if app.write_stdout("${app.version_string()}\n") { 0u8 } else { 1u8 }
+        },
+        "doctor" => app.doctor(),
+        "print" => app.print_mode(),
+        "acp" => acp.run_loop(),
+        "" => {
+            if app.write_stdout(app.usage_string()) { 0u8 } else { 1u8 }
+        },
+        _ => {
+            std.sys.Stdio.eprintln("error: unknown command: ${first}")
+            std.sys.Stdio.eprintln(app.usage_string())
+            2u8
+        },
+    }
+}
+
+pub fn app.main() -> u8 {
+    provide { std.sys.Host } {
+        app.run_cli()
+    }
+}
+
+test "version and usage strings are stable" {
+    assert app.version_string() == "dsh-blood 0.1.0"
+    assert app.usage_string().contains("doctor")
+    assert app.usage_string().contains("print <prompt>")
+}

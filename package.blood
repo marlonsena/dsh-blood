@@ -1,0 +1,6 @@
+Package {
+    name: "dshblood"
+    src: "src"
+    entry: "app.main"
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Random]
+}

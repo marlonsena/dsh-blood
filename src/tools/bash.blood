@@ -1,0 +1,202 @@
+/// bash tool per SPEC-motor 3.4. Runs through the spawn_io seam with
+/// incremental pipe reads, so partial output survives a timeout kill.
+/// Non-zero exits render as markers and are not errors.
+namespace tools
+
+pub const tools.BASH_DEFAULT_TIMEOUT_MS: u64 = 120000u64;
+
+/// Renders one foreground result. `exit_code` < 0 means no exit code
+/// (signal or timeout); `signal` 0 means none.
+pub fn tools.render_bash(
+    stdout: str,
+    stderr: str,
+    exit_code: i64,
+    signal: u64,
+    timed_out: bool,
+    timeout_ms: u64,
+) -> str {
+    let out: str = ""
+    if stdout.len() > 0u64 {
+        out.push(stdout.clone())
+        if !stdout.ends_with("\n") {
+            out.push("\n")
+        }
+    }
+    if stderr.len() > 0u64 {
+        out.push("[stderr]\n")
+        out.push(stderr.clone())
+        if !stderr.ends_with("\n") {
+            out.push("\n")
+        }
+    }
+    if stdout.len() == 0u64 && stderr.len() == 0u64 {
+        out.push("(no output)\n")
+    }
+    if timed_out {
+        out.push("[timed out after ${timeout_ms}ms]\n")
+        return out
+    }
+    if signal > 0u64 {
+        out.push("[killed by signal: ${signal}]\n")
+    }
+    if exit_code > 0i64 {
+        out.push("[exit code: ${exit_code}]")
+    }
+    out
+}
+
+pub fn tools.bash(
+    command: str,
+    description: str,
+    timeout_ms: u64,
+    workdir: str,
+) -> tools.Outcome needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if command.len() == 0u64 {
+        return tools.Outcome { text: "Error: command is required", is_error: true }
+    }
+    if description.len() == 0u64 {
+        return tools.Outcome { text: "Error: description is required", is_error: true }
+    }
+    let limit_ms: u64 = if timeout_ms == 0u64 { tools.BASH_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let cmd: std.sys.Command = std.sys.shell_command(command.clone())
+    if workdir.len() > 0u64 {
+        std.sys.in_dir(mut cmd, workdir.clone())
+    }
+    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => c,
+        .Err(_) => return tools.Outcome { text: "Error: cannot spawn shell for command", is_error: true },
+    }
+    child.close_stdin()
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started: u64 = std.sys.Clock.now()
+    let timed_out: bool = false
+    let infra_error: bool = false
+    let exit_code: i64 = -1i64
+    let signal: u64 = 0u64
+    let exited: bool = false
+    while !exited {
+        let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000u64
+        if elapsed_ms > limit_ms {
+            timed_out = true
+            break
+        }
+        let n_out: u64 = match try child.read_stdout_within(mut out_buf, 50_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra_error = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if infra_error {
+            break
+        }
+        let n_err: u64 = match try child.read_stderr_within(mut err_buf, 1_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra_error = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if infra_error {
+            break
+        }
+        match try child.try_wait() {
+            .Ok(.Some(exit)) => {
+                exited = true
+                match exit {
+                    std.sys.Exit.Code { code } => exit_code = code.to_i64(),
+                    std.sys.Exit.Signal { number } => signal = number.to_u64(),
+                    std.sys.Exit.Unknown => (),
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => {
+                infra_error = true
+            },
+        }
+        let _ = n_out
+        let _ = n_err
+    }
+    if timed_out {
+        child.abort()
+    } else if infra_error {
+        child.abort()
+        return tools.Outcome { text: "Error: command execution failed", is_error: true }
+    } else {
+        // Drain whatever is still buffered in the pipes after exit.
+        let drain_rounds: u64 = 0u64
+        while drain_rounds < 1000u64 {
+            let a: u64 = match try child.read_stdout_some(mut out_buf) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            let b: u64 = match try child.read_stderr_some(mut err_buf) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if a == 0u64 && b == 0u64 {
+                break
+            }
+            drain_rounds = drain_rounds + 1u64
+        }
+        let out: std.sys.Output = match try std.sys.IoChild.close(move child) {
+            .Ok(o) => o,
+            .Err(_) => return tools.Outcome { text: "Error: command execution failed", is_error: true },
+        }
+        if out.stdout.len() > 0u64 {
+            out_buf.push_str(out.stdout.clone())
+        }
+        if out.stderr.len() > 0u64 {
+            err_buf.push_str(out.stderr.clone())
+        }
+        if out.timed_out {
+            timed_out = true
+        }
+    }
+    let stdout: str = std.text.from_utf8_lossy(out_buf.view_of())
+    let stderr: str = std.text.from_utf8_lossy(err_buf.view_of())
+    tools.Outcome {
+        text: tools.render_bash(stdout, stderr, exit_code, signal, timed_out, limit_ms),
+        is_error: false,
+    }
+}
+
+test "render_bash puts stdout first stderr block then exit marker last" {
+    let r: str = tools.render_bash("hello\n", "warn\n", 3i64, 0u64, false, 1000u64)
+    assert r == "hello\n[stderr]\nwarn\n[exit code: 3]"
+    let quiet: str = tools.render_bash("", "", 0i64, 0u64, false, 1000u64)
+    assert quiet == "(no output)\n"
+    let slow: str = tools.render_bash("part", "", -1i64, 0u64, true, 250u64)
+    assert slow == "part\n[timed out after 250ms]\n"
+}
+
+test "bash runs a command and reports non-zero exit without error" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let ok: tools.Outcome = tools.bash("printf 'hi\\n'", "print hi", 5000u64, "")
+        assert !ok.is_error
+        assert ok.text == "hi\n"
+        let bad: tools.Outcome = tools.bash("printf 'oops\\n' >&2; exit 7", "fail with stderr", 5000u64, "")
+        assert !bad.is_error
+        assert bad.text == "[stderr]\noops\n[exit code: 7]"
+    }
+}
+
+test "bash timeout kills the command and keeps partial output" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let slow: tools.Outcome = tools.bash("printf 'part\\n'; sleep 5", "sleep too long", 300u64, "")
+        assert !slow.is_error
+        assert slow.text.contains("part")
+        assert slow.text.contains("[timed out after 300ms]")
+    }
+}

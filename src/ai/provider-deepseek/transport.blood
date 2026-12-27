@@ -1,0 +1,463 @@
+/// Curl transport per ARCHITECTURE section 2 as amended by the CTO review:
+/// streaming through the spawn_io seam (incremental pipe reads, partial
+/// output preserved), credentials and body in 0600 files inside a private
+/// 0700 temp dir (paths in argv only, never the secret), child env reduced
+/// to a whitelist that excludes DEEPSEEK_API_KEY, HTTP status from a
+/// trailing -w marker. Retry lives here as a thin loop over the pure policy.
+namespace deepseek
+
+pub const deepseek.STATUS_MARKER: str = "__DSH_BLOOD_HTTP__:";
+
+pub struct deepseek.CurlTransport {
+    pub curl_path: str = "/usr/bin/curl",
+    pub base_url: str = "https://api.deepseek.com",
+}
+
+priv fn config_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92u8 || b == 34u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => s.clone(),
+    }
+}
+
+pub fn deepseek.build_curl_config(api_key: str, url: str, body_path: str) -> str {
+    let out: str = "url = \""
+    out.push(deepseek.config_quote(url))
+    out.push("\"\nrequest = \"POST\"\nheader = \"Authorization: Bearer ")
+    out.push(deepseek.config_quote(api_key))
+    out.push("\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: text/event-stream\"\ndata-binary = \"@")
+    out.push(deepseek.config_quote(body_path))
+    out.push("\"\n")
+    out
+}
+
+pub fn deepseek.curl_argv(config_path: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("-N")
+    args.push("-sS")
+    args.push("-K")
+    args.push(config_path.clone())
+    args.push("-w")
+    args.push("\n__DSH_BLOOD_HTTP__:%{http_code}\n")
+    args
+}
+
+priv fn env_whitelisted(key: str) -> bool {
+    match key {
+        "PATH" => true,
+        "HOME" => true,
+        "TMPDIR" => true,
+        "LANG" => true,
+        "LC_ALL" => true,
+        "LC_CTYPE" => true,
+        "SSL_CERT_FILE" => true,
+        "SSL_CERT_DIR" => true,
+        "XDG_CACHE_HOME" => true,
+        _ => false,
+    }
+}
+
+/// Child environment for curl: whitelist only. The API key is never copied,
+/// even though it lives in the parent environment.
+pub fn deepseek.minimal_env(pairs: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let saw_path: bool = false
+    for pair in pairs {
+        let key: str = pair.0.clone()
+        if key == "DEEPSEEK_API_KEY" {
+            continue
+        }
+        if env_whitelisted(key.clone()) {
+            if key == "PATH" {
+                saw_path = true
+            }
+            let entry: str = key
+            entry.push("=")
+            entry.push(pair.1.clone())
+            out.push(entry)
+        }
+    }
+    if !saw_path {
+        out.push("PATH=/usr/bin:/bin")
+    }
+    out
+}
+
+/// Splits the trailing curl -w status marker off the captured stream.
+/// Returns (status, body-before-marker); status 0 means no marker was found.
+pub fn deepseek.parse_status_marker(text: str) -> (u64, str) {
+    let marker: str = deepseek.STATUS_MARKER
+    let pos: u64 = text.len()
+    let found: bool = false
+    for i in 0u64..text.len() {
+        if text[i..text.len()].starts_with(marker) {
+            pos = i
+            found = true
+        }
+    }
+    if !found {
+        return (0u64, text.clone())
+    }
+    let start: u64 = pos + marker.len()
+    let end: u64 = start
+    while end < text.len() && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
+        end = end + 1u64
+    }
+    let digits: str = text[start..end].clone()
+    let status: u64 = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    (status, text[0u64..pos].clone())
+}
+
+pub fn deepseek.http_error_kind(status: u64) -> deepseek.ErrKind {
+    if status == 401u64 || status == 403u64 {
+        deepseek.ErrKind.Auth
+    } else if status == 429u64 {
+        deepseek.ErrKind.RateLimit
+    } else if status == 400u64 || status == 413u64 {
+        deepseek.ErrKind.InvalidRequest
+    } else if status >= 500u64 && status <= 599u64 {
+        deepseek.ErrKind.Server
+    } else {
+        deepseek.ErrKind.Other
+    }
+}
+
+priv fn transport_fail(message: str) -> deepseek.ProviderError {
+    deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: message.clone() }
+}
+
+priv fn write_private_file(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    try {
+        std.sys.set_file_mode(fd, 384u32)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn make_private_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    let base: str = "/tmp"
+    match std.sys.Env.var("TMPDIR") {
+        .Some(s) => {
+            if s.len() > 0u64 {
+                base = s
+            }
+        },
+        .None => (),
+    }
+    while base.len() > 1u64 && base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    let name: str = "dsh-blood-"
+    name.push_u64(std.sys.Process.pid().to_u64())
+    name.push("-")
+    name.push_u64(std.sys.Clock.now())
+    let dir: str = std.path.join(base, name)
+    try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
+    } catch {
+        std.sys.IoError { path } => fail transport_fail("cannot create private temp dir: ${path}"),
+    }
+    dir
+}
+
+priv fn map_sse_error(e: wire.SseError) -> deepseek.ProviderError {
+    match e {
+        wire.SseError.StreamClosed => deepseek.ProviderError { kind: deepseek.ErrKind.StreamClosed, message: "SSE stream ended without [DONE]" },
+        wire.SseError.Truncated => deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "SSE stream truncated (unterminated event at EOF)" },
+        wire.SseError.Malformed { message } => deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: message.clone() },
+        wire.SseError.EmptyResponse => deepseek.ProviderError { kind: deepseek.ErrKind.EmptyResponse, message: "empty completion" },
+    }
+}
+
+priv fn http_error(status: u64, body: str, stderr: str) -> deepseek.ProviderError {
+    let message: str = body.clone()
+    let parsed: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(body)? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match parsed {
+        .Some(v) => {
+            let errv: Option<std.json.Value> = try {
+                Option.Some { value: v.get("error")? }
+            } catch {
+                NotFound { .. } => Option.None,
+            }
+            match errv {
+                .Some(ev) => {
+                    let msg: Option<std.json.Value> = try {
+                        Option.Some { value: ev.get("message")? }
+                    } catch {
+                        NotFound { .. } => Option.None,
+                    }
+                    match msg {
+                        .Some(.Str { value }) => message = value,
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if message.len() == 0u64 {
+        message = stderr.clone()
+    }
+    if message.len() == 0u64 {
+        message = "HTTP ${status}"
+    }
+    deepseek.ProviderError { kind: deepseek.http_error_kind(status), message, status }
+}
+
+priv fn attempt_files(
+    t: deepseek.CurlTransport,
+    api_key: str,
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+    dir: str,
+) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    let body: str = try {
+        deepseek.build_request(cfg.clone(), messages.clone(), tools.clone())?
+    } catch {
+        std.Malformed { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "cannot build request JSON" },
+    }
+    let body_path: str = std.path.join(dir, "body.json")
+    let config_path: str = std.path.join(dir, "curl.conf")
+    try {
+        deepseek.write_private_file(body_path.clone(), body)?
+    } catch {
+        std.sys.IoError { path } => fail transport_fail("cannot write request body file: ${path}"),
+    }
+    let url: str = t.base_url.clone()
+    while url.ends_with("/") {
+        url = url[0u64..url.len() - 1u64].clone()
+    }
+    url.push("/chat/completions")
+    let config: str = deepseek.build_curl_config(api_key, url, body_path.clone())
+    try {
+        deepseek.write_private_file(config_path.clone(), config)?
+    } catch {
+        std.sys.IoError { path } => fail transport_fail("cannot write curl config file: ${path}"),
+    }
+    let cmd: std.sys.Command = std.sys.command(t.curl_path.clone())
+    for a in deepseek.curl_argv(config_path.clone()) {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = Option.Some { value: deepseek.minimal_env(std.sys.Env.vars()) }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { path } => fail transport_fail("cannot spawn curl: ${path}"),
+    }
+    child.close_stdin()
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let parser: wire.SseParser = wire.SseParser.new()
+    let assembler: wire.Assembler = wire.Assembler.new()
+    let read_err: Option<deepseek.ProviderError> = Option.None
+    while true {
+        let before: u64 = raw.len()
+        let n: u64 = try {
+            child.read_stdout_within(mut raw, 300_000_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.TimedOut {
+                    read_err = Option.Some { value: deepseek.ProviderError { kind: deepseek.ErrKind.Timeout, message: "stream idle timeout" } }
+                    0u64
+                } else {
+                    read_err = Option.Some { value: transport_fail("curl stdout read failed") }
+                    0u64
+                }
+            },
+        }
+        if read_err is Option.Some { .. } {
+            break
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk: Vec<u8> = raw.view_of()[before..raw.len()].to_vec()
+        let events: Vec<wire.SseEvent> = try {
+            parser.feed(chunk.view_of())?
+        } catch {
+            e => {
+                read_err = Option.Some { value: deepseek.map_sse_error(e) }
+                Vec.new()
+            },
+        }
+        if read_err is Option.Some { .. } {
+            break
+        }
+        for e in events {
+            if !e.is_done {
+                let applied: Result<Vec<wire.Delta>, wire.SseError> = try assembler.apply(e.data.clone())
+                match applied {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        read_err = Option.Some { value: deepseek.map_sse_error(err) }
+                        break
+                    },
+                }
+            }
+        }
+        if read_err is Option.Some { .. } {
+            break
+        }
+    }
+    match read_err {
+        .Some(e) => {
+            child.abort()
+            fail e
+        },
+        .None => (),
+    }
+    let out: std.sys.Output = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { path } => fail transport_fail("curl wait failed: ${path}"),
+    }
+    let raw_text: str = std.text.from_utf8_lossy(raw.view_of())
+    let (status, body_text): (u64, str) = deepseek.parse_status_marker(raw_text)
+    if status == 0u64 {
+        let detail: str = out.stderr.clone()
+        fail transport_fail(if detail.len() > 0u64 { "curl failed without HTTP status: ${detail}" } else { "curl failed without HTTP status" })
+    }
+    if status >= 400u64 {
+        fail deepseek.http_error(status, body_text, out.stderr.clone())
+    }
+    try {
+        wire.SseParser.finish(parser.clone())?
+    } catch {
+        e => fail deepseek.map_sse_error(e),
+    }
+    try {
+        assembler.finish()?
+    } catch {
+        e => fail deepseek.map_sse_error(e),
+    }
+}
+
+priv fn attempt_once(
+    t: deepseek.CurlTransport,
+    api_key: str,
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    let dir: str = deepseek.make_private_dir()?
+    let done: wire.Assembled = try {
+        let d: wire.Assembled = deepseek.attempt_files(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone(), dir.clone())?
+        deepseek.cleanup_dir(dir.clone())
+        d
+    } catch {
+        e => {
+            deepseek.cleanup_dir(dir.clone())
+            fail e
+        },
+    }
+    done
+}
+
+/// One model call with the bounded retry loop. The transport streams chunk
+/// bytes into the wire parser incrementally; partial output is kept in the
+/// assembler even when a later read fails.
+pub fn deepseek.complete(
+    t: deepseek.CurlTransport,
+    api_key: str,
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    let attempt: u64 = 0u64
+    while true {
+        let r: Result<wire.Assembled, deepseek.ProviderError> = try deepseek.attempt_once(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone())
+        match r {
+            .Ok(done) => return done,
+            .Err(e) => {
+                let decision: deepseek.RetryDecision = deepseek.retry_decision(
+                    attempt,
+                    e.kind,
+                    e.retry_after_ms,
+                    deepseek.jitter_unit_from(std.sys.Clock.now()),
+                )
+                if !decision.retry {
+                    fail e
+                }
+                std.sys.Clock.sleep(std.time.millis(decision.delay_ms.to_i64()))
+                attempt = attempt + 1u64
+            },
+        }
+    }
+    fail deepseek.ProviderError { kind: deepseek.ErrKind.Other, message: "unreachable" }
+}
+
+test "curl argv never contains the API key" {
+    let args: Vec<str> = deepseek.curl_argv("/tmp/x/curl.conf")
+    for a in args {
+        assert !a.contains("sk-test-secret")
+    }
+    let config: str = deepseek.build_curl_config("sk-test-secret", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json")
+    assert config.contains("Authorization: Bearer sk-test-secret")
+    assert config.contains("data-binary = \"@/tmp/x/body.json\"")
+}
+
+test "minimal env keeps whitelist and drops the API key" {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("PATH", "/usr/bin"))
+    pairs.push(("DEEPSEEK_API_KEY", "sk-test-secret"))
+    pairs.push(("HOME", "/home/x"))
+    pairs.push(("AWS_SECRET_ACCESS_KEY", "nope"))
+    let envs: Vec<str> = deepseek.minimal_env(pairs)
+    for e in envs {
+        assert !e.contains("sk-test-secret")
+        assert !e.contains("DEEPSEEK_API_KEY")
+        assert !e.contains("nope")
+    }
+    assert envs.len() == 2u64
+}
+
+test "status marker splits body and code" {
+    let (status, body): (u64, str) = deepseek.parse_status_marker("data: x\n\n\n__DSH_BLOOD_HTTP__:429\n")
+    assert status == 429u64
+    assert body == "data: x\n\n\n"
+    let (none_status, whole): (u64, str) = deepseek.parse_status_marker("plain")
+    assert none_status == 0u64
+    assert whole == "plain"
+}
+
+test "http error kind mapping follows the spec table" {
+    assert deepseek.http_error_kind(401u64) is deepseek.ErrKind.Auth
+    assert deepseek.http_error_kind(403u64) is deepseek.ErrKind.Auth
+    assert deepseek.http_error_kind(413u64) is deepseek.ErrKind.InvalidRequest
+    assert deepseek.http_error_kind(400u64) is deepseek.ErrKind.InvalidRequest
+    assert deepseek.http_error_kind(429u64) is deepseek.ErrKind.RateLimit
+    assert deepseek.http_error_kind(503u64) is deepseek.ErrKind.Server
+    assert deepseek.http_error_kind(302u64) is deepseek.ErrKind.Other
+}

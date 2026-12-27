@@ -1,0 +1,259 @@
+/// Minimal agent loop per SPEC-motor section 2: build request from
+/// messages and tool specs, stream through the provider, dispatch tool
+/// calls in model order, append results, loop until no tool calls.
+namespace agent
+
+pub const agent.MAX_TURNS: u64 = 25u64;
+
+pub struct agent.ParsedArgs {
+    pub file_path: str = "",
+    pub content: str = "",
+    pub old_string: str = "",
+    pub new_string: str = "",
+    pub replace_all: bool = false,
+    pub command: str = "",
+    pub description: str = "",
+    pub timeout_ms: u64 = 0u64,
+    pub workdir: str = "",
+    pub offset: u64 = 1u64,
+    pub limit: u64 = 0u64,
+}
+
+priv fn aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn astr(v: std.json.Value, key: str) -> str {
+    match agent.aget(v, key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn anum(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match agent.aget(v, key) {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => fallback,
+            std.Overflow { .. } => fallback,
+        },
+        _ => fallback,
+    }
+}
+
+/// Parses a raw tool-call arguments JSON string leniently: missing or
+/// malformed fields fall back to defaults (validation happens in tools).
+pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(arguments)? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .None => agent.ParsedArgs {},
+        .Some(v) => {
+            let replace_all: bool = match agent.aget(v.clone(), "replace_all") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            }
+            agent.ParsedArgs {
+                file_path: agent.astr(v.clone(), "file_path"),
+                content: agent.astr(v.clone(), "content"),
+                old_string: agent.astr(v.clone(), "old_string"),
+                new_string: agent.astr(v.clone(), "new_string"),
+                replace_all,
+                command: agent.astr(v.clone(), "command"),
+                description: agent.astr(v.clone(), "description"),
+                timeout_ms: agent.anum(v.clone(), "timeoutMs", 0u64),
+                workdir: agent.astr(v.clone(), "workdir"),
+                offset: agent.anum(v.clone(), "offset", 1u64),
+                limit: agent.anum(v.clone(), "limit", 0u64),
+            }
+        },
+    }
+}
+
+pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args: agent.ParsedArgs = agent.parse_tool_args(call.arguments.clone())
+    match call.name.clone() {
+        "read" => tools.read(args.file_path.clone(), args.offset, args.limit),
+        "write" => tools.write(args.file_path.clone(), args.content.clone()),
+        "edit" => tools.edit(args.file_path.clone(), args.old_string.clone(), args.new_string.clone(), args.replace_all),
+        "bash" => tools.bash(args.command.clone(), args.description.clone(), args.timeout_ms, args.workdir.clone()),
+        other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1000000i64).to_u64() }
+}
+
+priv fn message_data(role: str, content: str) -> str fails { std.Malformed } {
+    let out: str = "{\"message\":{\"role\":"
+    out.push(wire.json_string(role)?)
+    out.push(",\"content\":")
+    out.push(wire.json_string(content)?)
+    out.push("}}")
+    out
+}
+
+priv fn assistant_data(step: u64, text: str, reasoning: str, done: wire.Assembled) -> str fails { std.Malformed } {
+    let out: str = "{\"turn\":1,\"step\":"
+    out.push_u64(step)
+    out.push(",\"message\":{\"role\":\"assistant\",\"content\":")
+    out.push(wire.json_string(text)?)
+    out.push("},\"stream\":[")
+    let first: bool = true
+    if reasoning.len() > 0u64 {
+        out.push("{\"kind\":\"reasoning\",\"text\":")
+        out.push(wire.json_string(reasoning)?)
+        out.push("}")
+        first = false
+    }
+    if text.len() > 0u64 {
+        if !first {
+            out.push(",")
+        }
+        out.push("{\"kind\":\"text\",\"text\":")
+        out.push(wire.json_string(text)?)
+        out.push("}")
+        first = false
+    }
+    for i in 0u64..done.calls.len() {
+        let c: wire.ToolCall = done.calls.get_cloned(i) ?? wire.ToolCall {}
+        if !first {
+            out.push(",")
+        }
+        out.push("{\"kind\":\"tool-call\",\"id\":")
+        out.push(wire.json_string(c.id)?)
+        out.push(",\"name\":")
+        out.push(wire.json_string(c.name)?)
+        out.push(",\"arguments\":")
+        out.push(wire.json_string(c.arguments)?)
+        out.push("}")
+        first = false
+    }
+    let _ = first
+    out.push("]}")
+    out
+}
+
+priv fn tool_call_data(step: u64, call: wire.ToolCall) -> str fails { std.Malformed } {
+    let out: str = "{\"turn\":1,\"step\":"
+    out.push_u64(step)
+    out.push(",\"callId\":")
+    out.push(wire.json_string(call.id)?)
+    out.push(",\"name\":")
+    out.push(wire.json_string(call.name)?)
+    out.push(",\"arguments\":")
+    out.push(wire.json_string(call.arguments)?)
+    out.push("}")
+    out
+}
+
+priv fn tool_result_data(step: u64, call: wire.ToolCall, outcome: tools.Outcome) -> str fails { std.Malformed } {
+    let out: str = "{\"turn\":1,\"step\":"
+    out.push_u64(step)
+    out.push(",\"message\":{\"role\":\"tool\",\"tool_call_id\":")
+    out.push(wire.json_string(call.id)?)
+    out.push(",\"content\":")
+    out.push(wire.json_string(outcome.text)?)
+    out.push("},\"isError\":")
+    out.push(if outcome.is_error { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+/// Runs one prompt to completion. Session events follow the loop order of
+/// SPEC-motor 2.1 minimum vocabulary. Returns the final assistant text.
+pub fn agent.run_once(
+    api_key: str,
+    base_url: str,
+    model: str,
+    cwd: str,
+    session_root: str,
+    session_id: str,
+    user_prompt: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
+    let messages: Vec<wire.WireMessage> = Vec.new()
+    messages.push(wire.WireMessage {
+        role: "system",
+        content: "You are dsh-blood, a coding agent. Use the provided tools to answer and act accurately.",
+    })
+    messages.push(wire.WireMessage { role: "user", content: user_prompt.clone() })
+    let writer: session.Writer = session.open(session_root, cwd.clone(), session_id, agent.now_ms())?
+    defer writer.close_quiet()
+    writer.append("turn/start", agent.now_ms(), "{\"turn\":1}", false, Vec.new())?
+    writer.append("user/message", agent.now_ms(), agent.message_data("user", user_prompt.clone())?, true, Vec.new())?
+    let transport: deepseek.CurlTransport = deepseek.CurlTransport { base_url: base_url.clone() }
+    let cfg: deepseek.RequestConfig = deepseek.RequestConfig {
+        model: model.clone(),
+        thinking: Option.Some { value: "enabled" },
+        effort: Option.Some { value: "high" },
+    }
+    let final_text: str = ""
+    let finished: bool = false
+    for step in 0u64..agent.MAX_TURNS {
+        writer.append("step/start", agent.now_ms(), "{\"turn\":1,\"step\":${step}}", false, Vec.new())?
+        writer.append("request/header", agent.now_ms(), "{\"model\":${wire.json_string(model.clone())?},\"stream\":true}", false, Vec.new())?
+        let done: wire.Assembled = deepseek.complete(
+            transport.clone(),
+            api_key.clone(),
+            cfg.clone(),
+            messages.clone(),
+            tools.specs(),
+        )?
+        final_text = done.text.clone()
+        writer.append("assistant/message", agent.now_ms(), agent.assistant_data(step, done.text.clone(), done.reasoning.clone(), done.clone())?, true, Vec.new())?
+        let assistant_msg: wire.WireMessage = wire.WireMessage { role: "assistant", content: done.text.clone() }
+        if done.reasoning.len() > 0u64 {
+            assistant_msg.reasoning = Option.Some { value: done.reasoning.clone() }
+        }
+        assistant_msg.tool_calls = done.calls.clone()
+        messages.push(assistant_msg)
+        if done.calls.len() == 0u64 {
+            finished = true
+            writer.append("step/end", agent.now_ms(), "{\"turn\":1,\"step\":${step}}", false, Vec.new())?
+            break
+        }
+        for ci in 0u64..done.calls.len() {
+            let call: wire.ToolCall = done.calls.get_cloned(ci) ?? wire.ToolCall {}
+            let call_seq: u64 = writer.seq
+            writer.append("tool/call", agent.now_ms(), agent.tool_call_data(step, call.clone())?, false, Vec.new())?
+            let outcome: tools.Outcome = agent.dispatch(call.clone())
+            let cites: Vec<u64> = Vec.new()
+            cites.push(call_seq)
+            writer.append("tool/result", agent.now_ms(), agent.tool_result_data(step, call.clone(), outcome.clone())?, true, cites)?
+            messages.push(wire.WireMessage {
+                role: "tool",
+                content: outcome.text.clone(),
+                tool_call_id: call.id.clone(),
+            })
+        }
+        writer.append("step/end", agent.now_ms(), "{\"turn\":1,\"step\":${step}}", false, Vec.new())?
+    }
+    let reason: str = if finished { "completed" } else { "max-turns" }
+    writer.append("turn/end", agent.now_ms(), "{\"turn\":1,\"reason\":\"${reason}\"}", false, Vec.new())?
+    final_text
+}
+
+test "tool argument parsing fills defaults and explicit fields" {
+    let empty: agent.ParsedArgs = agent.parse_tool_args("{}")
+    assert empty.offset == 1u64
+    assert !empty.replace_all
+    let read: agent.ParsedArgs = agent.parse_tool_args("{\"file_path\":\"a.blood\",\"offset\":5,\"limit\":40}")
+    assert read.file_path == "a.blood"
+    assert read.offset == 5u64
+    assert read.limit == 40u64
+    let bash: agent.ParsedArgs = agent.parse_tool_args("{\"command\":\"ls\",\"description\":\"list\",\"timeoutMs\":1500}")
+    assert bash.command == "ls"
+    assert bash.timeout_ms == 1500u64
+    let bad: agent.ParsedArgs = agent.parse_tool_args("not json")
+    assert bad.file_path == ""
+}
