@@ -170,8 +170,7 @@ priv fn session_query.session_id_of(path: str, lines: Vec<str>) -> str {
 priv fn session_query.snippet(s: str, max_chars: u64) -> str {
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     let chars: u64 = 0u64
-    let truncated: bool = false
-    for i in 0u64..s.len() {
+    let truncated: bool = for i in 0u64..s.len() {
         let b: u8 = s.byte(i)
         if b >= 128u8 && b < 192u8 {
             // Continuation byte: part of the current char, always kept.
@@ -179,8 +178,7 @@ priv fn session_query.snippet(s: str, max_chars: u64) -> str {
             continue
         }
         if chars >= max_chars {
-            truncated = true
-            break
+            break true
         }
         chars = chars + 1u64
         if b == 10u8 || b == 13u8 || b == 9u8 {
@@ -188,6 +186,8 @@ priv fn session_query.snippet(s: str, max_chars: u64) -> str {
         } else {
             bytes.push_byte(b)
         }
+    } else {
+        false
     }
     let out: str = std.text.from_utf8_lossy(bytes.view_of())
     if truncated {

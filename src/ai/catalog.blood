@@ -138,7 +138,7 @@ pub fn catalog.flavor_when_env_unset(provider_env: Option<str>, wire_env: Option
     catalog.flavor_for_model(model_id.clone())
 }
 
-pub fn catalog.models_for_flavor(flavor: str) -> Vec<catalog.Entry> {
+priv fn catalog.models_for_flavor(flavor: str) -> Vec<catalog.Entry> {
     let out: Vec<catalog.Entry> = Vec.new()
     for e in catalog.all() {
         if e.flavor == flavor {
@@ -149,7 +149,7 @@ pub fn catalog.models_for_flavor(flavor: str) -> Vec<catalog.Entry> {
 }
 
 /// Unique provider ids in table (priority) order.
-pub fn catalog.providers() -> Vec<str> {
+priv fn catalog.providers() -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for e in catalog.all() {
         let seen: bool = false

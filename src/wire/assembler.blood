@@ -27,6 +27,7 @@ pub enum wire.FinishKind {
     MaxTokens,
 }
 
+@derive(Copy)
 pub struct wire.Usage {
     pub input_tokens: u64 = 0u64,
     pub output_tokens: u64 = 0u64,

@@ -15,7 +15,7 @@ pub const deepseek.BACKOFF_SLICE_MS: u64 = 100u64;
 
 /// Number of sleep slices for `delay_ms`: ceil(delay / BACKOFF_SLICE_MS),
 /// 0 for a zero delay. Pure policy, unit-tested without sleeping.
-pub fn deepseek.backoff_sleep_steps(delay_ms: u64) -> u64 {
+priv fn deepseek.backoff_sleep_steps(delay_ms: u64) -> u64 {
     if delay_ms == 0u64 {
         return 0u64
     }
@@ -32,6 +32,7 @@ pub fn deepseek.backoff_slice_ms(remaining_ms: u64) -> u64 {
     }
 }
 
+@derive(Copy)
 pub struct deepseek.RetryDecision {
     pub retry: bool = false,
     pub delay_ms: u64 = 0u64,

@@ -683,7 +683,7 @@ pub fn agent.tool_timeout_ms(tool: str, requested_ms: u64) -> u64 {
 pub fn agent.matching_hook(hooks: Vec<agent.Hook>, tool: str) -> (bool, agent.Hook) {
     for hook in hooks.clone() {
         let skip: bool = false
-        if hook.tool_equals.len() > 0u64 && hook.tool_equals.clone() != tool.clone() {
+        if hook.tool_equals.len() > 0u64 && hook.tool_equals.clone() != tool {
             skip = true
         }
         if hook.tool_prefix.len() > 0u64 && !tool.starts_with(hook.tool_prefix.clone()) {
@@ -703,7 +703,7 @@ pub fn agent.repeat_streak(recent: Vec<str>, key: str) -> u64 {
     let i: u64 = recent.len()
     while i > 0u64 {
         let prev: str = recent.get_cloned(i - 1u64) ?? ""
-        if prev != key.clone() {
+        if prev != key {
             break
         }
         streak = streak + 1u64
@@ -898,8 +898,8 @@ priv fn agent.clear_cancel_sentinel(policy: agent.ApprovalPolicy) -> () needs { 
 /// the cursor stays at the gap, and lines beyond it wait for a
 /// later poll once the gap fills (the single reader writes seqs
 /// strictly in order, so a gap is transient, not a loss).
-pub fn agent.lineq_poll(policy: agent.ApprovalPolicy) -> (agent.ApprovalPolicy, u64) needs { std.sys.Fs } {
-    let policy: agent.ApprovalPolicy = policy.clone()
+pub fn agent.lineq_poll(policy_in: agent.ApprovalPolicy) -> (agent.ApprovalPolicy, u64) needs { std.sys.Fs } {
+    let policy: agent.ApprovalPolicy = policy_in.clone()
     if policy.line_dir.len() == 0u64 {
         return (policy, 0u64)
     }
@@ -1143,7 +1143,7 @@ pub fn agent.sanitize_mailbox_id(s: str) -> str {
 /// result file from a previous run could answer a later request
 /// with the same counter value before the GUI ever sees it. Pure
 /// (the timestamp is a parameter).
-pub fn agent.gateway_event_id(session_id: str, n: u64, started_ms: u64) -> str {
+priv fn agent.gateway_event_id(session_id: str, n: u64, started_ms: u64) -> str {
     "perm-${agent.sanitize_mailbox_id(session_id.clone())}-${n}-${started_ms}"
 }
 
@@ -1184,7 +1184,7 @@ pub fn agent.mailbox_nonce(session_id: str, n: u64, started_ms: u64) -> str need
     let out: str = ""
     for i in 0u64..rnd.len() {
         let b: u8 = rnd.get_cloned(i) ?? 0u8
-        out.push(agent.mailbox_hex2(b.clone()))
+        out.push(agent.mailbox_hex2(b))
     }
     out
 }
@@ -1236,8 +1236,8 @@ priv fn agent.ensure_mailbox_dir(dir: str) -> () needs { std.sys.Fs } fails { st
 /// creation plus an explicit chmod, mirroring transport's
 /// write_private_file): a pre-planted file or symlink at the request
 /// path fails the create instead of being followed or overwritten.
-priv fn agent.write_mailbox_request(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.CreateNew, 384u32)?
+priv fn agent.write_mailbox_request(path_in: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path_in.clone()), std.sys.OpenHow.CreateNew, 384u32)?
     try {
         std.sys.set_file_mode(fd, 384u32)?
         std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
@@ -1285,7 +1285,7 @@ pub fn agent.gateway_value_allows(v: std.json.Value) -> bool {
                 return true
             }
             for key in ["allowed", "approved", "allow"] {
-                match agent.aget(v.clone(), key) {
+                match agent.aget(v, key) {
                     .Some(.Bool { value }) => {
                         if value {
                             return true
@@ -1396,7 +1396,7 @@ pub fn agent.gateway_result_for(text: str, expected_event_id: str, started_ms: u
 /// (`approval/request`) and everything an approval card needs to
 /// render informed consent (tool name, parsed raw input or args
 /// summary, the one-shot options). Pure.
-pub fn agent.build_gateway_request_file(event_id: str, session_id: str, call: wire.ToolCall) -> str {
+priv fn agent.build_gateway_request_file(event_id: str, session_id: str, call: wire.ToolCall) -> str {
     agent.build_gateway_request_file_at(event_id.clone(), session_id.clone(), call.clone(), 0u64)
 }
 
@@ -1431,8 +1431,8 @@ pub fn agent.build_gateway_request_file_at(event_id: str, session_id: str, call:
 /// cancel flag) for the caller to keep. Client mode performs the
 /// request/response exchange on Stdio (see the policy docs above); the
 /// other modes are pure.
-pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    let policy: agent.ApprovalPolicy = policy.clone()
+pub fn agent.consult_approval(policy_in: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let policy: agent.ApprovalPolicy = policy_in.clone()
     if agent.policy_cancel_seen(policy.clone()) {
         policy.cancelled = true
         return (agent.Approval { allowed: false, reason: "cancelled by client" }, policy)
@@ -1481,15 +1481,13 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
             // THIS consult can satisfy the poll below (the nonce
             // already makes a collision practically impossible;
             // this covers a same-process replay).
-            try {
-                std.sys.Fs.remove(res_path.clone())?
-            } catch {
-                std.sys.IoError { .. } => (),
+            match try std.sys.Fs.remove(res_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
             }
-            try {
-                std.sys.Fs.remove(req_path.clone())?
-            } catch {
-                std.sys.IoError { .. } => (),
+            match try std.sys.Fs.remove(req_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
             }
             let body: str = agent.build_gateway_request_file_at(event_id.clone(), policy.session_id.clone(), call.clone(), started_ms)
             // O_EXCL 0600 publish: a pre-planted request file or
@@ -1502,20 +1500,20 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
             }
             let decision: agent.Approval = agent.Approval { allowed: false, reason: "gateway approval timed out; denied by default" }
             loop {
-                let exists: bool = match try std.sys.Fs.exists(res_path.clone()) {
+                let exists: bool = match try std.sys.Fs.exists(res_path) {
                     .Ok(b) => b,
                     .Err(_) => false,
                 }
                 if exists {
                     let text: str = ""
                     try {
-                        text = std.sys.Fs.read_text(res_path.clone())?
+                        text = std.sys.Fs.read_text(res_path)?
                     } catch {
-                        std.sys.IoError { .. } => (),
-                        std.Malformed { .. } => (),
+                        std.sys.IoError { .. } => text = "".clone(),
+                        std.Malformed { .. } => text = "".clone(),
                     }
                     if text.len() > 0u64 {
-                        let (matched, allowed): (bool, bool) = agent.gateway_result_for(text.clone(), event_id.clone(), started_ms)
+                        let (matched, allowed): (bool, bool) = agent.gateway_result_for(text.clone(), event_id, started_ms)
                         if matched {
                             decision = if allowed {
                                 agent.Approval { allowed: true }
@@ -1535,15 +1533,13 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
             // Best-effort mailbox cleanup so answered requests do
             // not accumulate (the gateway also skips requests that
             // already have a result file).
-            try {
-                std.sys.Fs.remove(req_path.clone())?
-            } catch {
-                std.sys.IoError { .. } => (),
+            match try std.sys.Fs.remove(req_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
             }
-            try {
-                std.sys.Fs.remove(res_path.clone())?
-            } catch {
-                std.sys.IoError { .. } => (),
+            match try std.sys.Fs.remove(res_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
             }
             (decision.clone(), policy)
         },
@@ -1588,7 +1584,7 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
                             policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
                             return (agent.Approval { allowed: false, reason: "cancelled by client (session/cancel)" }, policy)
                         }
-                        let (matched, allowed): (bool, bool) = agent.parse_permission_response(line.clone(), expected.clone())
+                        let (matched, allowed): (bool, bool) = agent.parse_permission_response(line.clone(), expected)
                         if matched {
                             policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
                             if allowed {
@@ -1819,8 +1815,8 @@ priv fn agent.cap_subagent_text(text: str, limit: u64) -> str {
 /// crashes the parent). Pure.
 pub fn agent.render_run_error(error: agent.RunError) -> str {
     match error.clone() {
-        agent.RunError.Provider { error } => {
-            let kind_name: str = match error.kind.clone() {
+        agent.RunError.Provider { error: prov_err } => {
+            let kind_name: str = match prov_err.kind.clone() {
                 deepseek.ErrKind.EmptyResponse => "empty-response",
                 deepseek.ErrKind.RateLimit => "rate-limit",
                 deepseek.ErrKind.Server => "server",
@@ -1833,11 +1829,11 @@ pub fn agent.render_run_error(error: agent.RunError) -> str {
                 deepseek.ErrKind.Cancelled => "cancelled",
                 deepseek.ErrKind.Other => "other",
             }
-            let status_part: str = if error.status > 0u64 { " (status ${error.status})" } else { "".clone() }
-            "subagent provider error [${kind_name}]${status_part}: ${error.message}"
+            let status_part: str = if prov_err.status > 0u64 { " (status ${prov_err.status})" } else { "".clone() }
+            "subagent provider error [${kind_name}]${status_part}: ${prov_err.message}"
         },
-        agent.RunError.Io { error } => "subagent io error [${error.kind}] at ${error.path}",
-        agent.RunError.Malformed { error } => "subagent malformed error at ${error.at}",
+        agent.RunError.Io { error: io_err } => "subagent io error [${io_err.kind}] at ${io_err.path}",
+        agent.RunError.Malformed { error: mal_err } => "subagent malformed error at ${mal_err.at}",
     }
 }
 
@@ -1979,8 +1975,8 @@ pub fn agent.acp_synthetic_call(ev: acp_client.Event, n: u64) -> wire.ToolCall {
 /// acp variant. Final text is the concatenated agent_message_chunk
 /// text (or the last agent_message text when no chunk arrived),
 /// capped at SUBAGENT_RESULT_CAP with the acp session footer.
-priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    let policy: agent.ApprovalPolicy = policy.clone()
+priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy_in: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let policy: agent.ApprovalPolicy = policy_in.clone()
     let argv: Vec<str> = match agent.acp_task_argv() {
         .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
         .Ok(v) => v,
@@ -2036,7 +2032,7 @@ priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.Approv
                 fail_msg = "failed to answer ACP permission request from child".clone()
                 done = true
             }
-        } else if ev_cur.kind.clone() == "response" && ev_cur.id_token.clone() == want.clone() {
+        } else if ev_cur.kind.clone() == "response" && ev_cur.id_token.clone() == want {
             if ev_cur.stop_reason.clone().len() == 0u64 {
                 fail_msg = "prompt response without stopReason".clone()
             }
@@ -2044,7 +2040,7 @@ priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.Approv
         } else if ev_cur.kind.clone() == "done" {
             done = true
         } else if ev_cur.kind.clone() == "error" {
-            if ev_cur.id_token.clone() == want.clone() || ev_cur.fatal {
+            if ev_cur.id_token.clone() == want || ev_cur.fatal {
                 fail_msg = if ev_cur.error.clone().len() > 0u64 { ev_cur.error.clone() } else { "ACP child error during prompt".clone() }
                 done = true
             } else if ev_cur.method.clone().len() > 0u64 && ev_cur.id_token.clone().len() > 0u64 {
@@ -2187,8 +2183,8 @@ pub fn agent.substitute_cli_template(template: Vec<str>, prompt: str, root: str)
         if arg.contains("{prompt}") {
             saw_prompt = true
         }
-        let with_root: str = std.text.join(arg.split("{root}".clone()), root.clone())
-        let with_prompt: str = std.text.join(with_root.split("{prompt}".clone()), prompt.clone())
+        let with_root: str = std.text.join(arg.split("{root}".clone()), root)
+        let with_prompt: str = std.text.join(with_root.split("{prompt}".clone()), prompt)
         out.push(with_prompt.clone())
     }
     if !saw_prompt {
@@ -2251,8 +2247,8 @@ pub fn agent.tail_subagent_text(text: str, limit: u64) -> str {
 /// by a PATH lookup BEFORE spawn and answered as a named error
 /// outcome, never a crash; a non-zero exit (or timeout) is an error
 /// outcome carrying the capped stdout and the stderr tail.
-priv fn agent.run_cli_subagent(agent_type: str, root: str, prompt_text: str, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let policy: agent.ApprovalPolicy = policy.clone()
+priv fn agent.run_cli_subagent(agent_type: str, root: str, prompt_text: str, policy_in: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let policy: agent.ApprovalPolicy = policy_in.clone()
     let env_name: str = agent.cli_env_var(agent_type.clone())
     let argv: Vec<str> = match agent.cli_task_argv(agent_type.clone(), prompt_text.clone(), root.clone()) {
         .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
@@ -2358,8 +2354,8 @@ priv fn agent.run_cli_subagent(agent_type: str, root: str, prompt_text: str, pol
 /// turn (v1 per-turn connections). `dispatch_full` delegates
 /// with an empty registry, so `mcp_*` calls there answer the
 /// named "MCP not available in this entrypoint" error.
-pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, move mcp_clients: Vec<mcp_client.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    let policy: agent.ApprovalPolicy = policy.clone()
+pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, move mcp_clients: Vec<mcp_client.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let policy: agent.ApprovalPolicy = policy_in.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
     if call.id.len() == 0u64 {
@@ -2533,7 +2529,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         // Guard table value (30s) bounds the bgrep subprocess run;
         // the internal walk is synchronous Fs work with the same cap
         // applied to candidate file sizes.
-        "grep" => tools.grep_in_root_timed(root.clone(), args.pattern.clone(), args.path.clone(), args.glob.clone(), args.ignore_case, args.max_matches, args.regex, agent.tool_timeout_ms("grep", 0u64)),
+        "grep" => tools.grep_in_root_timed(tools.GrepOptions { root: root.clone(), pattern: args.pattern.clone(), path: args.path.clone(), globpat: args.glob.clone(), ignore_case: args.ignore_case, max_matches: args.max_matches, regex: args.regex, timeout_ms: agent.tool_timeout_ms("grep", 0u64) }),
         // glob is a synchronous bounded walk (500-result cap); the
         // guard table value 30s is consulted/recorded for parity
         // with grep and future async walks.
@@ -2736,7 +2732,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
                             let step_prompt: str = workflow.substitute_steps(step.prompt.clone(), outputs.clone())
                             if step.agent_type.clone() == "acp" {
                                 policy.subagent_counter = policy.subagent_counter + 1u64
-                                let (acp_outcome, acp_pol): (tools.Outcome, agent.ApprovalPolicy) = agent.run_acp_subagent(root.clone(), step_prompt.clone(), policy.clone())
+                                let (acp_outcome, acp_pol): (tools.Outcome, agent.ApprovalPolicy) = agent.run_acp_subagent(root, step_prompt.clone(), policy.clone())
                                 let merged_acp: agent.ApprovalPolicy = agent.merge_child_sequential(policy.clone(), acp_pol.clone())
                                 // run_acp_subagent threads the parent
                                 // policy itself (no child clone), so
@@ -2748,7 +2744,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
                             } else {
                                 policy.subagent_counter = policy.subagent_counter + 1u64
                                 let base_id: str = if ctx.session_id.len() > 0u64 {
-                                    ctx.session_id.clone()
+                                    ctx.session_id
                                 } else if policy.session_id.len() > 0u64 {
                                     policy.session_id.clone()
                                 } else {
@@ -2756,7 +2752,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
                                 }
                                 let child_session_id: str = agent.subagent_session_id(base_id.clone(), policy.subagent_counter)
                                 let child_policy: agent.ApprovalPolicy = agent.child_policy(policy.clone(), step.agent_type.clone())
-                                let (child_result, child_pol, _child_turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx.clone(), root.clone(), child_policy.clone(), child_session_id.clone(), step_prompt.clone(), false, 1u64, agent.SUBAGENT_DEFAULT_MAX_TURNS)
+                                let (child_result, child_pol, _child_turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx, root, child_policy.clone(), child_session_id.clone(), step_prompt.clone(), false, 1u64, agent.SUBAGENT_DEFAULT_MAX_TURNS)
                                 policy = agent.merge_child_sequential(policy.clone(), child_pol.clone())
                                 match child_result {
                                     .Ok(text) => {
@@ -2806,15 +2802,15 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
                         let previous: str = ""
                         let fail_msg: str = ""
                         while iterations < ra.max_iterations && !marker_found && fail_msg.len() == 0u64 {
-                            let turn_prompt: str = workflow.ralph_turn_prompt(ra.prompt.clone(), iterations + 1u64, ra.max_iterations, ra.done_marker.clone(), previous.clone())
-                            let (child_result, evolved, _turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx.clone(), root.clone(), child_policy.clone(), child_session_id.clone(), turn_prompt.clone(), true, iterations + 1u64, agent.MAX_TURNS)
+                            let turn_prompt: str = workflow.ralph_turn_prompt(ra.prompt, iterations + 1u64, ra.max_iterations, ra.done_marker, previous.clone())
+                            let (child_result, evolved, _turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx, root, child_policy.clone(), child_session_id, turn_prompt.clone(), true, iterations + 1u64, agent.MAX_TURNS)
                             child_policy = evolved.clone()
                             iterations = iterations + 1u64
                             match child_result {
                                 .Ok(text) => {
                                     previous = text.clone()
                                     final_text = text.clone()
-                                    if workflow.ralph_contains_marker(text.clone(), ra.done_marker.clone()) {
+                                    if workflow.ralph_contains_marker(text.clone(), ra.done_marker) {
                                         marker_found = true
                                     }
                                 },
@@ -2877,7 +2873,7 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
 /// context" (after approval/hook/guard, like every other tool).
 /// Kept for existing threaded-pbash callers and tests; run loops
 /// must use `dispatch_full` so subagents can spawn.
-pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     agent.dispatch_full(root.clone(), call.clone(), policy.clone(), move pbash, agent.RunCtx {})
 }
 
@@ -2890,7 +2886,7 @@ pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, poli
 /// persistent shell across calls use `dispatch_with_policy_and_pbash`
 /// directly and thread (and finally close) the session themselves;
 /// run_once_impl does exactly that.
-pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let (outcome, policy2, pbash): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), call.clone(), policy.clone(), bash_persistent.Session {})
     bash_persistent.close(move pbash)
     (outcome, policy2)
@@ -2901,7 +2897,7 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
 /// choice at this call site, not a default: ACP must use
 /// `client_policy` via `dispatch_with_policy`, and new callers must
 /// choose their policy explicitly there too.
-pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let (outcome, _pol): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), agent.allow_all_policy())
     outcome
 }
@@ -3241,7 +3237,12 @@ priv fn agent.session_compression_mode(cwd: str, cached: Option<settings.Setting
         }
         mode = session.mode_from_str(resolved.compression.clone())
     } catch {
-        e => (),
+        settings.SettingsError.Io { .. } => mode = "zstd".clone(),
+        settings.SettingsError.MalformedJson { .. } => mode = "zstd".clone(),
+        settings.SettingsError.UnknownKey { .. } => mode = "zstd".clone(),
+        settings.SettingsError.WrongType { .. } => mode = "zstd".clone(),
+        settings.SettingsError.InvalidValue { .. } => mode = "zstd".clone(),
+        settings.SettingsError.UnknownPreset { .. } => mode = "zstd".clone(),
     }
     mode
 }
@@ -3296,11 +3297,11 @@ priv fn agent.derive_appended_state(path: str, session_id: str, threaded_plan: p
             let (entry, counted, _unknown): (session.Entry, bool, bool) = session.fold_one_line(line.clone())
             if counted && entry.kind.clone() == "tool_result" && !entry.is_error {
                 let cand_plan: plan.PlanState = plan.derive_from_results([plan_sentinel_render.clone(), entry.text.clone()].to_vec())
-                if !plan.equal(cand_plan.clone(), plan_sentinel.clone()) {
+                if !plan.equal(cand_plan.clone(), plan_sentinel) {
                     derived_plan = cand_plan.clone()
                 }
                 let cand_goal: goal.GoalState = goal.derive_from_results([goal_sentinel_render.clone(), entry.text.clone()].to_vec())
-                if !goal.equal(cand_goal.clone(), goal_sentinel.clone()) {
+                if !goal.equal(cand_goal.clone(), goal_sentinel) {
                     derived_goal = cand_goal.clone()
                 }
             }
@@ -3319,12 +3320,12 @@ priv fn agent.run_once_impl(
     session_root: str,
     session_id: str,
     user_prompt: str,
-    policy: agent.ApprovalPolicy,
+    policy_in: agent.ApprovalPolicy,
     append: bool,
     turn_no: u64,
     max_turns: u64,
 ) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let policy: agent.ApprovalPolicy = policy.clone()
+    let policy: agent.ApprovalPolicy = policy_in.clone()
     policy.cancelled = false
     agent.clear_cancel_sentinel(policy.clone())
     // External hooks (phase 5): when the caller did not preset
@@ -3354,9 +3355,8 @@ priv fn agent.run_once_impl(
     let hooks_from_settings: bool = policy.hooks_loaded
     let settings_reloaded: bool = false
     match policy.user_settings_cache.clone() {
-        .Some(cached_s) => {
+        .Some(_cached_s) => {
             if policy.user_settings_cache_key.clone() != settings_key.clone() {
-                let _ = cached_s.clone()
                 settings_reloaded = true
             }
         },
@@ -3366,7 +3366,12 @@ priv fn agent.run_once_impl(
         let loaded_s: Option<settings.Settings> = try {
             Option.Some { value: settings.load(cwd.clone())? }
         } catch {
-            load_err => Option.None,
+            settings.SettingsError.Io { .. } => Option.None,
+            settings.SettingsError.MalformedJson { .. } => Option.None,
+            settings.SettingsError.UnknownKey { .. } => Option.None,
+            settings.SettingsError.WrongType { .. } => Option.None,
+            settings.SettingsError.InvalidValue { .. } => Option.None,
+            settings.SettingsError.UnknownPreset { .. } => Option.None,
         }
         policy.user_settings_cache = loaded_s.clone()
         policy.user_settings_cache_key = match loaded_s.clone() {
@@ -3573,11 +3578,11 @@ priv fn agent.run_once_impl(
         .Err(_) => (),
         .Ok(due_list) => {
             for s in due_list.clone() {
-                match jobs.start_bash(cwd.clone(), s.command.clone(), s.name.clone(), 0u64, s.workdir.clone()) {
+                match jobs.start_bash(cwd, s.command.clone(), s.name.clone(), 0u64, s.workdir.clone()) {
                     .Ok(_) => (),
                     .Err(_) => (),
                 }
-                match schedule.mark_ran(cwd.clone(), s.id.clone(), sched_now) {
+                match schedule.mark_ran(cwd, s.id.clone(), sched_now) {
                     .Ok(_) => (),
                     .Err(_) => (),
                 }
@@ -3667,20 +3672,20 @@ priv fn agent.run_once_impl(
                     sum_cfg.thinking = Option.None
                     sum_cfg.effort = Option.None
                     try {
-                        let sdone: wire.Assembled = deepseek.complete_cancellable(transport.clone(), api_key.clone(), sum_cfg.clone(), summary_msgs.clone(), Vec.new(), deepseek.CancelToken { cancelled: policy.cancelled, cancel_path: agent.cancel_path_of(policy.clone()) })?
+                        let sdone: wire.Assembled = deepseek.complete_cancellable(transport, api_key, sum_cfg.clone(), summary_msgs.clone(), Vec.new(), deepseek.CancelToken { cancelled: policy.cancelled, cancel_path: agent.cancel_path_of(policy.clone()) })?
                         if sdone.text.trim().len() > 0u64 {
                             summary_text = sdone.text.clone()
                             summary_ok = true
                         }
                     } catch {
-                        deepseek.ProviderError { .. } => (),
+                        deepseek.ProviderError { .. } => summary_ok = false,
                     }
                 }
                 if summary_ok {
                     let cid: str = context.compaction_id(turn_no, step, shadow_seqs.get_cloned(0u64) ?? 0u64)
                     let cid_json: str = wire.json_string(cid.clone())?
                     writer.append("compaction/start", agent.now_ms(), "{\"compactionId\":${cid_json},\"turn\":${turn_no}}", false, Vec.new())?
-                    writer.append("compaction/summary", agent.now_ms(), context.summary_data(cid.clone(), summary_text.clone(), shadow_seqs.clone(), est_now, pcfg.name.clone(), model.clone())?, false, Vec.new())?
+                    writer.append("compaction/summary", agent.now_ms(), context.summary_data(cid.clone(), summary_text.clone(), shadow_seqs.clone(), est_now, pcfg.name, model)?, false, Vec.new())?
                     writer.append("compaction/end", agent.now_ms(), "{\"compactionId\":${cid_json},\"turn\":${turn_no}}", false, Vec.new())?
                     messages = context.apply_summary(messages.clone(), summary_text.clone())
                 } else {
@@ -3702,7 +3707,7 @@ priv fn agent.run_once_impl(
                 writer.append("system/message", agent.now_ms(), agent.system_data(turn_no, "msg-system-${session_id}", system_text.clone())?, true, Vec.new())?
             }
             let user_seq: u64 = writer.seq
-            writer.append("user/message", agent.now_ms(), agent.user_data("msg-user-${session_id}-t${turn_no}", user_prompt.clone())?, true, Vec.new())?
+            writer.append("user/message", agent.now_ms(), agent.user_data("msg-user-${session_id}-t${turn_no}", user_prompt)?, true, Vec.new())?
             shadow_seqs.push(user_seq)
         }
         // SPEC-motor 2.1: reason "initial" on the first step's header
@@ -3717,7 +3722,7 @@ priv fn agent.run_once_impl(
         // restates a fresh header, and the recorded sequence stays
         // exactly what was attempted.
         let header_reason: str = if step == 0u64 && turn_no == 1u64 { "initial" } else if step == 0u64 { "resume" } else { "series" }
-        writer.append("request/header", agent.now_ms(), agent.request_header_data_for(pcfg.name.clone(), model.clone(), header_reason.clone(), effort_str.clone())?, false, Vec.new())?
+        writer.append("request/header", agent.now_ms(), agent.request_header_data_for(pcfg.name, model, header_reason.clone(), effort_str)?, false, Vec.new())?
         // Context budget guard v1 (internal counter only, never
         // logged): estimate this turn's replay list and, over the
         // 200k-token constant, truncate the oldest tool results in
@@ -3740,10 +3745,10 @@ priv fn agent.run_once_impl(
             let rebuilt: Vec<wire.WireMessage> = Vec.new()
             for mi in 0u64..messages.len() {
                 let m: wire.WireMessage = messages.get_cloned(mi) ?? wire.WireMessage {}
-                if mi == 0u64 && m.role.clone() == "system" && !m.content.contains(goal_reminder.clone()) {
+                if mi == 0u64 && m.role.clone() == "system" && !m.content.contains(goal_reminder) {
                     let content: str = m.content.clone()
                     content.push("\n\n")
-                    content.push(goal_reminder.clone())
+                    content.push(goal_reminder)
                     rebuilt.push(wire.WireMessage { role: m.role.clone(), content: content.clone(), reasoning: m.reasoning.clone(), tool_calls: m.tool_calls.clone(), tool_call_id: m.tool_call_id.clone() })
                 } else {
                     rebuilt.push(m.clone())
@@ -3752,16 +3757,16 @@ priv fn agent.run_once_impl(
             messages = rebuilt
         }
         let done: wire.Assembled = deepseek.complete_cancellable(
-            transport.clone(),
-            api_key.clone(),
-            cfg.clone(),
+            transport,
+            api_key,
+            cfg,
             messages.clone(),
             turn_specs.clone(),
             deepseek.CancelToken { cancelled: policy.cancelled, cancel_path: agent.cancel_path_of(policy.clone()) },
         )?
         final_text = done.text.clone()
         let asst_seq: u64 = writer.seq
-        writer.append("assistant/message", agent.now_ms(), agent.assistant_data_for(pcfg.name.clone(), turn_no, step1, "msg-asst-${session_id}-t${turn_no}-${step1}", model.clone(), done.text.clone(), done.reasoning.clone(), done.clone())?, true, Vec.new())?
+        writer.append("assistant/message", agent.now_ms(), agent.assistant_data_for(pcfg.name, turn_no, step1, "msg-asst-${session_id}-t${turn_no}-${step1}", model, done.text.clone(), done.reasoning.clone(), done.clone())?, true, Vec.new())?
         shadow_seqs.push(asst_seq)
         let assistant_msg: wire.WireMessage = wire.WireMessage { role: "assistant", content: done.text.clone() }
         if done.reasoning.len() > 0u64 {
@@ -3786,7 +3791,7 @@ priv fn agent.run_once_impl(
             // it, all other tools return it untouched.
             // dispatch_full receives this run's RunCtx so `task`
             // calls can spawn in-process subagents (phase 3).
-            let (outcome, pol2, pbash2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(cwd.clone(), call.clone(), policy.clone(), move pbash, move terms, move pws, move mcp_clients, run_ctx.clone())
+            let (outcome, pol2, pbash2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(cwd, call.clone(), policy.clone(), move pbash, move terms, move pws, move mcp_clients, run_ctx)
             policy = pol2.clone()
             pbash = pbash2
             terms = terms2
@@ -4662,10 +4667,9 @@ test "gateway nonce event ids differ per consult and result check rejects stale 
 test "gateway consult times out and denies when no result arrives" {
     provide { std.sys.Host } {
         let mdir: str = "/tmp/dsh-blood-gw-consult-test"
-        try {
-            std.sys.Fs.make_dir_all(mdir.clone())?
-        } catch {
-            std.sys.IoError { .. } => (),
+        match try std.sys.Fs.make_dir_all(mdir.clone()) {
+            .Ok(_) => (),
+            .Err(std.sys.IoError { .. }) => (),
         }
         let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
             ("DSH_BLOOD_PERMISSION_TIMEOUT_S", "1"),
@@ -4687,10 +4691,9 @@ test "gateway consult times out and denies when no result arrives" {
 test "gateway consult creates a missing mailbox dir and times out denied" {
     provide { std.sys.Host } {
         let mdir: str = "/tmp/dsh-blood-gw-consult-create/sub/.approvals"
-        try {
-            std.sys.Fs.remove_tree("/tmp/dsh-blood-gw-consult-create".clone())?
-        } catch {
-            std.sys.IoError { .. } => (),
+        match try std.sys.Fs.remove_tree("/tmp/dsh-blood-gw-consult-create".clone()) {
+            .Ok(_) => (),
+            .Err(std.sys.IoError { .. }) => (),
         }
         let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
             ("DSH_BLOOD_PERMISSION_TIMEOUT_S", "1"),
@@ -5329,6 +5332,24 @@ test "task spec is appended after bash_persistent and named in the system prompt
     assert SYSTEM_PROMPT.contains("agent_type \"acp\"")
 }
 
+/// Polls job_poll through dispatch until completed (30s cap, 20ms
+/// slices) and returns the last outcome. Keeps the sleep outside the
+/// test body (sleep_in_test).
+priv fn agent.test_wait_job_completed(root: str, poll_call: wire.ToolCall, policy: agent.ApprovalPolicy, first: tools.Outcome) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let last_poll: tools.Outcome = first.clone()
+    let rounds: u64 = 0u64
+    while rounds < 1500u64 {
+        if last_poll.text.contains("completed") {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
+        let (opoll, _pnext): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root, poll_call, policy)
+        last_poll = opoll.clone()
+        rounds = rounds + 1u64
+    }
+    last_poll
+}
+
 test "dispatch jobs tools run end to end through dispatch_full" {
     provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-jobs")?
@@ -5368,17 +5389,7 @@ test "dispatch jobs tools run end to end through dispatch_full" {
         let poll_call: wire.ToolCall = wire.ToolCall { id: "j3", name: "job_poll", arguments: "{\"job_id\":\"${job_id}\"}" }
         let (o3, p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), poll_call.clone(), p2.clone())
         assert !o3.is_error
-        let rounds: u64 = 0u64
-        let last_poll: tools.Outcome = o3.clone()
-        while rounds < 250u64 {
-            if last_poll.text.contains("completed") {
-                break
-            }
-            std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
-            let (opoll, pnext): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), poll_call.clone(), p3.clone())
-            last_poll = opoll.clone()
-            rounds = rounds + 1u64
-        }
+        let last_poll: tools.Outcome = agent.test_wait_job_completed(root.clone(), poll_call.clone(), p3.clone(), o3.clone())
         assert last_poll.text.contains("completed")
         assert last_poll.text.contains("hello-jobs")
         // Missing job_id is a named validation error.

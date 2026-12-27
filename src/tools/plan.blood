@@ -131,7 +131,7 @@ pub fn plan.exit_plan(state: plan.PlanState, reject: bool) -> Result<plan.PlanSt
 }
 
 /// Approves the recorded plan and leaves plan mode (exit_plan, reject=false).
-pub fn plan.approve_plan(state: plan.PlanState) -> Result<plan.PlanState, str> {
+priv fn plan.approve_plan(state: plan.PlanState) -> Result<plan.PlanState, str> {
     plan.exit_plan(state.clone(), false)
 }
 

@@ -74,7 +74,7 @@ priv fn fconfig_quote(s: str) -> str {
         out.push_byte(b)
     }
     match try out.to_str() {
-        .Ok(s) => s,
+        .Ok(decoded) => decoded,
         .Err(_) => s.clone(),
     }
 }

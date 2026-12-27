@@ -403,7 +403,11 @@ priv fn acquire_writer_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { 
 }
 
 priv fn release_writer_lock(move fd: std.os.Fd) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+    // Best effort: close_quiet right after releases the lock anyway.
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { .. }) => (),
+    }
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -454,7 +458,14 @@ priv fn zstd_count_lines_full(raw: Vec<u8>, limit: u64) -> (u64, u64) {
             frame_len = scan.1
             scanned = true
         } catch {
-            e => scanned = false,
+            std.compress.zstd.Error.BadMagic => scanned = false,
+            std.compress.zstd.Error.Corrupt => scanned = false,
+            std.compress.zstd.Error.OutputTooLarge => scanned = false,
+            std.compress.zstd.Error.UnsupportedDict => scanned = false,
+            std.compress.zstd.Error.DictMismatch => scanned = false,
+            std.compress.zstd.Error.WindowTooLarge => scanned = false,
+            std.compress.zstd.Error.ChecksumMismatch => scanned = false,
+            std.compress.zstd.Error.Truncated => scanned = false,
         }
         if !scanned || frame_len == 0u64 {
             break
@@ -462,7 +473,7 @@ priv fn zstd_count_lines_full(raw: Vec<u8>, limit: u64) -> (u64, u64) {
         let plain: Vec<u8> = Vec.new()
         let decoded: bool = false
         try {
-            plain = session.decode_frames(session.slice_copy(raw.clone(), good, good + frame_len))?
+            plain = session.decode_frames(session.slice_copy(raw, good, good + frame_len))?
             decoded = true
         } catch {
             std.Malformed { .. } => decoded = false,
@@ -539,7 +550,14 @@ priv fn zstd_good_prefix(raw: Vec<u8>) -> (u64, u64) {
             frame_len = scan.1
             scanned = true
         } catch {
-            e => scanned = false,
+            std.compress.zstd.Error.BadMagic => scanned = false,
+            std.compress.zstd.Error.Corrupt => scanned = false,
+            std.compress.zstd.Error.OutputTooLarge => scanned = false,
+            std.compress.zstd.Error.UnsupportedDict => scanned = false,
+            std.compress.zstd.Error.DictMismatch => scanned = false,
+            std.compress.zstd.Error.WindowTooLarge => scanned = false,
+            std.compress.zstd.Error.ChecksumMismatch => scanned = false,
+            std.compress.zstd.Error.Truncated => scanned = false,
         }
         if !scanned || frame_len == 0u64 {
             break
@@ -560,7 +578,7 @@ priv fn zstd_good_prefix(raw: Vec<u8>) -> (u64, u64) {
         let plain: Vec<u8> = Vec.new()
         let decoded: bool = false
         try {
-            plain = session.decode_frames(session.slice_copy(raw.clone(), start, frame_end))?
+            plain = session.decode_frames(session.slice_copy(raw, start, frame_end))?
             decoded = true
         } catch {
             std.Malformed { .. } => decoded = false,
@@ -620,9 +638,9 @@ priv fn session_dir_of(path: str) -> str fails { std.sys.IoError } {
 /// artifact exists in the same session directory: the suffix selects the
 /// reader mode and roots must not mix). The header occupies its own frame
 /// in zstd mode. File is 0600; the parent dir is fsynced after creation.
-pub fn session.open_with_mode(root: str, cwd: str, id: str, created_ms: u64, mode: str) -> session.Writer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn session.open_with_mode(root: str, cwd: str, id: str, created_ms: u64, mode_in: str) -> session.Writer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     session.require_root_id(root.clone(), id.clone())?
-    let mode: str = session.mode_from_str(mode)
+    let mode: str = session.mode_from_str(mode_in)
     let path: str = session.session_path_mode(root, cwd.clone(), id.clone(), mode.clone())
     let dir: str = session.session_dir_of(path.clone())?
     session.ensure_private_dir(dir.clone())?
@@ -649,9 +667,9 @@ pub fn session.open_with_mode(root: str, cwd: str, id: str, created_ms: u64, mod
 /// never poisons the log. `seq` resumes after the last complete event
 /// (header carries no seq). A missing or fully-torn file gets a fresh
 /// header (`created_ms`/`cwd` are used only for that rewrite).
-pub fn session.open_append_with_mode(root: str, cwd: str, id: str, created_ms: u64, mode: str) -> session.Writer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn session.open_append_with_mode(root: str, cwd: str, id: str, created_ms: u64, mode_in: str) -> session.Writer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     session.require_root_id(root.clone(), id.clone())?
-    let mode: str = session.mode_from_str(mode)
+    let mode: str = session.mode_from_str(mode_in)
     let path: str = session.session_path_mode(root, cwd.clone(), id.clone(), mode.clone())
     let dir: str = session.session_dir_of(path.clone())?
     session.ensure_private_dir(dir.clone())?
@@ -735,7 +753,7 @@ session.write_batch(fd, w.compressed, mut w.enc, line)?
 
 /// Closes the writer: unlocks the session lock file, then closes both
 /// descriptors. Data-close failure still releases the lock.
-pub fn session.Writer.close(move w: session.Writer) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn session.Writer.close(move w: session.Writer) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let session.Writer { path: _, fd, seq: _, compressed: _, enc: _, lock_fd, last_recovery_truncated_bytes: _ } = move w
     let close_r: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
     session.release_writer_lock(move lock_fd)
@@ -817,7 +835,14 @@ priv fn session.is_frame_boundary(raw: Vec<u8>, offset: u64) -> bool {
             frame_len = scan.1
             scanned = true
         } catch {
-            e => scanned = false,
+            std.compress.zstd.Error.BadMagic => scanned = false,
+            std.compress.zstd.Error.Corrupt => scanned = false,
+            std.compress.zstd.Error.OutputTooLarge => scanned = false,
+            std.compress.zstd.Error.UnsupportedDict => scanned = false,
+            std.compress.zstd.Error.DictMismatch => scanned = false,
+            std.compress.zstd.Error.WindowTooLarge => scanned = false,
+            std.compress.zstd.Error.ChecksumMismatch => scanned = false,
+            std.compress.zstd.Error.Truncated => scanned = false,
         }
         if !scanned || frame_len == 0u64 {
             return false
@@ -845,7 +870,14 @@ pub fn session.last_envelope_seq(path: str) -> (bool, u64) needs { std.sys.Fs } 
                 frame_len = scan.1
                 scanned = true
             } catch {
-                e => scanned = false,
+                std.compress.zstd.Error.BadMagic => scanned = false,
+                std.compress.zstd.Error.Corrupt => scanned = false,
+                std.compress.zstd.Error.OutputTooLarge => scanned = false,
+                std.compress.zstd.Error.UnsupportedDict => scanned = false,
+                std.compress.zstd.Error.DictMismatch => scanned = false,
+                std.compress.zstd.Error.WindowTooLarge => scanned = false,
+                std.compress.zstd.Error.ChecksumMismatch => scanned = false,
+                std.compress.zstd.Error.Truncated => scanned = false,
             }
             if !scanned || frame_len == 0u64 {
                 break
@@ -866,7 +898,7 @@ pub fn session.last_envelope_seq(path: str) -> (bool, u64) needs { std.sys.Fs } 
             let plain: Vec<u8> = Vec.new()
             let decoded: bool = false
             try {
-                plain = session.decode_frames(session.slice_copy(raw.clone(), start, frame_end))?
+                plain = session.decode_frames(session.slice_copy(raw, start, frame_end))?
                 decoded = true
             } catch {
                 std.Malformed { .. } => decoded = false,
@@ -986,7 +1018,14 @@ pub fn session.line_cursor_from_byte(path: str, offset: u64) -> (session.LineCur
                     frame_len = scan.1
                     scanned = true
                 } catch {
-                    e => scanned = false,
+                    std.compress.zstd.Error.BadMagic => scanned = false,
+                    std.compress.zstd.Error.Corrupt => scanned = false,
+                    std.compress.zstd.Error.OutputTooLarge => scanned = false,
+                    std.compress.zstd.Error.UnsupportedDict => scanned = false,
+                    std.compress.zstd.Error.DictMismatch => scanned = false,
+                    std.compress.zstd.Error.WindowTooLarge => scanned = false,
+                    std.compress.zstd.Error.ChecksumMismatch => scanned = false,
+                    std.compress.zstd.Error.Truncated => scanned = false,
                 }
                 if !scanned || frame_len == 0u64 {
                     boundary = false
@@ -1052,7 +1091,14 @@ pub fn session.LineCursor.next_line(mut c: session.LineCursor) -> (str, bool) {
                 flen = scan.1
                 scanned = true
             } catch {
-                e => scanned = false,
+                std.compress.zstd.Error.BadMagic => scanned = false,
+                std.compress.zstd.Error.Corrupt => scanned = false,
+                std.compress.zstd.Error.OutputTooLarge => scanned = false,
+                std.compress.zstd.Error.UnsupportedDict => scanned = false,
+                std.compress.zstd.Error.DictMismatch => scanned = false,
+                std.compress.zstd.Error.WindowTooLarge => scanned = false,
+                std.compress.zstd.Error.ChecksumMismatch => scanned = false,
+                std.compress.zstd.Error.Truncated => scanned = false,
             }
             if !scanned || flen == 0u64 {
                 batch_scan_ok = false
@@ -1088,7 +1134,14 @@ pub fn session.LineCursor.next_line(mut c: session.LineCursor) -> (str, bool) {
             frame_len = scan1.1
             scanned1 = true
         } catch {
-            e => scanned1 = false,
+            std.compress.zstd.Error.BadMagic => scanned1 = false,
+            std.compress.zstd.Error.Corrupt => scanned1 = false,
+            std.compress.zstd.Error.OutputTooLarge => scanned1 = false,
+            std.compress.zstd.Error.UnsupportedDict => scanned1 = false,
+            std.compress.zstd.Error.DictMismatch => scanned1 = false,
+            std.compress.zstd.Error.WindowTooLarge => scanned1 = false,
+            std.compress.zstd.Error.ChecksumMismatch => scanned1 = false,
+            std.compress.zstd.Error.Truncated => scanned1 = false,
         }
         if !scanned1 || frame_len == 0u64 {
             c.done = true

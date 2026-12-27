@@ -117,7 +117,7 @@ pub fn todo.validate(items: Vec<todo.Item>) -> Result<Vec<todo.Item>, str> {
 
 /// Fieldwise equality (lists have no derived Eq at this seam; tests and
 /// the dispatch layer compare snapshots through this).
-pub fn todo.equal(a: Vec<todo.Item>, b: Vec<todo.Item>) -> bool {
+priv fn todo.equal(a: Vec<todo.Item>, b: Vec<todo.Item>) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -222,7 +222,7 @@ priv fn todo.parse_snapshot(text: str) -> Option<Vec<todo.Item>> {
 /// into the current todo list: the last todo render wins whole-value;
 /// non-todo results and todo error results (no header) are ignored.
 /// Empty when no successful todo write appears in the sequence.
-pub fn todo.derive_from_results(results: Vec<str>) -> Vec<todo.Item> {
+priv fn todo.derive_from_results(results: Vec<str>) -> Vec<todo.Item> {
     let current: Vec<todo.Item> = Vec.new()
     for result in results.clone() {
         match todo.parse_snapshot(result.clone()) {
@@ -235,7 +235,7 @@ pub fn todo.derive_from_results(results: Vec<str>) -> Vec<todo.Item> {
 
 /// Tool entry point for dispatch: validate, then render. Errors are
 /// model-visible isError Outcomes, never crashes (tools house rule).
-pub fn todo.run(items: Vec<todo.Item>) -> tools.Outcome {
+priv fn todo.run(items: Vec<todo.Item>) -> tools.Outcome {
     match todo.validate(items.clone()) {
         .Err(message) => todo.err_outcome(message),
         .Ok(valid) => tools.Outcome { text: todo.render(valid), is_error: false },

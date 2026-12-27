@@ -118,8 +118,7 @@ pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp
 /// which ACP wires in client mode; this helper remains only as the
 /// named deny-by-default outcome string for framing tests. Tools no
 /// longer run unattended in ACP mode: every call is consulted first.
-pub fn acp.permission_decision(tool_name: str) -> str {
-    let _ = tool_name.clone()
+priv fn acp.permission_decision(_tool_name: str) -> str {
     "cancelled"
 }
 
@@ -199,7 +198,7 @@ priv fn joined_str_list(v: std.json.Value, key: str) -> str {
     match acp.jget(v, key) {
         .Some(.List { items }) => {
             for i in 0u64..items.len() {
-                match acp.jat(acp.jget(v.clone(), key) ?? std.json.Value.Null, i) {
+                match acp.jat(acp.jget(v, key) ?? std.json.Value.Null, i) {
                     .Str { value } => out.push(value),
                     _ => (),
                 }
@@ -218,7 +217,7 @@ priv fn chunk_texts(rec: std.json.Value) -> Vec<str> {
     match acp.jget(rec.clone(), "texts") {
         .Some(.List { items }) => {
             for i in 0u64..items.len() {
-                match acp.jat(acp.jget(rec.clone(), "texts") ?? std.json.Value.Null, i) {
+                match acp.jat(acp.jget(rec, "texts") ?? std.json.Value.Null, i) {
                     .Str { value } => out.push(value),
                     _ => (),
                 }
@@ -346,7 +345,7 @@ priv fn update_line(session_id: str, update_json: str) -> str {
 
 /// Reads the client's `session/request_permission` response outcome:
 /// `selected`, `cancelled`, or `unknown` for anything else. Pure.
-pub fn acp.permission_outcome(response_line: str) -> str {
+priv fn acp.permission_outcome(response_line: str) -> str {
     let root: Option<std.json.Value> = try {
         Option.Some { value: std.json.decode<std.json.Value>(response_line.clone())? }
     } catch {
@@ -400,7 +399,7 @@ priv fn replace_session(sessions: Vec<acp.SessionRec>, updated: acp.SessionRec) 
     let out: Vec<acp.SessionRec> = Vec.new()
     for i in 0u64..sessions.len() {
         let rec: acp.SessionRec = sessions.get_cloned(i) ?? acp.SessionRec {}
-        if rec.session_id == updated.session_id.clone() {
+        if rec.session_id == updated.session_id {
             out.push(updated.clone())
         } else {
             out.push(rec)
@@ -427,7 +426,7 @@ priv fn prompt_text(params: std.json.Value) -> str {
     match acp.jget(params, "prompt") {
         .Some(.List { items }) => {
             for i in 0u64..items.len() {
-                let block: std.json.Value = acp.jat(acp.jget(params.clone(), "prompt") ?? std.json.Value.Null, i)
+                let block: std.json.Value = acp.jat(acp.jget(params, "prompt") ?? std.json.Value.Null, i)
                 if acp.jstr(block.clone(), "type") == "text" {
                     let piece: str = acp.jstr(block, "text")
                     if piece.len() > 0u64 {
@@ -584,21 +583,21 @@ priv fn updates_from_lines(lines: Vec<str>, session_id: str, from_line: u64) -> 
                         match acp.jget(data.clone(), "stream") {
                             .Some(.List { items }) => {
                                 for bi in 0u64..items.len() {
-                                    let block: std.json.Value = acp.jat(match acp.jget(data.clone(), "stream") { .Some(sv) => sv, .None => std.json.Value.Null }, bi)
+                                    let block: std.json.Value = acp.jat(match acp.jget(data, "stream") { .Some(sv) => sv, .None => std.json.Value.Null }, bi)
                                     let rtype: str = acp.jstr(block.clone(), "type")
                                     let kind: str = acp.jstr(block.clone(), "kind")
                                     if rtype == "text-chunks" || kind == "text" {
                                         saw_stream = true
                                         for txt in acp.chunk_texts(block.clone()) {
                                             if txt.len() > 0u64 {
-                                                out.push(acp.chunk_line(session_id.clone(), "agent_message_chunk", message_id.clone(), txt.clone()))
+                                                out.push(acp.chunk_line(session_id, "agent_message_chunk", message_id.clone(), txt.clone()))
                                             }
                                         }
                                     } else if rtype == "reasoning-chunks" || kind == "reasoning" {
                                         saw_stream = true
                                         for txt in acp.chunk_texts(block.clone()) {
                                             if txt.len() > 0u64 {
-                                                out.push(acp.chunk_line(session_id.clone(), "agent_thought_chunk", message_id.clone(), txt.clone()))
+                                                out.push(acp.chunk_line(session_id, "agent_thought_chunk", message_id.clone(), txt.clone()))
                                             }
                                         }
                                     } else if rtype == "tool-call-chunks" {
@@ -610,7 +609,7 @@ priv fn updates_from_lines(lines: Vec<str>, session_id: str, from_line: u64) -> 
                                                 raw_args = acp.jstr(block.clone(), "arguments")
                                             }
                                             emitted_calls.push(call_id.clone())
-                                            out.push(acp.tool_call_line(session_id.clone(), call_id.clone(), acp.jstr(block.clone(), "name"), raw_args.clone()))
+                                            out.push(acp.tool_call_line(session_id, call_id.clone(), acp.jstr(block.clone(), "name"), raw_args.clone()))
                                         }
                                     }
                                 }
@@ -621,18 +620,18 @@ priv fn updates_from_lines(lines: Vec<str>, session_id: str, from_line: u64) -> 
                             match acp.jget(msg_val.clone(), "content") {
                                 .Some(.List { items }) => {
                                     for bi in 0u64..items.len() {
-                                        let block: std.json.Value = acp.jat(match acp.jget(msg_val.clone(), "content") { .Some(cv) => cv, .None => std.json.Value.Null }, bi)
+                                        let block: std.json.Value = acp.jat(match acp.jget(msg_val, "content") { .Some(cv) => cv, .None => std.json.Value.Null }, bi)
                                         let btype: str = acp.jstr(block.clone(), "type")
                                         let text: str = acp.jstr(block.clone(), "text")
                                         if btype == "reasoning" && text.len() > 0u64 {
-                                            out.push(acp.chunk_line(session_id.clone(), "agent_thought_chunk", message_id.clone(), text.clone()))
+                                            out.push(acp.chunk_line(session_id, "agent_thought_chunk", message_id.clone(), text.clone()))
                                         } else if (btype == "text" || btype == "") && text.len() > 0u64 {
-                                            out.push(acp.chunk_line(session_id.clone(), "agent_message_chunk", message_id.clone(), text.clone()))
+                                            out.push(acp.chunk_line(session_id, "agent_message_chunk", message_id.clone(), text.clone()))
                                         } else if btype == "tool-call" {
                                             let call_id: str = acp.jstr(block.clone(), "id")
                                             if call_id.len() > 0u64 && !acp.str_seen(emitted_calls.clone(), call_id.clone()) {
                                                 emitted_calls.push(call_id.clone())
-                                                out.push(acp.tool_call_line(session_id.clone(), call_id.clone(), acp.jstr(block.clone(), "name"), acp.jstr(block.clone(), "arguments")))
+                                                out.push(acp.tool_call_line(session_id, call_id.clone(), acp.jstr(block.clone(), "name"), acp.jstr(block.clone(), "arguments")))
                                             }
                                         }
                                     }
@@ -645,7 +644,7 @@ priv fn updates_from_lines(lines: Vec<str>, session_id: str, from_line: u64) -> 
                         let call_id: str = acp.jstr(data.clone(), "callId")
                         if call_id.len() > 0u64 && !acp.str_seen(emitted_calls.clone(), call_id.clone()) {
                             emitted_calls.push(call_id.clone())
-                            out.push(acp.tool_call_line(session_id.clone(), call_id.clone(), acp.jstr(data.clone(), "name"), acp.jstr(data.clone(), "arguments")))
+                            out.push(acp.tool_call_line(session_id, call_id.clone(), acp.jstr(data.clone(), "name"), acp.jstr(data.clone(), "arguments")))
                         }
                     },
                     "tool/result" => {
@@ -690,7 +689,7 @@ priv fn updates_from_lines(lines: Vec<str>, session_id: str, from_line: u64) -> 
                             upd.push(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
                             upd.push(acp.js(acp.content_text(content_val)))
                             upd.push("}}]}")
-                            out.push(acp.update_line(session_id.clone(), upd))
+                            out.push(acp.update_line(session_id, upd))
                         }
                     },
                     "turn/end" => {
@@ -759,7 +758,7 @@ priv fn run_prompt(
     }
     let internal_id: str = rec.session_id.clone()
     let (byte_offset, has_before_seq, before_seq): (u64, bool, u64) = acp.existing_replay_cursor(s.root.clone(), rec.cwd.clone(), internal_id.clone())
-    let done_text: str = ""
+    let _done_text: str = ""
     let err_msg: str = ""
     let cancelled_call: bool = false
     // N2: the loop returns the advanced policy inside the same result
@@ -778,7 +777,7 @@ priv fn run_prompt(
     )
     pol = p2.clone()
     match r {
-        .Ok(t) => done_text = t.clone(),
+        .Ok(t) => _done_text = t.clone(),
         .Err(e) => match e {
             agent.RunError.Provider { error } => {
                 if error.kind is deepseek.ErrKind.Cancelled {
@@ -791,7 +790,6 @@ priv fn run_prompt(
             agent.RunError.Malformed { .. } => err_msg = "internal JSON encoding failed",
         },
     }
-    let _ = done_text.clone()
     if cancelled_call {
         out.push(acp.result_line(id_token, "{\"stopReason\":\"cancelled\"}"))
         return (out, pol)
@@ -878,7 +876,7 @@ pub fn acp.Server.handle_line(
                         try {
                             session_id = session.new_session_id()?
                         } catch {
-                            std.os.Errno { .. } => (),
+                            std.os.Errno { .. } => session_id = "acp-${s.counter}",
                         }
                         s.sessions.push(acp.SessionRec {
                             session_id: session_id.clone(),
@@ -926,7 +924,7 @@ pub fn acp.Server.handle_line(
                                     result.push(acp.js(rec.session_id.clone()))
                                     result.push(",\"cwd\":")
                                     result.push(acp.js(rec.cwd.clone()))
-                                    let (has_title, title): (bool, str) = acp.session_title(s.root.clone(), rec.cwd.clone(), rec.session_id.clone())
+                                    let (has_title, title): (bool, str) = acp.session_title(s.root, rec.cwd.clone(), rec.session_id.clone())
                                     if has_title {
                                         result.push(",\"title\":")
                                         result.push(acp.js(title.clone()))
@@ -1346,24 +1344,21 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
     // Concurrent stdin reader (sole Stdio reader): publishes lines
     // as files under a per-run queue dir; the loop and client-mode
     // consults poll by cursor. Threads wiring: this fn holds
-    // `needs { std.sys.Threads }` and app.main provides
-    // `Threads.Live` (the local provide below is belt-and-braces
-    // for direct callers/tests). Any failure here (id mint, dir
+    // the caller-provided `Threads` service (app.main provides
+    // `Threads.Live` around run_cli). Any failure here (id mint, dir
     // create, spawn) leaves `line_dir` empty and the loop below
     // takes the legacy direct-read path.
     let qid: str = "boot"
     try {
         qid = session.new_session_id()?
     } catch {
-        std.os.Errno { .. } => (),
+        std.os.Errno { .. } => qid = "boot",
     }
     let attempt_dir: str = "${root}/acp-lineq-${qid}"
     let reader_handle: Option<std.sys.Thread<u64>> = match try acp.ensure_queue_dir(attempt_dir.clone()) {
         .Ok(_) => {
             let rargs: acp.ReaderArgs = acp.ReaderArgs { dir: attempt_dir.clone() }
-            let spawned: std.Result<std.sys.Thread<u64>, std.sys.Thread.SpawnError<acp.ReaderArgs>> = provide { std.sys.Threads.Live } {
-                std.sys.Thread.spawn(move rargs, { move owned => acp.reader_loop(move owned) })
-            }
+            let spawned: std.Result<std.sys.Thread<u64>, std.sys.Thread.SpawnError<acp.ReaderArgs>> = std.sys.Thread.spawn(move rargs, { move owned => acp.reader_loop(move owned) })
             match spawned {
                 .Ok(h) => Option.Some { value: h },
                 .Err(err) => {

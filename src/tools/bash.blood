@@ -76,7 +76,7 @@ pub fn tools.clamp_timeout_ms(timeout_ms: u64) -> u64 {
 /// - Dynamic-linker injection: LD_PRELOAD, LD_LIBRARY_PATH, any
 ///   LD_DEBUG* name, any DYLD_* name.
 /// - Shell startup hooks: BASH_ENV, ENV, PROMPT_COMMAND.
-pub fn tools.env_name_denied(name: str) -> bool {
+priv fn tools.env_name_denied(name: str) -> bool {
     subprocess.env_name_denied(name.clone())
 }
 
@@ -84,7 +84,7 @@ pub fn tools.env_name_denied(name: str) -> bool {
 /// denied name. Delegates to the subprocess capability, which owns the
 /// scrub (see subprocess.scrubbed_child_env for the residual-risk note);
 /// kept under the historic tools.bash name for existing callers/tests.
-pub fn tools.scrubbed_child_env(pairs: Vec<(str, str)>) -> Vec<str> {
+priv fn tools.scrubbed_child_env(pairs: Vec<(str, str)>) -> Vec<str> {
     subprocess.scrubbed_child_env(pairs.clone())
 }
 
@@ -95,8 +95,7 @@ pub fn tools.render_bash(
     stderr: str,
     exit_code: i64,
     signal: u64,
-    timed_out: bool,
-    cancelled: bool,
+    end_state: str,
     timeout_ms: u64,
 ) -> str {
     let out: str = ""
@@ -116,11 +115,11 @@ pub fn tools.render_bash(
     if stdout.len() == 0u64 && stderr.len() == 0u64 {
         out.push("(no output)\n")
     }
-    if timed_out {
+    if end_state == "timeout" {
         out.push("[timed out after ${timeout_ms}ms]\n")
         return out
     }
-    if cancelled {
+    if end_state == "cancelled" {
         out.push("[cancelled by client]\n")
         return out
     }
@@ -152,7 +151,7 @@ priv fn tools.bash_core(
     // of an empty run, flagged as an error so the model treats the
     // missing side effect as a failure, not a silent success.
     if std.sync.Atomic.load(cancel, std.sync.Ordering.Acquire) {
-        return tools.Outcome { text: tools.render_bash("", "", -1i64, 0u64, false, true, limit_ms), is_error: true }
+        return tools.Outcome { text: tools.render_bash("", "", -1i64, 0u64, "cancelled", limit_ms), is_error: true }
     }
     // Confined calls (root non-empty) run inside the workspace: an empty
     // workdir means the root itself, a given workdir must resolve inside it.
@@ -177,7 +176,7 @@ priv fn tools.bash_core(
     if r.error == "infra" {
         return tools.Outcome { text: "Error: command execution failed", is_error: true }
     }
-    let text: str = tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, r.timed_out, r.cancelled, limit_ms)
+    let text: str = tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, if r.timed_out { "timeout" } else if r.cancelled { "cancelled" } else { "" }, limit_ms)
     let text: str = if r.truncated && root.len() > 0u64 {
         match tools.spill_rendered(root.clone(), r.stdout_render.clone(), r.stderr_render.clone()) {
             .Some(spilled) => {
@@ -299,7 +298,7 @@ pub fn tools.bash(
 /// set; the read loop aborts the process group within ~51ms of the flag
 /// landing and reports the cancelled outcome (error) with whatever
 /// partial output was captured.
-pub fn tools.bash_cancellable(
+priv fn tools.bash_cancellable(
     command: str,
     description: str,
     timeout_ms: u64,
@@ -342,13 +341,13 @@ pub fn tools.bash_in_root_cancellable(
 }
 
 test "render_bash puts stdout first stderr block then exit marker last" {
-    let r: str = tools.render_bash("hello\n", "warn\n", 3i64, 0u64, false, false, 1000u64)
+    let r: str = tools.render_bash("hello\n", "warn\n", 3i64, 0u64, "", 1000u64)
     assert r == "hello\n[stderr]\nwarn\n[exit code: 3]"
-    let quiet: str = tools.render_bash("", "", 0i64, 0u64, false, false, 1000u64)
+    let quiet: str = tools.render_bash("", "", 0i64, 0u64, "", 1000u64)
     assert quiet == "(no output)\n"
-    let slow: str = tools.render_bash("part", "", -1i64, 0u64, true, false, 250u64)
+    let slow: str = tools.render_bash("part", "", -1i64, 0u64, "timeout", 250u64)
     assert slow == "part\n[timed out after 250ms]\n"
-    let cancelled: str = tools.render_bash("part", "", -1i64, 0u64, false, true, 60000u64)
+    let cancelled: str = tools.render_bash("part", "", -1i64, 0u64, "cancelled", 60000u64)
     assert cancelled == "part\n[cancelled by client]\n"
 }
 
@@ -522,6 +521,19 @@ priv fn pid_gone(pid: u64) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Bounded poll until pid_gone (30s cap in 10ms slices). Keeps the
+/// sleep outside test bodies (sleep_in_test), like jobs.test_wait_*.
+priv fn tools.test_wait_pid_gone(pid: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let turn: u64 = 0u64
+    while turn < 3000u64 {
+        if tools.pid_gone(pid) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+        turn = turn + 1u64
+    }
+}
+
 test "bash timeout kills background grandchildren, not just the leader" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let out: tools.Outcome = tools.bash("sleep 30 & echo GC:$!; wait", "background grandchild", 600u64, "")
@@ -540,14 +552,7 @@ test "bash timeout kills background grandchildren, not just the leader" {
             std.Overflow { .. } => 0u64,
         }
         assert pid > 0u64
-        let turn: u64 = 0u64
-        while turn < 500u64 {
-            if tools.pid_gone(pid) {
-                break
-            }
-            std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
-            turn = turn + 1u64
-        }
+        tools.test_wait_pid_gone(pid)
         assert tools.pid_gone(pid)
     }
 }
@@ -627,14 +632,7 @@ test "bash cancel token set by forked task returns cancelled quickly and leaves 
                     std.Overflow { .. } => 0u64,
                 }
                 assert pid > 0u64
-                let turn: u64 = 0u64
-                while turn < 500u64 {
-                    if tools.pid_gone(pid) {
-                        break
-                    }
-                    std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
-                    turn = turn + 1u64
-                }
+                tools.test_wait_pid_gone(pid)
                 assert tools.pid_gone(pid)
             }
         }

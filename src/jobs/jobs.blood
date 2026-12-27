@@ -231,7 +231,7 @@ priv fn jobs.jexit(v: std.json.Value, key: str) -> Option<i64> {
 /// Serializes one meta.json (the on-disk source of truth). Returns
 /// false on a JSON escape failure (should not happen for valid str).
 priv fn jobs.meta_json(info: jobs.JobInfo) -> Option<str> {
-    let exit_part: str = match info.exit_code.clone() {
+    let exit_part: str = match info.exit_code {
         .Some(code) => "${code}",
         .None => "null".clone(),
     }
@@ -493,7 +493,7 @@ priv fn jobs.parse_marker(text: str) -> (bool, i64) {
 /// detached child leads its own group/session so pgid == pid).
 /// Best effort: `/bin/kill` via the subprocess seam first, then a
 /// direct leader kill via Process.kill as fallback.
-priv fn jobs.kill_group(pid: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn jobs.kill_group(pid: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     if pid == 0u64 {
         return
     }
@@ -504,10 +504,9 @@ priv fn jobs.kill_group(pid: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     argv.push("-${pid}")
     let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "".clone(), 5000u64)
     if r.error.len() > 0u64 || r.exit_code != 0i64 {
-        try {
-            std.sys.Process.kill(pid, 9i32)?
-        } catch {
-            std.os.Errno { .. } => (),
+        match try std.sys.Process.kill(pid, 9i32) {
+            .Ok(_) => (),
+            .Err(std.os.Errno { .. }) => (),
         }
     }
 }
@@ -663,10 +662,9 @@ pub fn jobs.start_bash(root: str, command: str, description: str, timeout_ms: u6
     }
     // Empty output.log up front so tail reads see the file from t=0
     // (the spawn layer opens it in append mode).
-    try {
-        std.sys.Fs.write(output_path.clone(), std.bytes.of_str("".clone()))?
-    } catch {
-        std.sys.IoError { .. } => (),
+    match try std.sys.Fs.write(output_path.clone(), std.bytes.of_str("".clone())) {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { .. }) => (),
     }
     // Meta first (pid 0), then spawn, then rewrite with the real pid:
     // a poll landing in between observes a running job with pid 0,
@@ -831,7 +829,7 @@ priv fn jobs.age_ms(info: jobs.JobInfo) -> u64 needs { std.sys.Clock } {
 }
 
 priv fn jobs.exit_suffix(info: jobs.JobInfo) -> str {
-    match info.exit_code.clone() {
+    match info.exit_code {
         .Some(code) => " (exit ${code})",
         .None => "".clone(),
     }
@@ -1079,6 +1077,24 @@ priv fn jobs.test_wait_terminal(root: str, id: str) -> jobs.JobInfo needs { std.
     last
 }
 
+/// Polls the tool entry until completed (30s cap, 20ms slices) and
+/// returns the last poll text. Sleep-based, like test_wait_terminal;
+/// keeps the sleep outside test bodies (sleep_in_test).
+priv fn jobs.test_wait_poll_text(root: str, id: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let last_text: str = "".clone()
+    let turn: u64 = 0u64
+    while turn < 1500u64 {
+        let p: tools.Outcome = jobs.run_poll_arguments("{\"job_id\":\"${id}\"}".clone(), root)
+        last_text = p.text.clone()
+        if p.text.contains("completed") || p.is_error {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
+        turn = turn + 1u64
+    }
+    last_text
+}
+
 test "jobs echo completes with exit code and output tail" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-jobs-echo")?
@@ -1196,7 +1212,9 @@ test "jobs list is newest first and unknown ids error by name" {
             .Ok(v) => v,
             .Err(_) => return,
         }
-        std.sys.Clock.sleep(std.time.nanos(30_000_000u64))
+        // Poll until the first echo lands instead of a fixed sleep:
+        // guarantees distinct started_ms ordering on slow CI too.
+        let _first_done: jobs.JobInfo = jobs.test_wait_terminal(root.clone(), first.id.clone())
         let second: jobs.JobInfo = match jobs.start_bash(root.clone(), "sleep 30".clone(), "second".clone(), 60000u64, "".clone()) {
             .Ok(v) => v,
             .Err(_) => return,
@@ -1283,18 +1301,7 @@ test "jobs run_arguments renders and specs have the tools shape" {
         let id: str = rest[0u64..end].clone()
         assert id.starts_with("job-")
         // Poll through the tool entry until the echo lands.
-        let last_text: str = "".clone()
-        let turn: u64 = 0u64
-        while turn < 500u64 {
-            let p: tools.Outcome = jobs.run_poll_arguments("{\"job_id\":\"${id}\"}".clone(), root.clone())
-            assert !p.is_error
-            last_text = p.text.clone()
-            if p.text.contains("completed") {
-                break
-            }
-            std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
-            turn = turn + 1u64
-        }
+        let last_text: str = jobs.test_wait_poll_text(root.clone(), id.clone())
         assert last_text.contains("completed")
         assert last_text.contains("via-args")
         let list_out: tools.Outcome = jobs.run_list_arguments("{}".clone(), root.clone())

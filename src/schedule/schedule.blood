@@ -362,7 +362,7 @@ priv fn schedule.parse_cron_result(expr: str) -> Result<schedule.CronExpr, sched
 /// month day-of-week; `*`, lists, ranges, steps; day-of-week 0-7
 /// with 0 and 7 = Sunday). Invalid input fails with a named
 /// `CronError` showing the offending field.
-pub fn schedule.parse_cron(expr: str) -> schedule.CronExpr fails { schedule.CronError } {
+priv fn schedule.parse_cron(expr: str) -> schedule.CronExpr fails { schedule.CronError } {
     match schedule.parse_cron_result(expr.clone()) {
         .Ok(v) => v,
         .Err(e) => fail e,
@@ -416,7 +416,7 @@ pub fn schedule.cron_matches_parsed(parsed: schedule.CronExpr, ms: u64) -> bool 
 }
 
 /// String-expression form of `cron_matches_parsed`.
-pub fn schedule.cron_matches(expr: str, ms: u64) -> bool fails { schedule.CronError } {
+priv fn schedule.cron_matches(expr: str, ms: u64) -> bool fails { schedule.CronError } {
     schedule.cron_matches_parsed(schedule.parse_cron(expr.clone())?, ms)
 }
 
@@ -440,7 +440,7 @@ pub fn schedule.next_run_after_parsed(parsed: schedule.CronExpr, from_ms: u64) -
 /// First run of `expr` strictly after `from_ms` (UTC), or 0 when
 /// none occurs within 366 days. Invalid expressions fail with
 /// `CronError`.
-pub fn schedule.next_run_after(expr: str, from_ms: u64) -> u64 fails { schedule.CronError } {
+priv fn schedule.next_run_after(expr: str, from_ms: u64) -> u64 fails { schedule.CronError } {
     schedule.next_run_after_parsed(schedule.parse_cron(expr.clone())?, from_ms)
 }
 
@@ -847,7 +847,7 @@ pub fn schedule.remove(root: str, id: str) -> Result<(), str> needs { std.sys.Fs
 /// Enables or disables a schedule, persisted atomically. When
 /// enabling, next_run_ms is recomputed strictly after now_ms (no
 /// stale past-due entry, no catch-up of runs missed while disabled).
-pub fn schedule.set_enabled(root: str, id: str, enabled: bool, now_ms: u64) -> Result<schedule.Schedule, str> needs { std.sys.Fs } {
+priv fn schedule.set_enabled(root: str, id: str, enabled: bool, now_ms: u64) -> Result<schedule.Schedule, str> needs { std.sys.Fs } {
     let root_canon: str = match schedule.resolve_root(root.clone()) {
         .Ok(p) => p,
         .Err(message) => return Result.Err(message),
@@ -1051,7 +1051,7 @@ pub fn schedule.run_remove_arguments(args_json: str, root: str) -> tools.Outcome
 
 /// Dispatch core for the internal due render with an injected now:
 /// one `id name next_run_ms=... command=...` line per due schedule.
-pub fn schedule.run_due_arguments_at(root: str, now_ms: u64) -> tools.Outcome needs { std.sys.Fs } {
+priv fn schedule.run_due_arguments_at(root: str, now_ms: u64) -> tools.Outcome needs { std.sys.Fs } {
     match schedule.due(root.clone(), now_ms) {
         .Err(message) => schedule.err_outcome(message),
         .Ok(list) => {
@@ -1069,7 +1069,7 @@ pub fn schedule.run_due_arguments_at(root: str, now_ms: u64) -> tools.Outcome ne
 
 /// Internal due render with the live wall clock (loop/tests; there
 /// is deliberately no schedule_due model tool or spec).
-pub fn schedule.run_due_arguments(root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Clock } {
+priv fn schedule.run_due_arguments(root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Clock } {
     schedule.run_due_arguments_at(root.clone(), schedule.now_ms())
 }
 
@@ -1119,7 +1119,7 @@ priv fn schedule.test_invalid(expr: str, expected_field: str) -> bool {
         false
     } catch {
         schedule.CronError.Invalid { field, .. } => field == expected_field,
-        _ => false,
+        schedule.CronError.WrongFieldCount { .. } => false,
     }
     bad
 }
@@ -1202,12 +1202,12 @@ test "cron parser invalid table names the field" {
     let short_count: bool = try {
         let _parsed: schedule.CronExpr = schedule.parse_cron("* * * *")?
         false
-    } catch { schedule.CronError.WrongFieldCount { count, .. } => count == 4u64, _ => false }
+    } catch { schedule.CronError.WrongFieldCount { count, .. } => count == 4u64, schedule.CronError.Invalid { .. } => false }
     assert short_count
     let long_count: bool = try {
         let _parsed: schedule.CronExpr = schedule.parse_cron("* * * * * *")?
         false
-    } catch { schedule.CronError.WrongFieldCount { count, .. } => count == 6u64, _ => false }
+    } catch { schedule.CronError.WrongFieldCount { count, .. } => count == 6u64, schedule.CronError.Invalid { .. } => false }
     assert long_count
     let msg: str = try {
         let _parsed: schedule.CronExpr = schedule.parse_cron("* 24 * * *")?

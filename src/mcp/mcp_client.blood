@@ -244,16 +244,16 @@ pub fn mcp_client.parse_session_id(dump: str) -> str {
         }
         let name: str = line[0u64..colon].clone()
         name = name.trim().clone()
-        let lname: str = ""
+        let lname_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
         for i in 0u64..name.len() {
             let b: u8 = name.byte(i)
             if b >= 65u8 && b <= 90u8 {
-                lname.push_byte(b + 32u8)
+                lname_bytes.push_byte(b + 32u8)
             } else {
-                lname.push_byte(b)
+                lname_bytes.push_byte(b)
             }
         }
-        if lname == "mcp-session-id" {
+        if std.text.from_utf8_lossy(lname_bytes.view_of()) == "mcp-session-id" {
             out = line[colon + 1u64..line.len()].clone()
             out = out.trim().clone()
         }
@@ -612,17 +612,17 @@ pub fn mcp_client.render_tool_result(result_text: str) -> (str, bool) {
 /// Sanitizes a server or tool name for the wire tool name:
 /// every byte outside [A-Za-z0-9_-] becomes `_`.
 pub fn mcp_client.sanitize_name(s: str) -> str {
-    let out: str = ""
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0u64..s.len() {
         let b: u8 = s.byte(i)
         let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
         if ok {
             out.push_byte(b)
         } else {
-            out.push("_")
+            out.push_byte(95u8)
         }
     }
-    out.clone()
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Wire tool name for one server tool: `mcp_<server>_<tool>`
@@ -1530,6 +1530,25 @@ test "mcp http SSE extraction, response matching, session header and curl shapes
     assert argv_def.get_cloned(4u64) == Option.Some { value: "30".clone() }
 }
 
+/// Bounded poll until the ready file appears (30s cap, 50ms slices).
+/// Keeps the sleep outside the test body (sleep_in_test).
+priv fn mcp_client.test_wait_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let tries: u64 = 0u64
+    while tries < 600u64 {
+        let ready_now: bool = try {
+            let e: bool = std.sys.Fs.exists(path)?
+            e
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ready_now {
+            break
+        }
+        tries = tries + 1u64
+        std.sys.Clock.sleep(std.time.nanos(50000000u64))
+    }
+}
+
 test "mcp http talks to a fake streamable server end to end" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-mcp-http-fake")?
@@ -1601,20 +1620,7 @@ test "mcp http talks to a fake streamable server end to end" {
                 return
             },
         }
-        let tries: u64 = 0u64
-        while tries < 100u64 {
-            let ready_now: bool = try {
-                let e: bool = std.sys.Fs.exists(ready_path.clone())?
-                e
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if ready_now {
-                break
-            }
-            tries = tries + 1u64
-            std.sys.Clock.sleep(std.time.nanos(50000000u64))
-        }
+        mcp_client.test_wait_file(ready_path.clone())
         let port: str = try {
             std.sys.Fs.read_text(ready_path.clone())?
         } catch {

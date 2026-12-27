@@ -406,7 +406,7 @@ pub fn skills.spec() -> wire.ToolSpec {
 
 // --- tests ---------------------------------------------------------------
 
-priv fn skills.fixture_skill(skills_root: str, dir_name: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn skills.fixture_skill(skills_root: str, dir_name: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir: str = std.path.join(skills_root.clone(), dir_name.clone())
     std.sys.Fs.make_dir_all(dir.clone())?
     let path: str = std.path.join(dir.clone(), "SKILL.md")

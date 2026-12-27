@@ -145,15 +145,16 @@ pub fn settings.mcp_url_ok(url: str) -> bool {
             return false
         }
     }
-    let lower: str = url.clone()
-    for i in 0u64..lower.len() {
-        let b: u8 = lower.byte(i)
+    let lower_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..url.len() {
+        let b: u8 = url.byte(i)
         if b >= 65u8 && b <= 90u8 {
-            lower.push_byte(b + 32u8)
+            lower_bytes.push_byte(b + 32u8)
         } else {
-            lower.push_byte(b)
+            lower_bytes.push_byte(b)
         }
     }
+    let lower: str = std.text.from_utf8_lossy(lower_bytes.view_of())
     let has_http: bool = lower.starts_with("http://")
     let has_https: bool = lower.starts_with("https://")
     if !has_http && !has_https {
@@ -691,8 +692,8 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
         effort: scalars.effort.clone(),
         base_url: scalars.base_url.clone(),
         credential: scalars.credential.clone(),
-        permission_timeout_s: scalars.permission_timeout_s.clone(),
-        stream_max_s: scalars.stream_max_s.clone(),
+        permission_timeout_s: scalars.permission_timeout_s,
+        stream_max_s: scalars.stream_max_s,
         session_root: scalars.session_root.clone(),
         compression: scalars.compression.clone(),
         sandbox_cmd: scalars.sandbox_cmd.clone(),
@@ -828,14 +829,14 @@ priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, so
         },
         .None => (),
     }
-    match p.permission_timeout_s.clone() {
+    match p.permission_timeout_s {
         .Some(v) => {
             s.permission_timeout_s = v
             s = settings.with_source(move s, "permission_timeout_s", source_label.clone())
         },
         .None => (),
     }
-    match p.stream_max_s.clone() {
+    match p.stream_max_s {
         .Some(v) => {
             s.stream_max_s = v
             s = settings.with_source(move s, "stream_max_s", source_label.clone())
@@ -877,7 +878,7 @@ pub fn settings.is_trusted_layer(source_label: str) -> bool {
 /// set the field. Callers must only pass user-layer files (see
 /// load_user_hooks); project layers are never consulted for
 /// execution.
-pub fn settings.hooks_from_layer(layer: settings.Layer) -> Vec<hooks.ExtHook> {
+priv fn settings.hooks_from_layer(layer: settings.Layer) -> Vec<hooks.ExtHook> {
     if layer.has_hooks {
         layer.hooks.clone()
     } else {
@@ -902,7 +903,7 @@ pub fn settings.user_hooks(s: settings.Settings) -> Vec<hooks.ExtHook> {
 /// preset (apply_layer strips sandbox_cmd from non-user
 /// presets; "preset:" sources therefore trace to the user file).
 /// Anything else (project/default) answers "" (no wrapper).
-pub fn settings.user_sandbox_cmd(s: settings.Settings) -> str {
+priv fn settings.user_sandbox_cmd(s: settings.Settings) -> str {
     let src: str = settings.source_of(s.clone(), "sandbox_cmd")
     if src.clone() == "user" || src.starts_with("preset:") {
         s.sandbox_cmd.clone()
@@ -951,8 +952,8 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         effort: layer.effort.clone(),
         base_url: if trusted { layer.base_url.clone() } else { Option.None },
         credential: layer.credential.clone(),
-        permission_timeout_s: layer.permission_timeout_s.clone(),
-        stream_max_s: layer.stream_max_s.clone(),
+        permission_timeout_s: layer.permission_timeout_s,
+        stream_max_s: layer.stream_max_s,
         session_root: layer.session_root.clone(),
         compression: layer.compression.clone(),
         sandbox_cmd: if trusted { layer.sandbox_cmd.clone() } else { Option.None },
@@ -1159,7 +1160,7 @@ pub fn settings.load(cwd: str) -> settings.Settings needs { std.sys.Fs, std.sys.
 /// Hooks from ONE explicit user settings file ("" = no hooks):
 /// the testable seam behind load_user_hooks. Reads only that
 /// file; a missing file means no hooks, a broken one fails loud.
-pub fn settings.load_user_hooks_from_path(path: str) -> Vec<hooks.ExtHook> needs { std.sys.Fs } fails { settings.SettingsError } {
+priv fn settings.load_user_hooks_from_path(path: str) -> Vec<hooks.ExtHook> needs { std.sys.Fs } fails { settings.SettingsError } {
     if path.len() == 0u64 {
         return Vec.new()
     }
@@ -1184,7 +1185,7 @@ pub fn settings.load_user_hooks(cwd: str) -> Vec<hooks.ExtHook> needs { std.sys.
 /// Trusted sandbox_cmd string from ONE explicit user settings
 /// file ("" when unset/absent). Testable seam for
 /// load_user_sandbox_cmd.
-pub fn settings.load_user_sandbox_cmd_from_path(path: str) -> str needs { std.sys.Fs } fails { settings.SettingsError } {
+priv fn settings.load_user_sandbox_cmd_from_path(path: str) -> str needs { std.sys.Fs } fails { settings.SettingsError } {
     if path.len() == 0u64 {
         return "".clone()
     }
@@ -1285,57 +1286,57 @@ test "unknown keys, wrong types and bad values fail loud with file and field" {
     let bad_key: bool = try {
         let _ = settings.parse_layer("{\"bogus\":1}", "f.json")?
         false
-    } catch { settings.SettingsError.UnknownKey { path, key } => path == "f.json" && key == "bogus", _ => false }
+    } catch { settings.SettingsError.UnknownKey { path, key } => path == "f.json" && key == "bogus", e => fail e }
     assert bad_key
     let bad_type: bool = try {
         let _ = settings.parse_layer("{\"model\":42}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { path, field } => path == "f.json" && field == "model", _ => false }
+    } catch { settings.SettingsError.WrongType { path, field } => path == "f.json" && field == "model", e => fail e }
     assert bad_type
     let bad_num_str: bool = try {
         let _ = settings.parse_layer("{\"permission_timeout_s\":\"30\"}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "permission_timeout_s", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "permission_timeout_s", e => fail e }
     assert bad_num_str
     let bad_num_neg: bool = try {
         let _ = settings.parse_layer("{\"stream_max_s\":-5}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "stream_max_s", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "stream_max_s", e => fail e }
     assert bad_num_neg
     let bad_num_frac: bool = try {
         let _ = settings.parse_layer("{\"stream_max_s\":1.5}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "stream_max_s", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "stream_max_s", e => fail e }
     assert bad_num_frac
     let bad_compression: bool = try {
         let _ = settings.parse_layer("{\"compression\":\"zip\"}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "compression" && value == "zip", _ => false }
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "compression" && value == "zip", e => fail e }
     assert bad_compression
     let bad_sandbox_type: bool = try {
         let _ = settings.parse_layer("{\"sandbox_cmd\":[\"bwrap\",\"--\"]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "sandbox_cmd", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "sandbox_cmd", e => fail e }
     assert bad_sandbox_type
     let bad_preset_key: bool = try {
         let _ = settings.parse_layer("{\"presets\":{\"p\":{\"bogus\":1}}}", "f.json")?
         false
-    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "presets.p.bogus", _ => false }
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "presets.p.bogus", e => fail e }
     assert bad_preset_key
     let bad_cred_shape: bool = try {
         let _ = settings.parse_layer("{\"credentials\":{\"x\":{\"bogus\":\"Y\"}}}", "f.json")?
         false
-    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "credentials.x.bogus", _ => false }
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "credentials.x.bogus", e => fail e }
     assert bad_cred_shape
     let bad_cred_no_env: bool = try {
         let _ = settings.parse_layer("{\"credentials\":{\"x\":{}}}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "credentials.x.env", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "credentials.x.env", e => fail e }
     assert bad_cred_no_env
     let root_not_object: bool = try {
         let _ = settings.parse_layer("[1,2]", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "(top level)", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "(top level)", e => fail e }
     assert root_not_object
 }
 
@@ -1583,37 +1584,37 @@ test "hooks invalid shapes fail loud naming file and field" {
     let not_array: bool = try {
         let _ = settings.parse_layer("{\"hooks\":{\"event\":\"PreToolUse\"}}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { path, field } => path == "f.json" && field == "hooks", _ => false }
+    } catch { settings.SettingsError.WrongType { path, field } => path == "f.json" && field == "hooks", e => fail e }
     assert not_array
     let unknown_inner: bool = try {
         let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"x\",\"bogus\":1}]}", "f.json")?
         false
-    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "hooks[0].bogus", _ => false }
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "hooks[0].bogus", e => fail e }
     assert unknown_inner
     let bad_event: bool = try {
         let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"SessionStart\",\"command\":\"x\"}]}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "hooks[0].event" && value == "SessionStart", _ => false }
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "hooks[0].event" && value == "SessionStart", e => fail e }
     assert bad_event
     let missing_command: bool = try {
         let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\"}]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].command", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].command", e => fail e }
     assert missing_command
     let bad_timeout: bool = try {
         let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"x\",\"timeout_ms\":\"5s\"}]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].timeout_ms", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].timeout_ms", e => fail e }
     assert bad_timeout
     let bad_matcher: bool = try {
         let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"x\",\"matcher\":7}]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].matcher", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0].matcher", e => fail e }
     assert bad_matcher
     let entry_not_object: bool = try {
         let _ = settings.parse_layer("{\"hooks\":[\"x\"]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0]", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0]", e => fail e }
     assert entry_not_object
 }
 
@@ -1646,22 +1647,22 @@ test "mcp_servers invalid shapes fail loud naming file and field" {
     let dup: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"]},{\"name\":\"a\",\"command\":[\"y\"]}]}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "mcp_servers" && value == "a", _ => false }
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "mcp_servers" && value == "a", e => fail e }
     assert dup
     let missing_cmd: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\"}]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].command", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].command", e => fail e }
     assert missing_cmd
     let empty_argv: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[]}]}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command", _ => false }
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command", e => fail e }
     assert empty_argv
     let empty_argv0: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"\"]}]}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command[0]", _ => false }
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command[0]", e => fail e }
     assert empty_argv0
     // URL entries are valid now (HTTP transport): loopback and
     // public hosts both pass (trusted USER layer), command then
@@ -1687,31 +1688,31 @@ test "mcp_servers invalid shapes fail loud naming file and field" {
     let bad_url: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"url\":\"ftp://example.com/mcp\"}]}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].url", _ => false }
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].url", e => fail e }
     assert bad_url
     let both_url_cmd: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"],\"url\":\"http://127.0.0.1:9\"}]}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command", _ => false }
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command", e => fail e }
     assert both_url_cmd
     let bad_argv_item: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\",7]}]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].command[1]", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].command[1]", e => fail e }
     assert bad_argv_item
     let bad_env: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"],\"env\":{\"A\":1}}]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].env.A", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].env.A", e => fail e }
     assert bad_env
     let unknown_inner: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"],\"bogus\":1}]}", "f.json")?
         false
-    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "mcp_servers[0].bogus", _ => false }
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "mcp_servers[0].bogus", e => fail e }
     assert unknown_inner
     let missing_name: bool = try {
         let _ = settings.parse_layer("{\"mcp_servers\":[{\"command\":[\"x\"]}]}", "f.json")?
         false
-    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].name", _ => false }
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].name", e => fail e }
     assert missing_name
 }

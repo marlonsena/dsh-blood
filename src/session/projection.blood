@@ -389,7 +389,7 @@ pub fn session.fold_lines(lines: Vec<str>) -> session.DerivedHistory {
 
 /// Replay-visible entries only (system/user/assistant/tool_call/
 /// tool_result), in log order. Pure.
-pub fn session.replay_entries(h: session.DerivedHistory) -> Vec<session.Entry> {
+priv fn session.replay_entries(h: session.DerivedHistory) -> Vec<session.Entry> {
     let out: Vec<session.Entry> = Vec.new()
     for e in h.entries.clone() {
         match e.kind.clone() {

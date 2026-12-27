@@ -137,7 +137,7 @@ priv fn pwsh.core(
     if r.error == "infra" {
         return pwsh.err_outcome("Error: command execution failed")
     }
-    let text: str = tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, r.timed_out, r.cancelled, limit_ms)
+    let text: str = tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, if r.timed_out { "timeout" } else if r.cancelled { "cancelled" } else { "" }, limit_ms)
     let text: str = if r.truncated && root.len() > 0u64 {
         let content: str = r.stdout_render.clone()
         if r.stderr_render.len() > 0u64 {
@@ -169,7 +169,7 @@ priv fn pwsh.core(
 }
 
 /// Unrooted one-shot pwsh (workdir passed through untouched).
-pub fn pwsh.run(
+priv fn pwsh.run(
     command: str,
     description: str,
     timeout_ms: u64,
@@ -249,7 +249,7 @@ pub fn pwsh.parse_args(arguments: str) -> Result<pwsh.Args, str> {
 }
 
 /// Dispatch entry: parse raw arguments JSON and run root-confined.
-pub fn pwsh.run_arguments(arguments: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn pwsh.run_arguments(arguments: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match pwsh.parse_args(arguments.clone()) {
         .Err(message) => pwsh.err_outcome(message.clone()),
         .Ok(p) => pwsh.run_in_root(root.clone(), p.command.clone(), p.description.clone(), p.timeout_ms, p.workdir.clone()),
@@ -358,12 +358,12 @@ priv fn pwsh_persistent.random_marker_token(counter: u64) -> str needs { std.sys
     let rnd: Vec<u8> = try {
         std.sys.Random.bytes(8u64)?
     } catch {
-        std.os.Errno { .. } => return pwsh_persistent.fallback_token(counter.clone(), std.sys.Clock.now(), std.sys.Process.pid().to_u64()),
+        std.os.Errno { .. } => return pwsh_persistent.fallback_token(counter, std.sys.Clock.now(), std.sys.Process.pid().to_u64()),
     }
     let token: str = ""
     for i in 0u64..rnd.len() {
         let b: u8 = rnd.get_cloned(i) ?? 0u8
-        token.push(pwsh_persistent.hex2(b.clone()))
+        token.push(pwsh_persistent.hex2(b))
     }
     token
 }
@@ -429,7 +429,7 @@ pub fn pwsh_persistent.parse_marker(text: str, marker: str) -> (bool, i64) {
 /// Removes the LAST `<marker>:<digits>` line (substring through
 /// its newline, or to end of text) from a rendered stdout. Any
 /// spoofed earlier marker line stays as ordinary command output.
-pub fn pwsh_persistent.strip_marker(text: str, marker: str) -> str {
+priv fn pwsh_persistent.strip_marker(text: str, marker: str) -> str {
     let idx: u64 = match pwsh_persistent.find_last(text.clone(), marker.clone()) {
         .Some(i) => i,
         .None => return text.clone(),
@@ -575,7 +575,7 @@ pub fn pwsh_persistent.strip_snapshot(text: str, start_marker: str, end_marker: 
 /// answers the named `pwsh not found on PATH (install PowerShell)`
 /// error) and each run spawns a fresh `pwsh -Command` (see module
 /// note). `dead` is false on a started session.
-pub fn pwsh_persistent.start(root: str) -> Result<pwsh_persistent.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn pwsh_persistent.start(root: str) -> Result<pwsh_persistent.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if root.trim().len() == 0u64 {
         return Result.Err("Error: workspace root is required")
     }
@@ -664,7 +664,7 @@ pub fn pwsh_persistent.run_core(
             .Ok(b) => b,
         }
     }
-    let marker: str = pwsh_persistent.marker_for(pwsh_persistent.random_marker_token(session.counter.clone()))
+    let marker: str = pwsh_persistent.marker_for(pwsh_persistent.random_marker_token(session.counter))
     let start_marker: str = pwsh_persistent.snapshot_start(marker.clone())
     let end_marker: str = pwsh_persistent.snapshot_end(marker.clone())
     let script: str = "Set-Location -LiteralPath "
@@ -705,21 +705,21 @@ pub fn pwsh_persistent.run_core(
         r.stdout_render.clone()
     }
     if r.timed_out {
-        let text: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), r.exit_code, r.signal, true, false, limit_ms)
+        let text: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), r.exit_code, r.signal, "timeout", limit_ms)
         text.push("[pwsh session timed out and was killed; the session is dead]\n")
         return (tools.Outcome { text, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
     }
     if !found {
         // No snapshot trailer: the command exited the shell itself
         // (e.g. `exit`), or pwsh died mid-run. Session ends here.
-        let text2: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), r.exit_code, r.signal, false, false, limit_ms)
+        let text2: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), r.exit_code, r.signal, "", limit_ms)
         if !text2.ends_with("\n") {
             text2.push("\n")
         }
         text2.push("[pwsh session ended: shell exited]\n")
         return (tools.Outcome { text: text2, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
     }
-    let text3: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), code, 0u64, false, false, limit_ms)
+    let text3: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), code, 0u64, "", limit_ms)
     let new_cwd: str = if snap_cwd.len() > 0u64 { snap_cwd.clone() } else { start_cwd.clone() }
     let truncated: bool = r.truncated
     let outcome_text: str = text3.clone()
@@ -813,7 +813,7 @@ pub fn pwsh_persistent.run_with_session(
 /// Stateless one-shot entry: starts a throwaway session at `root`,
 /// runs one parsed command, and closes the session. Persistence
 /// across calls requires `run_with_session` threading instead.
-pub fn pwsh_persistent.run_arguments_stateless(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn pwsh_persistent.run_arguments_stateless(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     match pwsh_persistent.parse_args(args_json.clone()) {
         .Err(message) => pwsh_persistent.err_outcome(message.clone()),
         .Ok(p) => {

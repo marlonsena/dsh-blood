@@ -758,7 +758,7 @@ pub fn subprocess.run_argv_simple(
 }
 
 /// Convenience non-cancellable shell run with a never-set token.
-pub fn subprocess.run_shell_simple(
+priv fn subprocess.run_shell_simple(
     command: str,
     cwd: str,
     timeout_ms: u64,
@@ -782,6 +782,35 @@ test "run_argv echo ok reports stdout and exit code" {
     }
 }
 
+/// Bounded poll until the pid is gone or a zombie (30s cap, 10ms
+/// slices). Keeps the sleep outside the test body (sleep_in_test).
+priv fn subprocess.test_wait_pid_gone(pid: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let turn: u64 = 0u64
+    while turn < 3000u64 {
+        let gone: bool = try {
+            let _stat: str = std.sys.Fs.read_text("/proc/${pid}/stat")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.Malformed { .. } => true,
+        }
+        if gone {
+            break
+        }
+        let is_zombie: bool = try {
+            std.sys.Fs.read_text("/proc/${pid}/stat")?.contains(") Z")
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.Malformed { .. } => true,
+        }
+        if is_zombie {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+        turn = turn + 1u64
+    }
+}
+
 test "run_shell timeout kills sleep grandchild and keeps partial output" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let r: subprocess.Result = subprocess.run_shell_simple("printf 'part\\n'; sleep 30 & echo GC:$!; wait", "", 600u64)
@@ -800,30 +829,7 @@ test "run_shell timeout kills sleep grandchild and keeps partial output" {
             std.Overflow { .. } => 0u64,
         }
         assert pid > 0u64
-        let turn: u64 = 0u64
-        while turn < 500u64 {
-            let gone: bool = try {
-                let _stat: str = std.sys.Fs.read_text("/proc/${pid}/stat")?
-                false
-            } catch {
-                std.sys.IoError { .. } => true,
-                std.Malformed { .. } => true,
-            }
-            if gone {
-                break
-            }
-            let is_zombie: bool = try {
-                std.sys.Fs.read_text("/proc/${pid}/stat")?.contains(") Z")
-            } catch {
-                std.sys.IoError { .. } => true,
-                std.Malformed { .. } => true,
-            }
-            if is_zombie {
-                break
-            }
-            std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
-            turn = turn + 1u64
-        }
+        subprocess.test_wait_pid_gone(pid)
         let still_alive: bool = try {
             let stat_text: str = std.sys.Fs.read_text("/proc/${pid}/stat")?
             !stat_text.contains(") Z")

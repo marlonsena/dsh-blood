@@ -447,8 +447,8 @@ pub fn gateway.parse_http_head(head: str) -> gateway.HttpHead {
         try {
             parsed = std.num.parse_u64(cl)?
         } catch {
-            std.Malformed { .. } => (),
-            std.Overflow { .. } => (),
+            std.Malformed { .. } => parsed = 0u64,
+            std.Overflow { .. } => parsed = 0u64,
         }
         out.content_length = parsed
     }
@@ -630,7 +630,7 @@ pub fn gateway.cookie_token(cookie: str) -> str {
     let name: str = "${gateway.TOKEN_COOKIE}=".clone()
     for part in cookie.split(";") {
         let p: str = part.trim().clone()
-        if p.starts_with(name.clone()) {
+        if p.starts_with(name) {
             return p[name.len()..p.len].clone()
         }
     }
@@ -709,8 +709,8 @@ priv fn gateway.read_session_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
     try {
         out = session.read_lines(path.clone())?
     } catch {
-        std.sys.IoError { .. } => (),
-        std.Malformed { .. } => (),
+        std.sys.IoError { .. } => out = Vec.new(),
+        std.Malformed { .. } => out = Vec.new(),
     }
     out
 }
@@ -747,14 +747,14 @@ pub fn gateway.scan_sessions(root: str) -> Vec<gateway.SessionInfo> needs { std.
     }
     for pi in 0u64..projects.len() {
         let proj: std.sys.DirEntry = projects.get(pi) ?? std.sys.DirEntry { name: "", kind: std.sys.FileKind.Other }
-        let proj_dir: str = std.path.join(root.clone(), proj.name.clone())
+        let proj_dir: str = std.path.join(root, proj.name)
         let sess_dirs: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(proj_dir.clone()) {
             .Ok(v) => v,
             .Err(_) => continue,
         }
         for si in 0u64..sess_dirs.len() {
             let entry: std.sys.DirEntry = sess_dirs.get(si) ?? std.sys.DirEntry { name: "", kind: std.sys.FileKind.Other }
-            let dir: str = std.path.join(proj_dir.clone(), entry.name.clone())
+            let dir: str = std.path.join(proj_dir, entry.name)
             let path: str = gateway.session_file_in(dir.clone())
             if path.len() == 0u64 {
                 continue
@@ -952,7 +952,7 @@ pub fn gateway.dispatch_rpc(
                 try {
                     made = session.new_session_id()?
                 } catch {
-                    std.os.Errno { .. } => (),
+                    std.os.Errno { .. } => made = "".clone(),
                 }
                 session_id = made
             }
@@ -1031,7 +1031,7 @@ pub fn gateway.dispatch_rpc(
             try {
                 std.sys.Fs.make_dir_all(mailbox_dir.clone())?
             } catch {
-                std.sys.IoError { .. } => (),
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create approvals mailbox dir: ${mailbox_dir}"),
             }
             let job: gateway.PromptJob = gateway.PromptJob {
                 cfg: cfg.clone(),
@@ -1363,7 +1363,7 @@ priv fn gateway.handle_mux_text(
     fd: std.os.Fd,
     text: str,
     mut streams: Vec<gateway.WsStream>,
-) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs } {
     let frame: std.json.Value = match try std.json.Value.parse(text.clone()) {
         .Ok(v) => v,
         .Err(_) => return (streams.clone(), true),
@@ -1475,8 +1475,7 @@ priv fn gateway.handle_mux_text(
     }
 }
 
-priv fn gateway.tail_streams(cfg: gateway.Config, fd: std.os.Fd, streams: Vec<gateway.WsStream>) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs } {
-    let _ = cfg.clone()
+priv fn gateway.tail_streams(_cfg: gateway.Config, fd: std.os.Fd, streams: Vec<gateway.WsStream>) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs } {
     let out: Vec<gateway.WsStream> = Vec.new()
     for st0 in streams {
         let st: gateway.WsStream = st0
@@ -1496,8 +1495,8 @@ priv fn gateway.tail_streams(cfg: gateway.Config, fd: std.os.Fd, streams: Vec<ga
             lines = got.0
             st.byte_offset = got.1
         } catch {
-            std.sys.IoError { .. } => (),
-            std.Malformed { .. } => (),
+            std.sys.IoError { .. } => lines = Vec.new(),
+            std.Malformed { .. } => lines = Vec.new(),
         }
         let i: u64 = 0u64
         while i < lines.len() {
@@ -1570,7 +1569,7 @@ priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, fd: std.os.Fd, stre
         if already {
             continue
         }
-        let res_exists: bool = match try std.sys.Fs.exists(agent.gateway_res_path(mdir.clone(), event_id.clone())) {
+        let res_exists: bool = match try std.sys.Fs.exists(agent.gateway_res_path(mdir, event_id.clone())) {
             .Ok(b) => b,
             .Err(_) => false,
         }
@@ -1579,7 +1578,7 @@ priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, fd: std.os.Fd, stre
         }
         let body: str = ""
         try {
-            body = std.sys.Fs.read_text(std.path.join(mdir.clone(), name.clone()))?
+            body = std.sys.Fs.read_text(std.path.join(mdir, name.clone()))?
         } catch {
             std.sys.IoError { .. } => continue,
             std.Malformed { .. } => continue,
@@ -1623,7 +1622,7 @@ priv fn gateway.ws_send_close(fd: std.os.Fd, code: u64) -> () needs { std.sys.Ne
 /// Serve one upgraded mux socket: heartbeat ping every 2 s (close
 /// after 2 missed pongs), mux open/cancel, follow tailing by
 /// re-reading the session file and forwarding new seqs.
-priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
     match try std.sys.Net.set_nonblocking(fd, true) {
         .Ok(_) => (),
@@ -1673,7 +1672,7 @@ priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: 
                 }
                 for done in ready {
                     if done.opcode == 0x1u8 || done.opcode == 0x2u8 {
-                        let (next_streams, keep): (Vec<gateway.WsStream>, bool) = gateway.handle_mux_text(cfg.clone(), fd, done.payload.clone(), mut streams.clone())
+                        let (next_streams, keep): (Vec<gateway.WsStream>, bool) = gateway.handle_mux_text(cfg, fd, done.payload.clone(), mut streams.clone())
                         streams = next_streams
                         if !keep {
                             return
@@ -1707,12 +1706,12 @@ priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: 
             outstanding = true
             last_ping = now
         }
-        let (tailed, tail_ok): (Vec<gateway.WsStream>, bool) = gateway.tail_streams(cfg.clone(), fd, streams.clone())
+        let (tailed, tail_ok): (Vec<gateway.WsStream>, bool) = gateway.tail_streams(cfg, fd, streams.clone())
         streams = tailed
         if !tail_ok {
             return
         }
-        let (sent2, emit_ok): (Vec<str>, bool) = gateway.emit_pending_waterfalls(cfg.clone(), fd, streams.clone(), mut sent_waterfalls.clone())
+        let (sent2, emit_ok): (Vec<str>, bool) = gateway.emit_pending_waterfalls(cfg, fd, streams.clone(), mut sent_waterfalls.clone())
         sent_waterfalls = sent2
         if !emit_ok {
             return
@@ -1793,7 +1792,6 @@ priv fn gateway.handle_conn(cfg: gateway.Config, move fd: std.os.Fd) -> () needs
         }
     }
     let body_text: str = if buf.len() > body_start { gateway.buf_str_range(buf.clone(), body_start, buf.len()) } else { "".clone() }
-    let _ = body_start.clone()
     let response: Vec<u8> = gateway.route_http(cfg.clone(), head.clone(), body_text.clone())
     let _sent: bool = gateway.send_bytes(fd, response.view_of())
     std.sys.Net.close_quiet(move fd)
@@ -1829,7 +1827,7 @@ pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs,
     try {
         std.sys.Fs.make_dir_all(gateway.approvals_dir(cfg.clone()))?
     } catch {
-        std.sys.IoError { .. } => (),
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create approvals dir (continuing)"),
     }
     let ready: str = "dsh-blood gateway listening on http://${cfg.host}:"
     ready.push_u64(cfg.port)
@@ -1842,7 +1840,7 @@ pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs,
     }
     while true {
         match try std.sys.Net.accept(listener) {
-            .Ok(fd) => gateway.handle_conn(cfg.clone(), move fd),
+            .Ok(fd) => gateway.handle_conn(cfg, move fd),
             .Err(_) => std.time.sleep(std.time.millis(10i64)),
         }
     }
@@ -1982,7 +1980,7 @@ test "events/result routes the outcome into the per-request mailbox file" {
         try {
             std.sys.Fs.make_dir_all(root.clone())?
         } catch {
-            std.sys.IoError { .. } => (),
+            io_err => fail io_err,
         }
         let cfg: gateway.Config = gateway.Config { session_root: root.clone() }
         let args: std.json.Value = std.json.Value.parse("{\"clientId\":\"c1\",\"eventId\":\"perm-s-1-2-3\",\"outcome\":{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-once\"}}}".clone())?
@@ -1992,7 +1990,7 @@ test "events/result routes the outcome into the per-request mailbox file" {
             std.sys.Fs.make_dir_all(gateway.approvals_dir(cfg.clone()))?
             std.sys.write_text(agent.gateway_req_path(gateway.approvals_dir(cfg.clone()), "perm-s-1-2-3".clone()), "{\"eventId\":\"perm-s-1-2-3\"}".clone())?
         } catch {
-            std.sys.IoError { .. } => (),
+            io_err => fail io_err,
         }
         let reply: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "$$events/result", "r1", args.clone())
         assert reply.body.contains("\"ok\":true")
@@ -2006,7 +2004,7 @@ test "events/result routes the outcome into the per-request mailbox file" {
             std.sys.Fs.remove(agent.gateway_req_path(gateway.approvals_dir(cfg.clone()), "perm-s-1-2-3".clone()))?
             std.sys.Fs.remove(res_path.clone())?
         } catch {
-            std.sys.IoError { .. } => (),
+            io_err => fail io_err,
         }
         let late: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "$$events/result", "r1b", args.clone())
         assert late.body.contains("\"ok\":true")

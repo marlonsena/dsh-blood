@@ -65,6 +65,7 @@ pub const lsp.SUPPORTED_EXTS: str = ".ts, .tsx, .js, .jsx, .py, .rs, .go";
 /// found, `error` when the completed headers carry a missing or
 /// malformed Content-Length, `header_len` the byte offset just past
 /// the blank line that ends the headers.
+@derive(Copy)
 pub struct lsp.Parsed {
     pub content_length: u64 = 0u64,
     pub header_len: u64 = 0u64,
@@ -548,7 +549,7 @@ priv fn lsp.spawn_session(argv: Vec<str>, root_canon: str) -> Result<lsp.Session
 
 /// Frames and writes one body. A failed write marks the session dead
 /// but keeps the handle for `shutdown_kill`.
-priv fn lsp.send_body(move s: lsp.Session, body: str) -> (bool, lsp.Session) needs { std.sys.Process } {
+priv fn lsp.send_body(move s: lsp.Session, body: str) -> (bool, lsp.Session) {
     let lsp.Session { child, buf, next_id, dead: _dead } = move s
     match move child {
         .None => (false, lsp.rebuild(Option.None, buf.clone(), next_id, true)),
@@ -565,7 +566,7 @@ priv fn lsp.send_body(move s: lsp.Session, body: str) -> (bool, lsp.Session) nee
     }
 }
 
-priv fn lsp.send_request(move s: lsp.Session, method: str, params_json: str) -> (u64, bool, lsp.Session) needs { std.sys.Process } {
+priv fn lsp.send_request(move s: lsp.Session, method: str, params_json: str) -> (u64, bool, lsp.Session) {
     let id: u64 = s.next_id
     s.next_id = id + 1u64
     let body: str = lsp.encode_request(id, method.clone(), params_json.clone())
@@ -573,7 +574,7 @@ priv fn lsp.send_request(move s: lsp.Session, method: str, params_json: str) -> 
     (id, ok, s2)
 }
 
-priv fn lsp.send_notification(move s: lsp.Session, method: str, params_json: str) -> (bool, lsp.Session) needs { std.sys.Process } {
+priv fn lsp.send_notification(move s: lsp.Session, method: str, params_json: str) -> (bool, lsp.Session) {
     let body: str = lsp.encode_notification(method.clone(), params_json.clone())
     lsp.send_body(move s, body.clone())
 }
@@ -582,7 +583,7 @@ priv fn lsp.send_notification(move s: lsp.Session, method: str, params_json: str
 /// slices, stderr drained so its pipe never fills). Status is "ok",
 /// "timeout", "eof" (child exited with no complete frame buffered),
 /// or "infra" (pipe/protocol failure; the session is marked dead).
-priv fn lsp.next_message(move s: lsp.Session, timeout_ms: u64) -> (Option<lsp.Msg>, lsp.Session, str) needs { std.sys.Process, std.sys.Clock } {
+priv fn lsp.next_message(move s: lsp.Session, timeout_ms: u64) -> (Option<lsp.Msg>, lsp.Session, str) needs { std.sys.Clock } {
     let lsp.Session { child, buf, next_id, dead } = move s
     match move child {
         .None => (Option.None, lsp.rebuild(Option.None, buf.clone(), next_id, true), "infra".clone()),
@@ -700,7 +701,7 @@ priv fn lsp.unsupported_response(id_token: str) -> str {
 /// within `timeout_ms` overall: notifications are skipped,
 /// server-to-client requests are answered -32601. Returns (message,
 /// session, "") on arrival, (None, session, reason) otherwise.
-priv fn lsp.await_response(move s: lsp.Session, want: u64, timeout_ms: u64) -> (Option<lsp.Msg>, lsp.Session, str) needs { std.sys.Process, std.sys.Clock } {
+priv fn lsp.await_response(move s: lsp.Session, want: u64, timeout_ms: u64) -> (Option<lsp.Msg>, lsp.Session, str) needs { std.sys.Clock } {
     let started: u64 = std.sys.Clock.now()
     let now0: u64 = std.sys.Clock.now()
     let _unused: u64 = if now0 < started { 0u64 } else { (now0 - started) / 1000000u64 }
@@ -941,7 +942,7 @@ priv fn lsp.hover_of_value(v: std.json.Value) -> str {
             for idx in 0u64..items.len() {
                 let list_val: std.json.Value = .List { items: items.clone() }
                 let item: std.json.Value = match try list_val.at(idx) {
-                    .Ok(v) => v.clone(),
+                    .Ok(item_v) => item_v.clone(),
                     .Err(_) => std.json.Value.Null,
                 }
                 let piece: str = lsp.hover_of_value(item.clone())
@@ -1050,7 +1051,7 @@ pub fn lsp.render_definition(body: str) -> str {
 /// for a 500ms grace so a follow-up publish replaces the first. A
 /// timeout before any publish is a named error outcome (the server
 /// never told us anything), as is the server dying mid-wait.
-priv fn lsp.collect_diagnostics(move s: lsp.Session, uri: str, display_path: str) -> (tools.Outcome, lsp.Session) needs { std.sys.Process, std.sys.Clock } {
+priv fn lsp.collect_diagnostics(move s: lsp.Session, uri: str, display_path: str) -> (tools.Outcome, lsp.Session) needs { std.sys.Clock } {
     let started: u64 = std.sys.Clock.now()
     let got: bool = false
     let grace_started: u64 = started
@@ -1128,7 +1129,7 @@ priv fn lsp.exchange(
     text: str,
     line1: u64,
     character0: u64,
-) -> (tools.Outcome, lsp.Session) needs { std.sys.Process, std.sys.Clock } {
+) -> (tools.Outcome, lsp.Session) needs { std.sys.Clock } {
     let init_params: str = lsp.init_params(root_canon.clone())
     let (id_init, ok_init, s1): (u64, bool, lsp.Session) = lsp.send_request(move s, "initialize".clone(), init_params.clone())
     if !ok_init {
@@ -1350,7 +1351,7 @@ pub fn lsp.run_definition_arguments(args_json: str, root: str) -> tools.Outcome 
 /// themselves): `op` is "diagnostics", "hover", or "definition";
 /// `argv` is used verbatim as the language server command. This is
 /// the same seam `DSH_BLOOD_LSP_ARGV_JSON` feeds, minus the env read.
-pub fn lsp.run_with_argv(argv: Vec<str>, op: str, args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn lsp.run_with_argv(argv: Vec<str>, op: str, args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if op != "diagnostics" && op != "hover" && op != "definition" {
         return lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, or definition)")
     }
@@ -1398,17 +1399,17 @@ pub fn lsp.definition_spec() -> wire.ToolSpec {
 }
 
 /// Alias of `diagnostics_spec` under the tool's own name.
-pub fn lsp.lsp_diagnostics_spec() -> wire.ToolSpec {
+priv fn lsp.lsp_diagnostics_spec() -> wire.ToolSpec {
     lsp.diagnostics_spec()
 }
 
 /// Alias of `hover_spec` under the tool's own name.
-pub fn lsp.lsp_hover_spec() -> wire.ToolSpec {
+priv fn lsp.lsp_hover_spec() -> wire.ToolSpec {
     lsp.hover_spec()
 }
 
 /// Alias of `definition_spec` under the tool's own name.
-pub fn lsp.lsp_definition_spec() -> wire.ToolSpec {
+priv fn lsp.lsp_definition_spec() -> wire.ToolSpec {
     lsp.definition_spec()
 }
 

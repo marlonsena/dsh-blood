@@ -2,11 +2,6 @@
   "allow": [
     "needless_clone",
     "clone_in_loop",
-    "unwired_export",
-    "silent_catch",
-    "empty_catch_swallow",
-    "redundant_self_copy",
-    "sleep_in_test",
-    "unsafe_text_push_byte"
+    "unwired_export"
   ]
 }

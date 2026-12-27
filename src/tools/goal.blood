@@ -140,7 +140,7 @@ pub fn goal.equal(a: goal.GoalState, b: goal.GoalState) -> bool {
 /// none/complete/blocked state (see header divergence on blocked).
 /// Round count resets to 0; the cap is `state.max_rounds` when positive,
 /// else the default 20. Use `start_goal_with_max` for an explicit cap.
-pub fn goal.start_goal(state: goal.GoalState, objective: str) -> Result<goal.GoalState, str> {
+priv fn goal.start_goal(state: goal.GoalState, objective: str) -> Result<goal.GoalState, str> {
     let cap: u64 = if state.max_rounds > 0u64 { state.max_rounds } else { goal.DEFAULT_MAX_ROUNDS }
     goal.start_goal_with_max(state.clone(), objective.clone(), cap)
 }
@@ -305,7 +305,7 @@ pub fn goal.system_reminder(state: goal.GoalState) -> str {
 /// Tool wrapper for `goal_start`: (Outcome, next state). On a rejected
 /// transition the Outcome is an error and the state passes through
 /// unchanged, so dispatch can append the Outcome and keep the old state.
-pub fn goal.run_start(state: goal.GoalState, objective: str) -> (tools.Outcome, goal.GoalState) {
+priv fn goal.run_start(state: goal.GoalState, objective: str) -> (tools.Outcome, goal.GoalState) {
     match goal.start_goal(state.clone(), objective.clone()) {
         .Err(message) => (goal.err_outcome(message), state.clone()),
         .Ok(next) => (goal.ok_outcome(next.clone()), next),

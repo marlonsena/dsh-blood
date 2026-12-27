@@ -138,7 +138,7 @@ priv fn tools.read_core(root: str, requested: str, offset: u64, limit: u64) -> t
     }
 }
 
-pub fn tools.read(file_path: str, offset: u64, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
+priv fn tools.read(file_path: str, offset: u64, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
     tools.read_core("".clone(), file_path.clone(), offset, limit)
 }
 
@@ -184,7 +184,7 @@ priv fn tools.write_core(root: str, requested: str, content: str) -> tools.Outco
     }
 }
 
-pub fn tools.write(file_path: str, content: str) -> tools.Outcome needs { std.sys.Fs } {
+priv fn tools.write(file_path: str, content: str) -> tools.Outcome needs { std.sys.Fs } {
     tools.write_core("".clone(), file_path.clone(), content.clone())
 }
 
@@ -272,7 +272,7 @@ priv fn tools.edit_core(
     }
 }
 
-pub fn tools.edit(
+priv fn tools.edit(
     file_path: str,
     old_string: str,
     new_string: str,
@@ -630,7 +630,7 @@ priv fn grep_via_bgrep(
     regex: bool,
     cap: u64,
     timeout_ms: u64,
-) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> tools.Outcome needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let argv: Vec<str> = Vec.new()
     argv.push(bgrep_path.clone())
     argv.push("--no-config")
@@ -694,12 +694,23 @@ priv fn grep_via_bgrep(
     tools.Outcome { text: out, is_error: false }
 }
 
+pub struct tools.GrepOptions {
+    pub root: str = "",
+    pub pattern: str = "",
+    pub path: str = "",
+    pub globpat: str = "",
+    pub ignore_case: bool = false,
+    pub max_matches: u64 = 0u64,
+    pub regex: bool = false,
+    pub timeout_ms: u64 = 0u64,
+}
+
 /// Confined grep: searches `path` (default: root) inside `root` for
 /// lines containing `pattern`. Literal substring unless `regex` is
 /// true (bgrep `-e` then; without bgrep a named error). `globpat`
 /// filters candidate paths (`*.blood`, `**/*.md`). max_matches is
 /// clamped to [1, 200] with 0 meaning the 100 default.
-pub fn tools.grep_in_root(
+priv fn tools.grep_in_root(
     root: str,
     pattern: str,
     path: str,
@@ -708,22 +719,21 @@ pub fn tools.grep_in_root(
     max_matches: u64,
     regex: bool,
 ) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    tools.grep_in_root_timed(root.clone(), pattern.clone(), path.clone(), globpat.clone(), ignore_case, max_matches, regex, tools.SEARCH_TIMEOUT_MS)
+    tools.grep_in_root_timed(tools.GrepOptions { root: root.clone(), pattern: pattern.clone(), path: path.clone(), globpat: globpat.clone(), ignore_case, max_matches, regex, timeout_ms: tools.SEARCH_TIMEOUT_MS })
 }
 
 /// Timed grep entry point: `timeout_ms` 0 selects SEARCH_TIMEOUT_MS.
 /// The agent guard table (agent.tool_timeout_ms) is consulted by
 /// dispatch and passes its per-tool value here.
-pub fn tools.grep_in_root_timed(
-    root: str,
-    pattern: str,
-    path: str,
-    globpat: str,
-    ignore_case: bool,
-    max_matches: u64,
-    regex: bool,
-    timeout_ms: u64,
-) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn tools.grep_in_root_timed(opts: tools.GrepOptions) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let root: str = opts.root.clone()
+    let pattern: str = opts.pattern.clone()
+    let path: str = opts.path.clone()
+    let globpat: str = opts.globpat.clone()
+    let ignore_case: bool = opts.ignore_case
+    let max_matches: u64 = opts.max_matches
+    let regex: bool = opts.regex
+    let timeout_ms: u64 = opts.timeout_ms
     if root.trim().len() == 0u64 {
         return tools.err_outcome("Error: workspace root is required")
     }

@@ -50,7 +50,7 @@ pub struct provider.Chunk {
     pub total_tokens: Option<u64> = Option.None,
 }
 
-pub fn provider.chunk_from_wire(c: wire.Chunk) -> provider.Chunk {
+priv fn provider.chunk_from_wire(c: wire.Chunk) -> provider.Chunk {
     provider.Chunk {
         kind: c.kind.clone(),
         text: c.text.clone(),
@@ -69,7 +69,7 @@ pub fn provider.chunk_from_wire(c: wire.Chunk) -> provider.Chunk {
     }
 }
 
-pub fn provider.wire_from_chunk(c: provider.Chunk) -> wire.Chunk {
+priv fn provider.wire_from_chunk(c: provider.Chunk) -> wire.Chunk {
     wire.Chunk {
         kind: c.kind.clone(),
         text: c.text.clone(),
@@ -185,7 +185,7 @@ pub fn provider.to_request_config(pcfg: provider.ProviderCfg) -> deepseek.Reques
     }
 }
 
-pub fn provider.build_request(
+priv fn provider.build_request(
     pcfg: provider.ProviderCfg,
     messages: Vec<wire.WireMessage>,
     tools: Vec<wire.ToolSpec>,
@@ -193,14 +193,14 @@ pub fn provider.build_request(
     deepseek.build_request_for(provider.to_request_config(pcfg), messages, tools)?
 }
 
-pub fn provider.url_for(pcfg: provider.ProviderCfg) -> str {
+priv fn provider.url_for(pcfg: provider.ProviderCfg) -> str {
     deepseek.url_for(pcfg.base_url.clone(), pcfg.flavor.clone())
 }
 
 /// Terminal SSE marker per flavor: "[DONE]" for the completions flavors,
 /// the payload-type terminators otherwise (the transport checks the
 /// translator state, this names the contract in one place).
-pub fn provider.terminal_marker(flavor: str) -> str {
+priv fn provider.terminal_marker(flavor: str) -> str {
     if flavor == "anthropic" {
         return "message_stop".clone()
     }
@@ -211,7 +211,7 @@ pub fn provider.terminal_marker(flavor: str) -> str {
 }
 
 /// Completions payload -> provider chunks (deepseek/openai grammar).
-pub fn provider.translate_completions(payload: str) -> Vec<provider.Chunk> fails { wire.SseError } {
+priv fn provider.translate_completions(payload: str) -> Vec<provider.Chunk> fails { wire.SseError } {
     let wire_chunks: Vec<wire.Chunk> = wire.translate_completions(payload)?
     let chunks: Vec<provider.Chunk> = Vec.new()
     for c in wire_chunks {

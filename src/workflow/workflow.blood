@@ -386,7 +386,7 @@ pub fn workflow.ralph_contains_marker(output: str, marker: str) -> bool {
 /// outputs until one carries the done marker line or
 /// `max_iterations` is hit, whichever comes first. Pure; the
 /// dispatch arm drives the same stopping rule over live child runs.
-pub fn workflow.ralph_plan(outputs: Vec<str>, marker: str, max_iterations: u64) -> workflow.RalphPlan {
+priv fn workflow.ralph_plan(outputs: Vec<str>, marker: str, max_iterations: u64) -> workflow.RalphPlan {
     let limit: u64 = if outputs.len() < max_iterations { outputs.len() } else { max_iterations }
     let plan: workflow.RalphPlan = workflow.RalphPlan {}
     for i in 0u64..limit {

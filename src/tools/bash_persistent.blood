@@ -443,7 +443,7 @@ pub fn bash_persistent.run_core(
             let kind: str = r.0.clone()
             let timed_out: bool = r.4
             let truncated: bool = r.5 > subprocess.STREAM_CAP_BYTES || r.6 > subprocess.STREAM_CAP_BYTES
-            let text: str = tools.render_bash(r.1.clone(), r.2.clone(), r.3, 0u64, timed_out, false, limit_ms)
+            let text: str = tools.render_bash(r.1.clone(), r.2.clone(), r.3, 0u64, if timed_out { "timeout" } else { "" }, limit_ms)
             let is_error: bool = false
             if kind == "timeout" {
                 text.push("[bash session timed out and was killed; the session is dead]\n")
@@ -584,7 +584,7 @@ pub fn bash_persistent.run_with_session(
 /// Stateless one-shot entry: starts a throwaway session at `root`,
 /// runs one parsed command, and closes the session. Persistence
 /// across calls requires `run_with_session` threading instead.
-pub fn bash_persistent.run_arguments_stateless(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn bash_persistent.run_arguments_stateless(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match bash_persistent.parse_args(args_json.clone()) {
         .Err(message) => bash_persistent.err_outcome(message.clone()),
         .Ok(p) => {

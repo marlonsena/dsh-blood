@@ -38,7 +38,7 @@ pub fn context.estimate_tokens(text: str) -> u64 {
 /// Estimate over a folded history: every entry's text + arguments +
 /// reasoning, plus tool name/id bytes, at 4 tokens of per-entry
 /// overhead (role markers, framing). Pure.
-pub fn context.estimate_messages_tokens(h: session.DerivedHistory) -> u64 {
+priv fn context.estimate_messages_tokens(h: session.DerivedHistory) -> u64 {
     let total: u64 = 0u64
     for e in h.entries {
         total = total + context.estimate_tokens(e.text)
@@ -226,11 +226,13 @@ pub fn context.load_instructions(cwd: str) -> Vec<context.InstructionFile> needs
     names.push(std.path.join(".dsh-blood", "instructions.md"))
     let budget_left: u64 = context.MAX_TOTAL_BYTES
     for dir in context.dir_chain(cwd.clone()) {
-        for name in names.clone() {
+        let ni: u64 = 0u64
+        while ni < names.len() {
+            let name: str = names.get_cloned(ni) ?? ""
             let path: str = if dir == "/" {
                 std.path.join("/", name.clone())
             } else {
-                std.path.join(dir.clone(), name.clone())
+                std.path.join(dir, name.clone())
             }
             match context.try_read(path.clone()) {
                 .Some(content) => {
@@ -253,6 +255,7 @@ pub fn context.load_instructions(cwd: str) -> Vec<context.InstructionFile> needs
                 },
                 .None => (),
             }
+            ni = ni + 1u64
         }
     }
     out
@@ -310,18 +313,18 @@ pub fn context.render_skills_section(list: Vec<skills.Skill>) -> str {
         return "".clone()
     }
     let out: str = "# Available skills\n"
-    let dropped: bool = false
-    for s in list.clone() {
+    let dropped: bool = for s in list.clone() {
         let line: str = if s.description.len() > 0u64 {
             "- ${s.name}: ${s.description}\n".clone()
         } else {
             "- ${s.name}\n".clone()
         }
         if out.len() + line.len() > context.MAX_SKILLS_LIST_BYTES {
-            dropped = true
-            break
+            break true
         }
         out.push(line.clone())
+    } else {
+        false
     }
     if dropped {
         let marker: str = "- [... skills list truncated]\n"

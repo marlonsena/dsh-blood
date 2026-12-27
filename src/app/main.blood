@@ -240,20 +240,14 @@ priv fn print_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.s
     }
     let base_url: str = app.effective_base_url(s.clone())
     let model: str = app.effective_model(s.clone())
-    // Compression resolves env > settings+preset > default here for
-    // reporting; the session writer resolves the same precedence
-    // itself inside agent.run_once_impl (see header).
-    let compression: str = app.effective_compression(s.clone())
-    let _ = compression.clone()
     let root: str = app.effective_session_root(s.clone())
     let session_id: str = "s-"
     session_id.push_u64(std.sys.Process.pid().to_u64())
     session_id.push("-")
     session_id.push_u64(std.sys.Clock.now())
-    try {
-        session_id = session.new_session_id()?
-    } catch {
-        std.os.Errno { .. } => (),
+    match try session.new_session_id() {
+        .Ok(id) => session_id = id,
+        .Err(std.os.Errno { .. }) => (),
     }
     let result: Result<str, deepseek.ProviderError> = try app.run_mapped(
         api_key.clone(),
