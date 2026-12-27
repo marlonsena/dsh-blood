@@ -1064,6 +1064,36 @@ pub fn settings.with_preset(s: settings.Settings, name: str) -> settings.Setting
     fail settings.SettingsError.UnknownPreset { name: name.clone(), available: settings.preset_names(s.clone()) }
 }
 
+/// One layer file's cache-key part: mtime_ns + size from a single
+/// stat, or "absent|0" when the stat fails (missing file). Creating,
+/// editing or deleting the file changes the part, which is what
+/// invalidates a cached load.
+priv fn settings.layer_key_part(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return "none|0".clone()
+    }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) {
+        .Ok(st) => "${st.modified.ns}|${st.len}".clone(),
+        .Err(_) => "absent|0".clone(),
+    }
+}
+
+/// Cache key for a layered load at `cwd`: cwd (selects the project
+/// layer), then user-layer path+mtime+size, then project-layer
+/// path+mtime+size. Two stats total, no file reads. A turn-start
+/// cache keyed by this string reuses the parsed settings until any
+/// layer file actually changes (mid-session edits still apply on
+/// the next turn, as they did with per-turn loads).
+pub fn settings.layer_cache_key(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    let user_path: str = settings.user_settings_path(home.clone())
+    let project_path: str = settings.project_settings_path(cwd.clone())
+    "${cwd.clone()}|${user_path.clone()}:${settings.layer_key_part(user_path.clone())}|${project_path.clone()}:${settings.layer_key_part(project_path.clone())}"
+}
+
 priv fn settings.read_layer(path: str) -> settings.Layer needs { std.sys.Fs } fails { settings.SettingsError } {
     let exists: bool = try {
         std.sys.Fs.exists(path.clone())?
@@ -1522,6 +1552,30 @@ test "load_user_hooks_from_path reads only the given user file" {
         assert settings.load_user_hooks_from_path("".clone())?.len() == 0u64
         let missing: Vec<hooks.ExtHook> = settings.load_user_hooks_from_path(std.path.join(td.path(), "nope.json"))?
         assert missing.len() == 0u64
+    }
+}
+
+test "layer_cache_key tracks cwd and layer file creation and edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-settings-cachekey")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let proj: str = std.path.join(td.path(), "proj")
+        std.sys.Fs.make_dir_all(std.path.join(proj.clone(), ".dsh-blood"))?
+        let absent_key: str = settings.layer_cache_key(proj.clone())
+        assert absent_key.starts_with("${proj.clone()}|")
+        let proj_settings: str = std.path.join(std.path.join(proj.clone(), ".dsh-blood"), "settings.json")
+        std.sys.write_text(proj_settings.clone(), "{\"model\":\"m1\"}")?
+        let created_key: str = settings.layer_cache_key(proj.clone())
+        assert created_key != absent_key.clone()
+        std.sys.write_text(proj_settings.clone(), "{\"model\":\"m2-longer\"}")?
+        let edited_key: str = settings.layer_cache_key(proj.clone())
+        assert edited_key != created_key.clone()
+        // Same files, same key; a different cwd selects a different
+        // project layer and therefore a different key.
+        assert settings.layer_cache_key(proj.clone()) == edited_key.clone()
+        let other: str = std.path.join(td.path(), "other")
+        std.sys.Fs.make_dir_all(other.clone())?
+        assert settings.layer_cache_key(other.clone()) != edited_key.clone()
     }
 }
 

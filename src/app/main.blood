@@ -18,8 +18,6 @@
 namespace app
 
 pub const app.VERSION: str = "0.1.0";
-pub const app.DEFAULT_MODEL: str = "deepseek-v4-flash";
-pub const app.DEFAULT_BASE_URL: str = "https://api.deepseek.com";
 pub const app.CURL_PATH: str = "/usr/bin/curl";
 
 /// CLI approval policy mode (phase 4, CTO decision): `print` keeps its

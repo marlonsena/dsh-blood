@@ -579,6 +579,38 @@ pub struct agent.ApprovalPolicy {
     /// after execution (PostToolUse, append-only). Empty by default:
     /// direct dispatch callers and tests set it explicitly.
     pub ext_hooks: Vec<hooks.ExtHook> = Vec.new(),
+    /// True once run_once_impl has loaded the user hooks for this
+    /// policy lineage (see the turn-start cache in run_once_impl).
+    /// Replaces the old `ext_hooks.len() == 0` test, which re-read
+    /// the settings file every turn for zero-hook users; an empty
+    /// loaded list is also marked loaded. Reset when the settings
+    /// cache key changes, so a mid-session settings edit still
+    /// refreshes hooks on the next turn.
+    pub hooks_loaded: bool = false,
+    /// Parsed layered settings for the current cache key, reused
+    /// across turns of one process (ACP) for the hooks, MCP and
+    /// compression reads instead of re-reading the settings files
+    /// up to 3x per turn. `user_settings_cache_key` is the
+    /// settings.layer_cache_key the value was loaded under
+    /// (cwd + user-layer path/mtime/size + project-layer
+    /// path/mtime/size); any file change misses and reloads.
+    /// None until the first turn start populates it (the gateway
+    /// discards the returned policy per prompt, so there the cache
+    /// lives only within the turn, still collapsing 3 loads to 1).
+    pub user_settings_cache: Option<settings.Settings> = Option.None,
+    pub user_settings_cache_key: str = "",
+    /// Suffix-derivation cursors (perf): byte offset in the CURRENT
+    /// session file up to which plan/goal derivation has already
+    /// folded, valid only together with
+    /// `derived_session_id == <that session>` and only when the
+    /// policy was threaded in-process from the turn that set them.
+    /// 0 (default, fresh process/resume) means "no known-good
+    /// offset": derivation folds the whole file from byte 0 exactly
+    /// as before. Set to the file size at derivation time after
+    /// every appended-turn derivation (before this turn appends).
+    pub plan_derived_offset: u64 = 0u64,
+    pub goal_derived_offset: u64 = 0u64,
+    pub derived_session_id: str = "",
     /// Guard repeat-detection state (GAP-MOTOR 2.13): the last K
     /// dispatched call keys (`name` + newline + raw arguments JSON),
     /// oldest first. Empty by default; threaded through dispatch.
@@ -3183,7 +3215,7 @@ pub enum agent.RunError {
 /// settings files on its own paths). Single resolution point, so
 /// the fresh (`open_with_mode`) and appended
 /// (`open_append_with_mode`) session paths agree.
-priv fn agent.session_compression_mode(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn agent.session_compression_mode(cwd: str, cached: Option<settings.Settings>) -> str needs { std.sys.Fs, std.sys.Env } {
     match std.sys.Env.var("DSH_BLOOD_SESSION_COMPRESSION") {
         .Some(s) => {
             if s.len() > 0u64 {
@@ -3194,7 +3226,10 @@ priv fn agent.session_compression_mode(cwd: str) -> str needs { std.sys.Fs, std.
     }
     let mode: str = "zstd"
     try {
-        let s: settings.Settings = settings.load(cwd.clone())?
+        let s: settings.Settings = match cached.clone() {
+            .Some(c) => c.clone(),
+            .None => settings.load(cwd.clone())?,
+        }
         let preset: str = match std.sys.Env.var("DSH_BLOOD_PRESET") {
             .Some(p) => p,
             .None => "".clone(),
@@ -3209,6 +3244,71 @@ priv fn agent.session_compression_mode(cwd: str) -> str needs { std.sys.Fs, std.
         e => (),
     }
     mode
+}
+
+/// Plan/goal derivation for an appended turn, at suffix scope.
+///
+/// Folds tool/result lines via [[session.LineCursor]] with the same
+/// sentinel-probe semantics as the historical byte-0 scan (per
+/// result, derive from [sentinel_render, text]; the candidate stands
+/// iff it is not the sentinel state, i.e. the text carried a
+/// parseable machine line; last deriving result wins for each of
+/// plan and goal independently).
+///
+/// Suffix trust: `plan_offset`/`goal_offset` are byte offsets into
+/// THIS session file at which a previous in-process derivation
+/// stopped, valid only with the matching `derived_session_id`.
+/// When either trusted offset is > 0 the scan starts at the smaller
+/// one and the derived states are seeded from the threaded
+/// in-memory states, which already equal the fold up to their
+/// offsets; re-folding the overlap is harmless under last-wins.
+/// When the cursor reports the offset is not a frame boundary
+/// (file torn/rotated since), or no offset is trusted (fresh
+/// process, resume, other session), the scan is the full byte-0
+/// fold seeded from the empty defaults: exactly the pre-suffix
+/// behavior, so resume in a new process never loses plan/goal.
+/// Returns the derived states plus the file size at derivation
+/// time (stat after the scan, before the writer appends this
+/// turn), which the caller stores as the new offsets.
+priv fn agent.derive_appended_state(path: str, session_id: str, threaded_plan: plan.PlanState, threaded_goal: goal.GoalState, plan_offset: u64, goal_offset: u64, derived_session_id: str) -> (plan.PlanState, goal.GoalState, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trusted_plan: u64 = if derived_session_id.clone() == session_id.clone() { plan_offset } else { 0u64 }
+    let trusted_goal: u64 = if derived_session_id.clone() == session_id.clone() { goal_offset } else { 0u64 }
+    let start_offset: u64 = if trusted_plan > 0u64 && trusted_goal > 0u64 {
+        if trusted_plan < trusted_goal { trusted_plan } else { trusted_goal }
+    } else if trusted_plan > 0u64 {
+        trusted_plan
+    } else {
+        trusted_goal
+    }
+    let cursor_pair: (session.LineCursor, bool) = session.line_cursor_from_byte(path.clone(), start_offset)?
+    let cursor: session.LineCursor = cursor_pair.0
+    let suffix_ok: bool = start_offset > 0u64 && cursor_pair.1
+    let plan_sentinel: plan.PlanState = plan.PlanState { mode: plan.MODE_PLAN.clone(), plan_text: "__stream_sentinel__".clone(), step: 987654321u64 }
+    let goal_sentinel: goal.GoalState = goal.GoalState { objective: "__stream_sentinel__".clone(), status: goal.STATUS_ACTIVE.clone(), rounds: 987654u64, max_rounds: 987655u64 }
+    let plan_sentinel_render: str = plan.render(plan_sentinel.clone())
+    let goal_sentinel_render: str = goal.render(goal_sentinel.clone())
+    let derived_plan: plan.PlanState = if suffix_ok { threaded_plan.clone() } else { plan.PlanState {} }
+    let derived_goal: goal.GoalState = if suffix_ok { threaded_goal.clone() } else { goal.GoalState {} }
+    let step: (str, bool) = cursor.next_line()
+    while step.1 {
+        let line: str = step.0.clone()
+        if line.contains("\"tool/result\"") {
+            let (entry, counted, _unknown): (session.Entry, bool, bool) = session.fold_one_line(line.clone())
+            if counted && entry.kind.clone() == "tool_result" && !entry.is_error {
+                let cand_plan: plan.PlanState = plan.derive_from_results([plan_sentinel_render.clone(), entry.text.clone()].to_vec())
+                if !plan.equal(cand_plan.clone(), plan_sentinel.clone()) {
+                    derived_plan = cand_plan.clone()
+                }
+                let cand_goal: goal.GoalState = goal.derive_from_results([goal_sentinel_render.clone(), entry.text.clone()].to_vec())
+                if !goal.equal(cand_goal.clone(), goal_sentinel.clone()) {
+                    derived_goal = cand_goal.clone()
+                }
+            }
+        }
+        step = cursor.next_line()
+    }
+    let end_offset: u64 = session.file_byte_len(path.clone())
+    (derived_plan.clone(), derived_goal.clone(), end_offset)
 }
 
 priv fn agent.run_once_impl(
@@ -3238,13 +3338,69 @@ priv fn agent.run_once_impl(
     // instead of failing it (the app layer surfaces broken
     // settings files on its own paths; a turn must not die here
     // re-reporting them).
-    if policy.ext_hooks.len() == 0u64 {
-        let loaded_hooks: Vec<hooks.ExtHook> = try {
-            settings.load_user_hooks(cwd.clone())?
+    // Turn-start settings cache (perf): ONE layered load per turn
+    // at most, shared by the hooks load below, MCP discovery and
+    // the compression read. The cache lives on the policy, keyed by
+    // settings.layer_cache_key (cwd + both layer paths with
+    // mtime+size from two stats): a settings edit mid-session
+    // changes the key and reloads on the next turn, exactly the
+    // freshness per-turn loads had. A load failure populates
+    // nothing (hooks stay empty for this turn, compression falls
+    // back to its own load attempt) instead of failing the turn.
+    let settings_key: str = settings.layer_cache_key(cwd.clone())
+    // Whether the current ext_hooks list came from a settings load
+    // (vs preset by the caller): only a settings-sourced list is
+    // refreshed/cleared when the settings files change.
+    let hooks_from_settings: bool = policy.hooks_loaded
+    let settings_reloaded: bool = false
+    match policy.user_settings_cache.clone() {
+        .Some(cached_s) => {
+            if policy.user_settings_cache_key.clone() != settings_key.clone() {
+                let _ = cached_s.clone()
+                settings_reloaded = true
+            }
+        },
+        .None => settings_reloaded = true,
+    }
+    if settings_reloaded {
+        let loaded_s: Option<settings.Settings> = try {
+            Option.Some { value: settings.load(cwd.clone())? }
         } catch {
-            load_err => Vec.new(),
+            load_err => Option.None,
         }
-        policy.ext_hooks = loaded_hooks
+        policy.user_settings_cache = loaded_s.clone()
+        policy.user_settings_cache_key = match loaded_s.clone() {
+            .Some(_) => settings_key.clone(),
+            .None => "".clone(),
+        }
+        // Changed files refresh the hooks list on this turn too:
+        // drop a stale settings-loaded list (a caller-preset list
+        // is untouched) so the fill below re-reads it.
+        policy.hooks_loaded = false
+        if hooks_from_settings {
+            policy.ext_hooks = Vec.new()
+        }
+    }
+    // External hooks (phase 5): when the caller did not preset
+    // ext_hooks on the policy, take the USER-layer settings hooks
+    // from the cached load above, once per settings state; dispatch
+    // then consults the cached list for every tool call of the
+    // turn. `hooks_loaded` (not `ext_hooks.len() == 0`) is the
+    // already-loaded test, so zero-hook users do not re-read every
+    // turn and an empty list is also marked loaded. TRUST RULE
+    // (finding 3): settings.user_hooks only honors the list when
+    // its winning source is the user layer; project-layer hooks
+    // never run, nor disable the user's hooks via `"hooks": []`.
+    // A settings load failure leaves the list empty for this turn
+    // instead of failing it (the app layer surfaces broken
+    // settings files on its own paths; a turn must not die here
+    // re-reporting them).
+    if !policy.hooks_loaded && policy.ext_hooks.len() == 0u64 {
+        policy.ext_hooks = match policy.user_settings_cache.clone() {
+            .Some(cached_s) => settings.user_hooks(cached_s.clone()),
+            .None => Vec.new(),
+        }
+        policy.hooks_loaded = true
     }
     let result: Result<str, agent.RunError> = Result.Ok("")
     // Persistent bash session (phase 2): threaded through every
@@ -3307,12 +3463,20 @@ priv fn agent.run_once_impl(
     // are skipped with notes. Notes ride the system prompt, so
     // model-visible implies logged in system/message.
     let mcp_notes: Vec<str> = Vec.new()
-    let loaded_mcp_servers: Vec<settings.McpServer> = try {
-        settings.load_user_mcp_servers(cwd.clone())?
-    } catch {
-        e => {
-            mcp_notes.push("MCP settings unavailable: ${settings.SettingsError.message(e)}")
-            Vec.new()
+    // Trusted servers from the turn-start cached load when present
+    // (settings.user_mcp_servers only honors the user layer, same
+    // trust rule as the direct user-layer read it replaces); the
+    // direct read remains the fallback when the cache load failed,
+    // preserving its error note. Zero servers skip discovery.
+    let loaded_mcp_servers: Vec<settings.McpServer> = match policy.user_settings_cache.clone() {
+        .Some(cached_s) => settings.user_mcp_servers(cached_s.clone()),
+        .None => try {
+            settings.load_user_mcp_servers(cwd.clone())?
+        } catch {
+            e => {
+                mcp_notes.push("MCP settings unavailable: ${settings.SettingsError.message(e)}")
+                Vec.new()
+            },
         },
     }
     if loaded_mcp_servers.len() > 0u64 {
@@ -3346,9 +3510,9 @@ priv fn agent.run_once_impl(
     })
     messages.push(wire.WireMessage { role: "user", content: user_prompt.clone() })
     let writer: session.Writer = if append {
-        session.open_append_with_mode(session_root, cwd.clone(), session_id, agent.now_ms(), agent.session_compression_mode(cwd.clone()))?
+        session.open_append_with_mode(session_root, cwd.clone(), session_id, agent.now_ms(), agent.session_compression_mode(cwd.clone(), policy.user_settings_cache.clone()))?
     } else {
-        session.open_with_mode(session_root, cwd.clone(), session_id, agent.now_ms(), agent.session_compression_mode(cwd.clone()))?
+        session.open_with_mode(session_root, cwd.clone(), session_id, agent.now_ms(), agent.session_compression_mode(cwd.clone(), policy.user_settings_cache.clone()))?
     }
     defer writer.close_quiet()
     // Plan-state derivation (phase 1): on appended turns, fold the
@@ -3356,48 +3520,14 @@ priv fn agent.run_once_impl(
     // session keeps its mode (model-visible implies logged: the state
     // comes only from already-logged tool results).
     //
-    // Streaming derivation (perf-session-fix): walk the log frame by
-    // frame via [[session.LineCursor]] and fold ONLY tool/result lines
-    // (cheap substring prefilter first), retaining just the current
-    // entry plus the two derived states. The previous bulk path
-    // retained every line, every parsed JSON value, and a clone of
-    // every entry per turn - peak memory O(history) throwing away
-    // almost all of it, since both derives are last-machine-line-wins.
-    // Per result, a sentinel probe preserves the exact bulk semantics:
-    // derive([sentinel_render, text]) yields the sentinel state iff the
-    // text carried no parseable machine line (then the prior derived
-    // state stands), else that line's state. The sentinel states are
-    // unreachable from real tool output in practice (astronomical step
-    // counters and a marker objective); a result literally encoding a
-    // sentinel state would be treated as "no machine line".
+    // Suffix derivation (see [[agent.derive_appended_state]]): the
+    // streaming sentinel-probe fold now starts at the byte offset
+    // where the previous in-process derivation stopped (stored on
+    // the policy), so appended turns inflate/scan only the new
+    // bytes; a fresh process (offset 0) keeps the byte-0 full fold.
     if append {
-        let cursor_pair: (session.LineCursor, bool) = session.line_cursor_from_byte(writer.path.clone(), 0u64)?
-        let cursor: session.LineCursor = cursor_pair.0
-        let plan_sentinel: plan.PlanState = plan.PlanState { mode: plan.MODE_PLAN.clone(), plan_text: "__stream_sentinel__".clone(), step: 987654321u64 }
-        let goal_sentinel: goal.GoalState = goal.GoalState { objective: "__stream_sentinel__".clone(), status: goal.STATUS_ACTIVE.clone(), rounds: 987654u64, max_rounds: 987655u64 }
-        let plan_sentinel_render: str = plan.render(plan_sentinel.clone())
-        let goal_sentinel_render: str = goal.render(goal_sentinel.clone())
-        let derived_plan: plan.PlanState = plan.PlanState {}
-        let derived_goal: goal.GoalState = goal.GoalState {}
         let goal_was_none: bool = policy.goal_state.status.clone() == "none"
-        let step: (str, bool) = cursor.next_line()
-        while step.1 {
-            let line: str = step.0.clone()
-            if line.contains("\"tool/result\"") {
-                let (entry, counted, _unknown): (session.Entry, bool, bool) = session.fold_one_line(line.clone())
-                if counted && entry.kind.clone() == "tool_result" && !entry.is_error {
-                    let cand_plan: plan.PlanState = plan.derive_from_results([plan_sentinel_render.clone(), entry.text.clone()].to_vec())
-                    if !plan.equal(cand_plan.clone(), plan_sentinel.clone()) {
-                        derived_plan = cand_plan.clone()
-                    }
-                    let cand_goal: goal.GoalState = goal.derive_from_results([goal_sentinel_render.clone(), entry.text.clone()].to_vec())
-                    if !goal.equal(cand_goal.clone(), goal_sentinel.clone()) {
-                        derived_goal = cand_goal.clone()
-                    }
-                }
-            }
-            step = cursor.next_line()
-        }
+        let (derived_plan, derived_goal, derived_end): (plan.PlanState, goal.GoalState, u64) = agent.derive_appended_state(writer.path.clone(), session_id.clone(), policy.plan_state.clone(), policy.goal_state.clone(), policy.plan_derived_offset, policy.goal_derived_offset, policy.derived_session_id.clone())?
         policy.plan_state = derived_plan.clone()
         // Goal-state derivation (phase 4): same streamed non-error tool
         // results, but ONLY while the in-memory state is still
@@ -3412,6 +3542,9 @@ priv fn agent.run_once_impl(
         if goal_was_none {
             policy.goal_state = derived_goal.clone()
         }
+        policy.plan_derived_offset = derived_end
+        policy.goal_derived_offset = derived_end
+        policy.derived_session_id = session_id.clone()
     }
     // Goal round admission (phase 4): at turn start (after the
     // derivation above; also on fresh turns whose goal was started
@@ -3551,7 +3684,7 @@ priv fn agent.run_once_impl(
                     writer.append("compaction/end", agent.now_ms(), "{\"compactionId\":${cid_json},\"turn\":${turn_no}}", false, Vec.new())?
                     messages = context.apply_summary(messages.clone(), summary_text.clone())
                 } else {
-                    messages = context.apply_token_budget(messages.clone(), context.TOKEN_BUDGET)
+                    messages = context.apply_token_budget(messages, context.TOKEN_BUDGET)
                 }
             }
         }
@@ -3590,7 +3723,7 @@ priv fn agent.run_once_impl(
         // 200k-token constant, truncate the oldest tool results in
         // the in-memory messages sent below. Logged originals in the
         // session file are untouched.
-        messages = context.apply_token_budget(messages.clone(), context.TOKEN_BUDGET)
+        messages = context.apply_token_budget(messages, context.TOKEN_BUDGET)
         // Goal reminder injection (phase 4): while a goal is active,
         // append goal.system_reminder to the system message content
         // sent on the wire for this step. messages[0] is built once
@@ -3616,7 +3749,7 @@ priv fn agent.run_once_impl(
                     rebuilt.push(m.clone())
                 }
             }
-            messages = rebuilt.clone()
+            messages = rebuilt
         }
         let done: wire.Assembled = deepseek.complete_cancellable(
             transport.clone(),
@@ -3732,26 +3865,6 @@ pub fn agent.run_once_with_policy_appending(
 ) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, policy, true, turn_no, agent.MAX_TURNS)
     (r, pol)
-}
-
-/// Fresh-session variant with an explicit provider-step cap and the
-/// executed step count returned (third tuple element): the entry
-/// point the `task` arm drives for a subagent child (append=false,
-/// turn 1, `max_turns` from the parsed task arguments). The cap
-/// bounds the loop `for step in 0..max_turns`; callers pass the
-/// already-validated/capped value from `parse_task_args`.
-pub fn agent.run_once_with_policy_max_turns(
-    api_key: str,
-    base_url: str,
-    model: str,
-    cwd: str,
-    session_root: str,
-    session_id: str,
-    user_prompt: str,
-    policy: agent.ApprovalPolicy,
-    max_turns: u64,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, policy, false, 1u64, max_turns)
 }
 
 /// Runs one prompt to completion with the allow-all policy (the CLI
@@ -3885,6 +3998,52 @@ test "tool_result_data escapes provider supplied call id" {
         .None => "",
     }
     assert message == "msg-tool-${evil_id}"
+}
+
+test "suffix derivation equals full fold on a multi-turn fixture log" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-suffix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let w: session.Writer = session.open_with_mode(td.path(), "/work/proj", "sess-suffix", 20000u64, "zstd")?
+        defer w.close_quiet()
+        let path: str = w.path.clone()
+        let plan1: plan.PlanState = plan.PlanState { mode: "plan", plan_text: "draft one", step: 1u64 }
+        let goal1: goal.GoalState = goal.GoalState { objective: "ship it", status: "active", rounds: 2u64, max_rounds: 9u64 }
+        let out1: tools.Outcome = tools.Outcome { text: plan.render(plan1.clone()), is_error: false }
+        w.append("tool/result", 20001u64, agent.tool_result_data(1u64, 1u64, wire.ToolCall { id: "c1", name: "enter_plan" }, out1.clone())?, true, Vec.new())?
+        let out2: tools.Outcome = tools.Outcome { text: goal.render(goal1.clone()), is_error: false }
+        w.append("tool/result", 20002u64, agent.tool_result_data(1u64, 1u64, wire.ToolCall { id: "c2", name: "goal_start" }, out2.clone())?, true, Vec.new())?
+        let out3: tools.Outcome = tools.Outcome { text: "plain body, no machine line", is_error: false }
+        w.append("tool/result", 20003u64, agent.tool_result_data(1u64, 1u64, wire.ToolCall { id: "c3", name: "read" }, out3.clone())?, true, Vec.new())?
+        // Turn-1 derivation: full fold from byte 0 (fresh process shape).
+        let (p1, g1, e1): (plan.PlanState, goal.GoalState, u64) = agent.derive_appended_state(path.clone(), "sess-suffix", plan.PlanState {}, goal.GoalState {}, 0u64, 0u64, "")?
+        assert p1.mode == "plan" && p1.step == 1u64 && p1.plan_text == "draft one"
+        assert g1.objective == "ship it" && g1.status == "active" && g1.rounds == 2u64 && g1.max_rounds == 9u64
+        assert e1 > 0u64 && e1 == session.file_byte_len(path.clone())
+        // Turn 2 lands in the same file: a new deriving plan result and
+        // a non-deriving plain result (goal must survive via the seed).
+        let plan2: plan.PlanState = plan.PlanState { mode: "plan", plan_text: "draft two", step: 2u64 }
+        let out4: tools.Outcome = tools.Outcome { text: plan.render(plan2.clone()), is_error: false }
+        w.append("tool/result", 20004u64, agent.tool_result_data(2u64, 1u64, wire.ToolCall { id: "c4", name: "propose_plan" }, out4.clone())?, true, Vec.new())?
+        let out5: tools.Outcome = tools.Outcome { text: "another plain result", is_error: false }
+        w.append("tool/result", 20005u64, agent.tool_result_data(2u64, 1u64, wire.ToolCall { id: "c5", name: "read" }, out5.clone())?, true, Vec.new())?
+        // Suffix derivation threaded with the turn-1 states/offsets.
+        let (p2, g2, e2): (plan.PlanState, goal.GoalState, u64) = agent.derive_appended_state(path.clone(), "sess-suffix", p1.clone(), g1.clone(), e1, e1, "sess-suffix")?
+        // The reference: full fold over the whole file, empty seeds.
+        let (pf, gf, ef): (plan.PlanState, goal.GoalState, u64) = agent.derive_appended_state(path.clone(), "sess-suffix", plan.PlanState {}, goal.GoalState {}, 0u64, 0u64, "")?
+        assert plan.equal(p2.clone(), pf.clone())
+        assert p2.mode == "plan" && p2.step == 2u64 && p2.plan_text == "draft two"
+        assert goal.equal(g2.clone(), gf.clone())
+        assert g2.objective == "ship it" && g2.status == "active" && g2.rounds == 2u64
+        assert e2 == ef && e2 > e1
+        // A non-frame-boundary offset falls back to the full fold and
+        // ignores the seeded (wrong) states.
+        let (pb, gb, _eb): (plan.PlanState, goal.GoalState, u64) = agent.derive_appended_state(path.clone(), "sess-suffix", plan.PlanState {}, goal.GoalState {}, e1 + 2u64, e1 + 2u64, "sess-suffix")?
+        assert plan.equal(pb.clone(), pf.clone()) && goal.equal(gb.clone(), gf.clone())
+        // Offsets recorded for another session are never trusted.
+        let (po, go, _eo): (plan.PlanState, goal.GoalState, u64) = agent.derive_appended_state(path.clone(), "sess-suffix", plan.PlanState {}, goal.GoalState {}, e1, e1, "some-other-session")?
+        assert plan.equal(po.clone(), pf.clone()) && goal.equal(go.clone(), gf.clone())
+    }
 }
 
 test "dispatch_in_root confines read and bash workdir to the root" {

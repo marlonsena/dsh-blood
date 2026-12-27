@@ -60,13 +60,6 @@ pub fn session_query.resolve_root(session_root: str) -> str needs { std.sys.Env 
     }
 }
 
-/// Legacy default root (see [[session.default_root]]); kept as a
-/// wrapper for existing callers. Prefer [[resolve_root]] with the
-/// effective root from the app/loop layer.
-pub fn session_query.root_resolved() -> str needs { std.sys.Env } {
-    session_query.resolve_root("".clone())
-}
-
 priv fn session_query.is_session_file(name: str) -> bool {
     name == "session.v4.jsonl" || name == "session.v4.jsonl.zstd"
 }

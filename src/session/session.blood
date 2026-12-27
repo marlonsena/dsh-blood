@@ -961,16 +961,47 @@ pub struct session.LineCursor {
 
 /// Opens a cursor at byte `offset` (applied=false and start=0 when the
 /// offset is not a frame boundary, i.e. the file was torn or rotated).
+/// The frame-boundary check is the same header walk as
+/// is_frame_boundary, inlined over a view of `raw` so opening a suffix
+/// cursor neither clones the whole file nor decodes the skipped
+/// prefix: appended-turn derivation starts at its stored offset and
+/// only the suffix frames are ever inflated by next_line. The raw
+/// bytes move into the cursor (no clone).
 pub fn session.line_cursor_from_byte(path: str, offset: u64) -> (session.LineCursor, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let compressed: bool = path.ends_with(".zstd")
     let raw: Vec<u8> = std.sys.Fs.read(path.clone())?
     let applied: bool = if compressed {
-        session.is_frame_boundary(raw.clone(), offset)
+        if offset == 0u64 || offset == raw.len() {
+            true
+        } else if offset > raw.len() {
+            false
+        } else {
+            let pos: u64 = 0u64
+            let boundary: bool = false
+            while pos < offset {
+                let frame_len: u64 = 0u64
+                let scanned: bool = false
+                try {
+                    let scan: (std.compress.zstd.FrameHeaderInfo, u64) = std.compress.zstd.scan_frame(raw.view_of()[pos..raw.len()])?
+                    frame_len = scan.1
+                    scanned = true
+                } catch {
+                    e => scanned = false,
+                }
+                if !scanned || frame_len == 0u64 {
+                    boundary = false
+                    break
+                }
+                pos = pos + frame_len
+                boundary = pos == offset
+            }
+            boundary
+        }
     } else {
         offset <= raw.len()
     }
     let start: u64 = if applied { offset } else { 0u64 }
-    (session.LineCursor { raw: raw.clone(), compressed, pos: start }, applied)
+    (session.LineCursor { raw, compressed, pos: start }, applied)
 }
 
 pub fn session.LineCursor.next_line(mut c: session.LineCursor) -> (str, bool) {
@@ -996,7 +1027,7 @@ pub fn session.LineCursor.next_line(mut c: session.LineCursor) -> (str, bool) {
                 i = i + 1u64
             }
             let end: u64 = if found { i } else { c.raw.len() }
-            let chunk: Vec<u8> = session.slice_copy(c.raw.clone(), start, end)
+            let chunk: Vec<u8> = c.raw.view_of()[start..end].to_vec()
             c.pos = if found { i + 1u64 } else { c.raw.len() }
             return (std.text.from_utf8_lossy(chunk.view_of()), true)
         }

@@ -22,3 +22,6 @@ Thumbs.db
 
 # Benchmark raw runs (summaries belong in benchmarks/*.md)
 benchmarks/raw/
+
+# stray build output at repo root
+/app

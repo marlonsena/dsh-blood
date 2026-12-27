@@ -21,7 +21,6 @@
 namespace context
 
 pub const context.DEFAULT_COMPACT_THRESHOLD: u64 = 150000u64;
-pub const context.TOKEN_BUDGET_FALLBACK: u64 = 200000u64;
 pub const context.COMPACT_PROMPT_MAX: u64 = 24576u64;
 pub const context.COMPACT_ITEM_MAX: u64 = 2000u64;
 pub const context.COMPACT_DIGEST_MAX: u64 = 600u64;

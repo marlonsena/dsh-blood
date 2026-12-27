@@ -72,7 +72,6 @@ pub const acp.PROTOCOL_VERSION: u64 = 1u64;
 pub const acp.AGENT_NAME: str = "dsh-blood-acp";
 
 pub const acp.ERR_PARSE: i64 = -32700i64;
-pub const acp.ERR_INVALID_REQUEST: i64 = -32600i64;
 pub const acp.ERR_METHOD_NOT_FOUND: i64 = -32601i64;
 pub const acp.ERR_INVALID_PARAMS: i64 = -32602i64;
 pub const acp.ERR_INTERNAL: i64 = -32603i64;

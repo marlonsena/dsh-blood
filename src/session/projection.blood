@@ -387,12 +387,6 @@ pub fn session.fold_lines(lines: Vec<str>) -> session.DerivedHistory {
     h
 }
 
-/// Convenience: fold raw session file text (whole file content).
-/// Pure.
-pub fn session.fold_text(text: str) -> session.DerivedHistory {
-    session.fold_lines(text.lines())
-}
-
 /// Replay-visible entries only (system/user/assistant/tool_call/
 /// tool_result), in log order. Pure.
 pub fn session.replay_entries(h: session.DerivedHistory) -> Vec<session.Entry> {

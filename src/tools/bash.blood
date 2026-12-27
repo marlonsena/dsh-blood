@@ -46,8 +46,6 @@ namespace tools
 
 pub const tools.BASH_DEFAULT_TIMEOUT_MS: u64 = 120000u64;
 pub const tools.BASH_MAX_TIMEOUT_MS: u64 = 600000u64;
-pub const tools.BASH_STREAM_CAP_BYTES: u64 = 65536u64;
-
 /// Clamps a model-supplied timeout: 0 (absent/invalid) gets the default,
 /// anything past the max gets the max.
 pub fn tools.clamp_timeout_ms(timeout_ms: u64) -> u64 {

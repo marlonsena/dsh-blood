@@ -40,11 +40,11 @@ pub fn context.estimate_tokens(text: str) -> u64 {
 /// overhead (role markers, framing). Pure.
 pub fn context.estimate_messages_tokens(h: session.DerivedHistory) -> u64 {
     let total: u64 = 0u64
-    for e in h.entries.clone() {
-        total = total + context.estimate_tokens(e.text.clone())
-        total = total + context.estimate_tokens(e.arguments.clone())
-        total = total + context.estimate_tokens(e.reasoning.clone())
-        total = total + context.estimate_tokens(e.tool_name.clone())
+    for e in h.entries {
+        total = total + context.estimate_tokens(e.text)
+        total = total + context.estimate_tokens(e.arguments)
+        total = total + context.estimate_tokens(e.reasoning)
+        total = total + context.estimate_tokens(e.tool_name)
         total = total + 4u64
     }
     total
@@ -55,17 +55,17 @@ pub fn context.estimate_messages_tokens(h: session.DerivedHistory) -> u64 {
 /// per-message overhead. Pure.
 pub fn context.estimate_wire_messages(messages: Vec<wire.WireMessage>) -> u64 {
     let total: u64 = 0u64
-    for m in messages.clone() {
-        total = total + context.estimate_tokens(m.content.clone())
-        total = total + context.estimate_tokens(m.tool_call_id.clone())
-        match m.reasoning.clone() {
-            .Some(r) => total = total + context.estimate_tokens(r.clone()),
+    for m in messages {
+        total = total + context.estimate_tokens(m.content)
+        total = total + context.estimate_tokens(m.tool_call_id)
+        match m.reasoning {
+            .Some(r) => total = total + context.estimate_tokens(r),
             .None => (),
         }
-        for c in m.tool_calls.clone() {
-            total = total + context.estimate_tokens(c.arguments.clone())
-            total = total + context.estimate_tokens(c.name.clone())
-            total = total + context.estimate_tokens(c.id.clone())
+        for c in m.tool_calls {
+            total = total + context.estimate_tokens(c.arguments)
+            total = total + context.estimate_tokens(c.name)
+            total = total + context.estimate_tokens(c.id)
         }
         total = total + 4u64
     }
@@ -91,8 +91,8 @@ priv fn context.byte_prefix(text: str, n: u64) -> str {
 /// logged originals are untouched (this only rewrites the in-memory
 /// replay list about to be sent). Terminates even when the budget is
 /// unreachable: once every tool message is truncated, return as-is.
-pub fn context.apply_token_budget(messages: Vec<wire.WireMessage>, budget_tokens: u64) -> Vec<wire.WireMessage> {
-    let out: Vec<wire.WireMessage> = messages.clone()
+pub fn context.apply_token_budget(move messages: Vec<wire.WireMessage>, budget_tokens: u64) -> Vec<wire.WireMessage> {
+    let out: Vec<wire.WireMessage> = messages
     let guard: u64 = 0u64
     loop {
         if guard > 10000u64 {
@@ -150,7 +150,7 @@ pub fn context.apply_token_budget(messages: Vec<wire.WireMessage>, budget_tokens
                 rebuilt.push(out.get_cloned(i) ?? wire.WireMessage {})
             }
         }
-        out = rebuilt.clone()
+        out = rebuilt
     }
     out
 }
