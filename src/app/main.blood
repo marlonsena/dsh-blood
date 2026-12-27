@@ -1,6 +1,19 @@
 /// dsh-blood CLI: --version, doctor, print one-shot mode, acp subprocess
-/// mode. The API key comes from the DEEPSEEK_API_KEY environment variable
-/// only, never from argv.
+/// mode. Configuration precedence (phase 0 wiring):
+///   explicit env (DSH_BLOOD_MODEL, DEEPSEEK_BASE_URL,
+///   DSH_BLOOD_SESSION_ROOT, DSH_BLOOD_SESSION_COMPRESSION)
+///   > settings file (project .dsh-blood/settings.json > user
+///   $HOME/.dsh-blood/settings.json, merged by settings.load;
+///   DSH_BLOOD_PRESET overlays a named preset on top of the files)
+///   > pure defaults in settings.Settings.
+/// The API key is resolved by settings.resolve_credential for the
+/// credential named in settings.credential (default/"": the
+/// DEEPSEEK_API_KEY fallback chain in credentials.blood: process
+/// env, then <cwd>/.dsh-blood/.env, then <cwd>/.env). It comes
+/// never from argv and is never printed. The session writer still
+/// keys session compression off DSH_BLOOD_SESSION_COMPRESSION inside
+/// session.open (agent.blood untouched); app.effective_compression
+/// resolves env > settings for reporting.
 namespace app
 
 pub const app.VERSION: str = "0.1.0";
@@ -39,22 +52,129 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     }
 }
 
+/// Raw env value, "" when unset. Empty env values never win over
+/// settings (same rule the pre-settings env-only code applied).
+priv fn env_value(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+}
+
+/// Pure precedence core: a non-empty explicit env value wins over
+/// the settings value (which already carries the defaults).
+pub fn app.pick_env(env_value: str, settings_value: str) -> str {
+    if env_value.len() > 0u64 { env_value.clone() } else { settings_value.clone() }
+}
+
+/// Effective model: DSH_BLOOD_MODEL > settings.model > default.
+pub fn app.effective_model(s: settings.Settings) -> str needs { std.sys.Env } {
+    app.pick_env(app.env_value("DSH_BLOOD_MODEL"), s.model.clone())
+}
+
+/// Effective base URL: DEEPSEEK_BASE_URL > settings.base_url > default.
+pub fn app.effective_base_url(s: settings.Settings) -> str needs { std.sys.Env } {
+    app.pick_env(app.env_value("DEEPSEEK_BASE_URL"), s.base_url.clone())
+}
+
+/// Effective session root: DSH_BLOOD_SESSION_ROOT > settings
+/// session_root > session.default_root() (HOME-based).
+pub fn app.effective_session_root(s: settings.Settings) -> str needs { std.sys.Env } {
+    let env_root: str = app.env_value("DSH_BLOOD_SESSION_ROOT")
+    if env_root.len() > 0u64 {
+        return env_root
+    }
+    if s.session_root.len() > 0u64 {
+        return s.session_root.clone()
+    }
+    session.default_root()
+}
+
+/// Effective session compression (reporting; the session writer
+/// reads DSH_BLOOD_SESSION_COMPRESSION itself): env > settings >
+/// default "zstd", normalized through session.mode_from_str.
+pub fn app.effective_compression(s: settings.Settings) -> str needs { std.sys.Env } {
+    let env_comp: str = app.env_value("DSH_BLOOD_SESSION_COMPRESSION")
+    if env_comp.len() > 0u64 {
+        return session.mode_from_str(env_comp)
+    }
+    session.mode_from_str(s.compression.clone())
+}
+
+/// Credential NAME for display/resolution: settings.credential, or
+/// "default" when unset (the DEEPSEEK_API_KEY fallback chain).
+pub fn app.credential_name(s: settings.Settings) -> str {
+    if s.credential.len() > 0u64 { s.credential.clone() } else { "default".clone() }
+}
+
+/// Loads layered settings for `cwd` and applies the preset named
+/// by DSH_BLOOD_PRESET when set. Unknown presets fail loud via
+/// settings.SettingsError.UnknownPreset (lists available names);
+/// explicit env overrides still win over the preset afterwards.
+pub fn app.load_settings(cwd: str) -> settings.Settings needs { std.sys.Fs, std.sys.Env } fails { settings.SettingsError } {
+    let s: settings.Settings = settings.load(cwd.clone())?
+    let preset: str = app.env_value("DSH_BLOOD_PRESET")
+    if preset.len() > 0u64 {
+        return settings.with_preset(s.clone(), preset.clone())?
+    }
+    s
+}
+
+/// load_settings as data: (settings, "") on success, (defaults,
+/// message) on failure. The message is secret-free (settings
+/// errors name files/fields/preset names only).
+pub fn app.load_settings_or_error(cwd: str) -> (settings.Settings, str) needs { std.sys.Fs, std.sys.Env } {
+    let s: settings.Settings = settings.default()
+    let err: str = ""
+    try {
+        s = app.load_settings(cwd.clone())?
+    } catch {
+        e => err = e.message(),
+    }
+    (s, err)
+}
+
+/// Resolves the API key for the settings credential once:
+/// (key, "") on success, ("", message) on failure. Messages come
+/// from credentials.blood and never contain a secret value.
+pub fn app.resolve_key_or_error(s: settings.Settings, cwd: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let key: str = ""
+    let err: str = ""
+    try {
+        key = settings.resolve_credential(app.credential_name(s.clone()), s.clone(), cwd.clone(), cwd.clone())?
+    } catch {
+        e => err = e.message(),
+    }
+    (key, err)
+}
+
 priv fn doctor() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let curl_ok: bool = match try std.sys.Fs.exists(app.CURL_PATH) {
         .Ok(b) => b,
         .Err(_) => false,
     }
-    let key_state: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
-        .Some(s) => if s.len() > 0u64 { "set (hidden)" } else { "not set" },
-        .None => "not set",
+    let cwd: str = app.env_or("PWD", "")
+    let (s, load_err): (settings.Settings, str) = app.load_settings_or_error(cwd.clone())
+    if load_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("error: ${load_err}")
+        return 1u8
     }
+    // Presence only: resolution is attempted (env/.env chain) but
+    // the value is never printed; a missing key is reported, not
+    // fatal (doctor exit stays curl-based, as before).
+    let (_key, cred_err): (str, str) = app.resolve_key_or_error(s.clone(), cwd.clone())
+    let present: bool = cred_err.len() == 0u64
     let out: str = "${app.version_string()}\n"
     out.push("curl: ${app.CURL_PATH} (${if curl_ok { "found" } else { "MISSING" }})\n")
-    out.push("DEEPSEEK_API_KEY: ${key_state}\n")
-    out.push("DEEPSEEK_BASE_URL: ${app.env_or("DEEPSEEK_BASE_URL", app.DEFAULT_BASE_URL)}\n")
-    out.push("model: ${app.env_or("DSH_BLOOD_MODEL", app.DEFAULT_MODEL)}\n")
-    out.push("session root: ${session.default_root()}\n")
-    out.push("session compression: ${session.compression_mode()} (env DSH_BLOOD_SESSION_COMPRESSION, default zstd)\n")
+    out.push("settings: ${settings.summary(s.clone())}\n")
+    out.push("credential: ${app.credential_name(s.clone())} (present: ${if present { "true" } else { "false" }})\n")
+    if cred_err.len() > 0u64 {
+        out.push("credential error: ${cred_err}\n")
+    }
+    out.push("DEEPSEEK_BASE_URL: ${app.effective_base_url(s.clone())}\n")
+    out.push("model: ${app.effective_model(s.clone())}\n")
+    out.push("session root: ${app.effective_session_root(s.clone())}\n")
+    out.push("session compression: ${app.effective_compression(s.clone())} (env DSH_BLOOD_SESSION_COMPRESSION > settings, default zstd)\n")
     if !app.write_stdout(out) {
         return 1u8
     }
@@ -108,18 +228,25 @@ priv fn print_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.s
         std.sys.Stdio.eprintln("error: print needs a prompt argument")
         return 2u8
     }
-    let api_key: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
-        .Some(s) => s,
-        .None => "",
-    }
-    if api_key.len() == 0u64 {
-        std.sys.Stdio.eprintln("error: DEEPSEEK_API_KEY is not set in the environment; export it before running print")
+    let cwd: str = app.env_or("PWD", "")
+    let (s, load_err): (settings.Settings, str) = app.load_settings_or_error(cwd.clone())
+    if load_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("error: ${load_err}")
         return 1u8
     }
-    let base_url: str = app.env_or("DEEPSEEK_BASE_URL", app.DEFAULT_BASE_URL)
-    let model: str = app.env_or("DSH_BLOOD_MODEL", app.DEFAULT_MODEL)
-    let cwd: str = app.env_or("PWD", "")
-    let root: str = session.default_root()
+    let (api_key, cred_err): (str, str) = app.resolve_key_or_error(s.clone(), cwd.clone())
+    if cred_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("error: ${cred_err}")
+        return 1u8
+    }
+    let base_url: str = app.effective_base_url(s.clone())
+    let model: str = app.effective_model(s.clone())
+    // Compression resolves env > settings > default here; the
+    // session writer inside agent.run_once keys off the env var
+    // itself (see header), so the resolved value is not passed on.
+    let compression: str = app.effective_compression(s.clone())
+    let _ = compression.clone()
+    let root: str = app.effective_session_root(s.clone())
     let session_id: str = "s-"
     session_id.push_u64(std.sys.Process.pid().to_u64())
     session_id.push("-")
@@ -194,4 +321,18 @@ test "version and usage strings are stable" {
     assert app.usage_string().contains("print <prompt>")
     // Phase-4 CTO decision: CLI print runs the named permissive policy.
     assert app.PRINT_POLICY_MODE == "allow_all"
+}
+
+test "env precedence: pick_env prefers non-empty env, credential_name defaults" {
+    assert app.pick_env("env-model", "settings-model") == "env-model"
+    assert app.pick_env("", "settings-model") == "settings-model"
+    assert app.pick_env("", "") == ""
+    let s: settings.Settings = settings.default()
+    assert app.credential_name(s.clone()) == "default"
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"credential\":\"ci\",\"model\":\"settings-model\",\"base_url\":\"https://settings.example\",\"session_root\":\"/tmp/settings-root\",\"compression\":\"none\"}", "f.json")?, "project")
+    assert app.credential_name(s.clone()) == "ci"
+    assert app.pick_env("env-model", s.model.clone()) == "env-model"
+    assert s.base_url == "https://settings.example"
+    assert s.session_root == "/tmp/settings-root"
+    assert s.compression == "none"
 }

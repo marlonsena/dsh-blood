@@ -84,6 +84,12 @@ pub struct acp.Server {
     pub sessions: Vec<acp.SessionRec>,
     pub counter: u64,
     pub api_key: str,
+    /// Credential resolution error message from server start (""
+    /// when the key resolved or the server was built directly).
+    /// When non-empty the server still starts; prompts fail with
+    /// ERR_INTERNAL carrying this typed message, like the historic
+    /// missing-DEEPSEEK_API_KEY path.
+    pub credential_error: str,
     pub base_url: str,
     pub model: str,
     pub root: str,
@@ -95,6 +101,7 @@ pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp
         sessions: Vec.new(),
         counter: 0u64,
         api_key: api_key.clone(),
+        credential_error: "".clone(),
         base_url: base_url.clone(),
         model: model.clone(),
         root: root.clone(),
@@ -692,7 +699,8 @@ priv fn run_prompt(
     pol.session_id = rec.session_id.clone()
     pol.cancelled = false
     if s.api_key.len() == 0u64 {
-        out.push(acp.error_line(id_token, acp.ERR_INTERNAL, "DEEPSEEK_API_KEY is not set"))
+        let msg: str = if s.credential_error.len() > 0u64 { s.credential_error.clone() } else { "DEEPSEEK_API_KEY is not set".clone() }
+        out.push(acp.error_line(id_token, acp.ERR_INTERNAL, msg))
         return (out, pol)
     }
     let prompt: str = acp.prompt_text(params.clone())
@@ -1049,19 +1057,28 @@ priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
 /// the prompt) are seen in order. EOF (the driver's dispose tier 1)
 /// exits cleanly with 0; SIGTERM default disposition terminates.
 pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let api_key: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
-        .Some(s) => s,
-        .None => "",
+    // Phase 0 wiring: settings for the process cwd ($PWD, the
+    // codebase's cwd proxy), preset via DSH_BLOOD_PRESET, then
+    // explicit env > settings > defaults (app.effective_*). A
+    // malformed settings file or unknown preset fails loud before
+    // the loop; a missing credential does NOT: the server starts,
+    // initialize/session-new answer normally, and prompts fail
+    // with ERR_INTERNAL carrying the typed credential error.
+    let cwd: str = match std.sys.Env.var("PWD") {
+        .Some(p) => p,
+        .None => "".clone(),
     }
-    let base_url: str = match std.sys.Env.var("DEEPSEEK_BASE_URL") {
-        .Some(s) => if s.len() > 0u64 { s } else { app.DEFAULT_BASE_URL.clone() },
-        .None => app.DEFAULT_BASE_URL.clone(),
+    let (s, load_err): (settings.Settings, str) = app.load_settings_or_error(cwd.clone())
+    if load_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("dsh-blood acp: ${load_err}")
+        return 1u8
     }
-    let model: str = match std.sys.Env.var("DSH_BLOOD_MODEL") {
-        .Some(s) => if s.len() > 0u64 { s } else { app.DEFAULT_MODEL.clone() },
-        .None => app.DEFAULT_MODEL.clone(),
-    }
-    let srv: acp.Server = acp.new_server(api_key, base_url, model, session.default_root())
+    let (api_key, cred_err): (str, str) = app.resolve_key_or_error(s.clone(), cwd.clone())
+    let base_url: str = app.effective_base_url(s.clone())
+    let model: str = app.effective_model(s.clone())
+    let root: str = app.effective_session_root(s.clone())
+    let srv: acp.Server = acp.new_server(api_key, base_url, model, root)
+    srv.credential_error = cred_err.clone()
     loop {
         let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(srv.policy.stdin_buf.clone())
         if lines.len() == 0u64 {
@@ -1261,6 +1278,30 @@ test "prompt dispatch validates session and API key without network" {
         assert no_key.len() == 1u64
         assert (no_key.get_cloned(0u64) ?? "").contains("\"code\":-32603")
         assert (no_key.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY is not set")
+    }
+}
+
+test "missing credential at start: initialize ok, prompt fails -32603 with typed error" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "settings-model", "/tmp/acp-test-root")
+        srv.credential_error = "credentials: credential 'default' resolves to env var DEEPSEEK_API_KEY, which is not set (checked process env, project .env, cwd .env)"
+        let init: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}")
+        assert init.len() == 1u64
+        assert (init.get_cloned(0u64) ?? "").contains("\"protocolVersion\":1")
+        // Default model in session/new comes from the server model
+        // (settings/env-resolved at run_loop start).
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let created_line: str = created.get_cloned(0u64) ?? ""
+        assert created_line.contains("settings-model")
+        let sid: str = acp.result_session_id(created_line.clone())
+        assert sid.len() > 0u64
+        let prompted: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        assert prompted.len() == 1u64
+        assert (prompted.get_cloned(0u64) ?? "").contains("\"code\":-32603")
+        assert (prompted.get_cloned(0u64) ?? "").contains("resolves to env var DEEPSEEK_API_KEY")
+        // set_config_option model still works without a key.
+        let set_ok: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"model\",\"value\":\"other-model\"}}")
+        assert (set_ok.get_cloned(0u64) ?? "").contains("other-model")
     }
 }
 

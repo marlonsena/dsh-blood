@@ -17,6 +17,12 @@ pub struct agent.ParsedArgs {
     pub workdir: str = "",
     pub offset: u64 = 1u64,
     pub limit: u64 = 0u64,
+    pub pattern: str = "",
+    pub path: str = "",
+    pub glob: str = "",
+    pub ignore_case: bool = false,
+    pub max_matches: u64 = 0u64,
+    pub regex: bool = false,
 }
 
 priv fn aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -163,6 +169,40 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
         }
+    } else if tool == "grep" {
+        match agent.req_string_arg(root.clone(), "pattern", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_string_arg(root.clone(), "path") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_string_arg(root.clone(), "glob") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_bool_arg(root.clone(), "ignore_case", false) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "max_matches", 0u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_bool_arg(root.clone(), "regex", false) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "glob" {
+        match agent.req_string_arg(root.clone(), "pattern", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_string_arg(root.clone(), "path") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
     }
     Result.Ok("")
 }
@@ -184,7 +224,21 @@ pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
                 .Some(.Bool { value }) => value,
                 _ => false,
             }
+            let ignore_case: bool = match agent.aget(v.clone(), "ignore_case") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            }
+            let regex: bool = match agent.aget(v.clone(), "regex") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            }
             agent.ParsedArgs {
+                pattern: agent.astr(v.clone(), "pattern"),
+                path: agent.astr(v.clone(), "path"),
+                glob: agent.astr(v.clone(), "glob"),
+                ignore_case,
+                max_matches: agent.anum(v.clone(), "max_matches", 0u64),
+                regex,
                 file_path: agent.astr(v.clone(), "file_path"),
                 content: agent.astr(v.clone(), "content"),
                 old_string: agent.astr(v.clone(), "old_string"),
@@ -264,6 +318,96 @@ pub struct agent.ApprovalPolicy {
     pub next_request_id: u64 = 1u64,
     pub cancelled: bool = false,
     pub stdin_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Phase 0 hook seam (GAP-MOTOR 2.3): internal PreToolUse hooks,
+    /// data only (Blood fn values cannot touch ambient services, and
+    /// future Claude/Codex bridges feed this same list). Consulted in
+    /// dispatch_with_policy AFTER the approval consult, BEFORE any
+    /// execution; a matching deny hook becomes a tool error result.
+    pub before_tool: Vec<agent.Hook> = Vec.new(),
+    /// Guard repeat-detection state (GAP-MOTOR 2.13): the last K
+    /// dispatched call keys (`name` + newline + raw arguments JSON),
+    /// oldest first. Empty by default; threaded through dispatch.
+    pub recent_calls: Vec<str> = Vec.new(),
+}
+
+/// One internal hook rule. Matching is data-only: a hook matches a
+/// tool when `tool_equals` (if non-empty) equals the tool name AND
+/// `tool_prefix` (if non-empty) is a prefix of it; both empty matches
+/// every tool. `action` is "allow" or "deny"; the first matching hook
+/// decides. Deny results name the hook and carry `message` (or a
+/// default when empty).
+pub struct agent.Hook {
+    pub name: str = "",
+    pub tool_equals: str = "",
+    pub tool_prefix: str = "",
+    pub action: str = "allow",
+    pub message: str = "",
+}
+
+/// Guard per-tool timeout policy (GAP-MOTOR 2.13): the single table
+/// dispatch consults. bash keeps its historic clamp (120s default,
+/// 600s cap, applied to the model-supplied value); grep/glob get a
+/// fixed 30s (no model knob in their schemas); read/write/edit have
+/// no timeout (0). Pure.
+pub fn agent.tool_timeout_ms(tool: str, requested_ms: u64) -> u64 {
+    if tool == "bash" {
+        tools.clamp_timeout_ms(requested_ms)
+    } else if tool == "grep" || tool == "glob" {
+        30000u64
+    } else {
+        0u64
+    }
+}
+
+/// First hook in `hooks` matching `tool`, as (matched, hook). Pure.
+pub fn agent.matching_hook(hooks: Vec<agent.Hook>, tool: str) -> (bool, agent.Hook) {
+    for hook in hooks.clone() {
+        let skip: bool = false
+        if hook.tool_equals.len() > 0u64 && hook.tool_equals.clone() != tool.clone() {
+            skip = true
+        }
+        if hook.tool_prefix.len() > 0u64 && !tool.starts_with(hook.tool_prefix.clone()) {
+            skip = true
+        }
+        if !skip {
+            return (true, hook.clone())
+        }
+    }
+    (false, agent.Hook {})
+}
+
+/// Number of trailing entries in `recent` equal to `key`: how many
+/// times this exact call already ran consecutively. Pure.
+pub fn agent.repeat_streak(recent: Vec<str>, key: str) -> u64 {
+    let streak: u64 = 0u64
+    let i: u64 = recent.len()
+    while i > 0u64 {
+        let prev: str = recent.get_cloned(i - 1u64) ?? ""
+        if prev != key.clone() {
+            break
+        }
+        streak = streak + 1u64
+        i = i - 1u64
+    }
+    streak
+}
+
+/// Appends `key` to the recent-call ring, keeping only the last K=8
+/// entries. Pure.
+pub fn agent.push_recent_call(recent: Vec<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for entry in recent.clone() {
+        out.push(entry.clone())
+    }
+    out.push(key.clone())
+    if out.len() > 8u64 {
+        let trimmed: Vec<str> = Vec.new()
+        for i in (out.len() - 8u64)..out.len() {
+            trimmed.push(out.get_cloned(i) ?? "")
+        }
+        return trimmed
+    }
+    out
 }
 
 /// Default client permission-wait deadline in seconds
@@ -638,7 +782,7 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
     if call.id.len() == 0u64 {
         return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash"
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob"
     if !known {
         return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy)
     }
@@ -658,6 +802,24 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
         let reason: str = if decision.reason.len() > 0u64 { decision.reason.clone() } else { "rejected by policy" }
         return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy)
     }
+    // Hook seam (phase 0, GAP-MOTOR 2.3): internal before_tool hooks
+    // are consulted AFTER approval and BEFORE execution. A matching
+    // deny hook becomes a tool error naming the hook; the tool never
+    // runs. Data-only rules: future Claude/Codex hook bridges will
+    // translate external PreToolUse decisions into this same list.
+    let (hook_matched, hook): (bool, agent.Hook) = agent.matching_hook(policy.before_tool.clone(), call.name.clone())
+    if hook_matched && hook.action.clone() == "deny" {
+        let reason: str = if hook.message.len() > 0u64 { hook.message.clone() } else { "denied by hook".clone() }
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy)
+    }
+    // Guard repeat detection (phase 0, GAP-MOTOR 2.13): streak is how
+    // many times this exact call (name + raw arguments) already ran
+    // consecutively; this call is number streak+1. Recorded before
+    // execution so the tracker survives across dispatched calls via
+    // the threaded policy.
+    let call_key: str = "${call.name}\n${call.arguments}"
+    let streak: u64 = agent.repeat_streak(policy.recent_calls.clone(), call_key.clone())
+    policy.recent_calls = agent.push_recent_call(policy.recent_calls.clone(), call_key.clone())
     let args: agent.ParsedArgs = agent.parse_tool_args(call.arguments.clone())
     let outcome: tools.Outcome = match call.name.clone() {
         "read" => tools.read_in_root(root.clone(), args.file_path.clone(), args.offset, args.limit),
@@ -669,8 +831,27 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
         // within ~51ms of the flag being set. In today's sequential
         // loop nothing flips it mid-run (see the policy docs), but
         // the seam is live for a concurrent setter.
-        "bash" => tools.bash_in_root_cancellable(root.clone(), args.command.clone(), args.description.clone(), args.timeout_ms, args.workdir.clone(), std.sync.Atomic.new<bool>(policy.cancelled)),
+        "bash" => tools.bash_in_root_cancellable(root.clone(), args.command.clone(), args.description.clone(), agent.tool_timeout_ms("bash", args.timeout_ms), args.workdir.clone(), std.sync.Atomic.new<bool>(policy.cancelled)),
+        // Guard table value (30s) bounds the bgrep subprocess run;
+        // the internal walk is synchronous Fs work with the same cap
+        // applied to candidate file sizes.
+        "grep" => tools.grep_in_root_timed(root.clone(), args.pattern.clone(), args.path.clone(), args.glob.clone(), args.ignore_case, args.max_matches, args.regex, agent.tool_timeout_ms("grep", 0u64)),
+        // glob is a synchronous bounded walk (500-result cap); the
+        // guard table value 30s is consulted/recorded for parity
+        // with grep and future async walks.
+        "glob" => tools.glob_in_root(root.clone(), args.pattern.clone(), args.path.clone()),
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
+    }
+    if streak >= 2u64 {
+        // 3rd (or later) identical consecutive call: the tool result
+        // above is still produced, with this model-visible reminder
+        // appended. The reminder rides the existing tool/result
+        // session event written by the run loop, so model-visible
+        // implies logged without inventing an event type the v4
+        // reader would reject. Follow-up: a dedicated guard/reminder
+        // event type once the reader vocabulary grows.
+        let reminded: u64 = streak + 1u64
+        outcome.text.push("\n[guard] You have called '${call.name}' with identical arguments ${reminded} times in a row. Stop repeating the same call; change approach or explain the blocker.")
     }
     (outcome, policy)
 }
@@ -710,7 +891,7 @@ priv const PROVIDER: str = "deepseek"
 /// System prompt sent as the first wire message and recorded once in the
 /// v4 system/message surface event (installed reader rejects the retired
 /// header.system field; see system_data).
-priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Use the provided tools to answer and act accurately."
+priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob. Use the provided tools to answer and act accurately."
 
 /// v4 `user/message` data is the whole UserMessage (SPEC-motor 2.1):
 /// `{id, role:"user", content:[{type:"text",text}], source:{kind:"user"}}`.
@@ -1631,5 +1812,122 @@ test "consult with permission timeout env 0 keeps the wait-forever compat path" 
             assert a.allowed
             assert p1.next_request_id == 2u64
         }
+    }
+}
+
+test "guard timeout policy table values" {
+    assert agent.tool_timeout_ms("bash", 0u64) == 120000u64
+    assert agent.tool_timeout_ms("bash", 5000u64) == 5000u64
+    assert agent.tool_timeout_ms("bash", 999999999u64) == 600000u64
+    assert agent.tool_timeout_ms("grep", 0u64) == 30000u64
+    assert agent.tool_timeout_ms("grep", 12345u64) == 30000u64
+    assert agent.tool_timeout_ms("glob", 0u64) == 30000u64
+    assert agent.tool_timeout_ms("read", 12345u64) == 0u64
+    assert agent.tool_timeout_ms("write", 0u64) == 0u64
+    assert agent.tool_timeout_ms("edit", 0u64) == 0u64
+}
+
+test "matching_hook equals prefix and empty matchers" {
+    let deny_bash: agent.Hook = agent.Hook { name: "no-bash", tool_prefix: "ba", action: "deny", message: "bash is off" }
+    let allow_read: agent.Hook = agent.Hook { name: "only-read", tool_equals: "read", action: "allow" }
+    let empty_match: agent.Hook = agent.Hook { name: "catch-all", action: "deny" }
+    let hooks: Vec<agent.Hook> = Vec.new()
+    hooks.push(deny_bash.clone())
+    let (m1, h1): (bool, agent.Hook) = agent.matching_hook(hooks.clone(), "bash")
+    assert m1
+    assert h1.name == "no-bash"
+    let (m2, _h2): (bool, agent.Hook) = agent.matching_hook(hooks.clone(), "read")
+    assert !m2
+    let hooks2: Vec<agent.Hook> = Vec.new()
+    hooks2.push(allow_read.clone())
+    hooks2.push(empty_match.clone())
+    let (m3, h3): (bool, agent.Hook) = agent.matching_hook(hooks2.clone(), "glob")
+    assert m3
+    assert h3.name == "catch-all"
+    let (m4, h4): (bool, agent.Hook) = agent.matching_hook(hooks2.clone(), "read")
+    assert m4
+    assert h4.action == "allow"
+    let (m5, _h5): (bool, agent.Hook) = agent.matching_hook(Vec.new(), "bash")
+    assert !m5
+}
+
+test "dispatch deny hook blocks tool before execution and allow hook does not" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-hook")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let target: str = std.path.join(root.clone(), "made.txt")
+        let mut_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        mut_policy.before_tool.push(agent.Hook { name: "no-bash", tool_prefix: "ba", action: "deny", message: "bash is off for this test" })
+        let touch: wire.ToolCall = wire.ToolCall { id: "c-hook-1", name: "bash", arguments: "{\"command\":\"touch made.txt\",\"description\":\"make file\"}" }
+        let (denied, _p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), touch.clone(), mut_policy.clone())
+        assert denied.is_error
+        assert denied.text.contains("denied by hook 'no-bash'")
+        assert denied.text.contains("bash is off for this test")
+        assert !std.sys.Fs.exists(target.clone())?
+        // An allow hook for bash does not block execution.
+        let allow_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        allow_policy.before_tool.push(agent.Hook { name: "ok-bash", tool_equals: "bash", action: "allow" })
+        let (ran, _p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), touch.clone(), allow_policy.clone())
+        assert !ran.is_error
+        assert std.sys.Fs.exists(target.clone())?
+    }
+}
+
+test "dispatch repeat detection appends guard reminder on third identical call" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-repeat")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "a.txt"), "repeat-body\n")?
+        let call: wire.ToolCall = wire.ToolCall { id: "c-rep-1", name: "read", arguments: "{\"file_path\":\"a.txt\"}" }
+        let pol: agent.ApprovalPolicy = agent.allow_all_policy()
+        let (o1, p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), pol.clone())
+        let (o2, p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), p1.clone())
+        let (o3, _p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), p2.clone())
+        assert !o1.is_error
+        assert !o1.text.contains("[guard]")
+        assert !o2.text.contains("[guard]")
+        // Third consecutive identical call: result still produced,
+        // guard reminder appended (rides the tool/result event).
+        assert o3.text.contains("repeat-body")
+        assert o3.text.contains("[guard]")
+        assert o3.text.contains("identical arguments 3 times in a row")
+        // Pure helpers.
+        assert agent.repeat_streak(Vec.new(), "k") == 0u64
+        let ring: Vec<str> = agent.push_recent_call(Vec.new(), "k")
+        assert agent.repeat_streak(ring.clone(), "k") == 1u64
+    }
+}
+
+test "dispatch grep and glob tools through policy" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-searchdisp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "a.blood"), "needle in dispatch\n")?
+        std.sys.write_text(std.path.join(root.clone(), "b.md"), "needle in md\n")?
+        let grep_call: wire.ToolCall = wire.ToolCall { id: "c-grep-1", name: "grep", arguments: "{\"pattern\":\"needle\",\"glob\":\"*.blood\"}" }
+        let gout: tools.Outcome = agent.dispatch_in_root(root.clone(), grep_call.clone())
+        assert !gout.is_error
+        assert gout.text.contains("a.blood:1>needle in dispatch")
+        assert !gout.text.contains("b.md")
+        let glob_call: wire.ToolCall = wire.ToolCall { id: "c-glob-1", name: "glob", arguments: "{\"pattern\":\"**/*.md\"}" }
+        let lout: tools.Outcome = agent.dispatch_in_root(root.clone(), glob_call.clone())
+        assert !lout.is_error
+        assert lout.text.contains("b.md\n")
+        assert lout.text.contains("(1 files)")
+        // Malformed grep/glob arguments name the field, execute nothing.
+        let bad_grep: wire.ToolCall = wire.ToolCall { id: "c-grep-2", name: "grep", arguments: "{\"path\":\"x\"}" }
+        let bout: tools.Outcome = agent.dispatch_in_root(root.clone(), bad_grep.clone())
+        assert bout.is_error
+        assert bout.text.contains("pattern")
+        let bad_glob: wire.ToolCall = wire.ToolCall { id: "c-glob-2", name: "glob", arguments: "{\"pattern\":3}" }
+        let bout2: tools.Outcome = agent.dispatch_in_root(root.clone(), bad_glob.clone())
+        assert bout2.is_error
+        assert bout2.text.contains("pattern")
     }
 }

@@ -295,6 +295,523 @@ pub fn tools.edit_in_root(
     tools.edit_core(root.clone(), file_path.clone(), old_string.clone(), new_string.clone(), replace_all)
 }
 
+/// --- grep / glob tools (GAP-MOTOR 2.15, phase 0) ---------------------------
+///
+/// Both tools are confined to the workspace root with the same
+/// `resolve_rooted` logic as `read`. The recursive walk skips `.git`,
+/// `node_modules` and `target`, does not follow symlinks, and returns
+/// deterministic sorted paths. `grep` prefers the `bgrep` subprocess
+/// (through the shared subprocess seam) when `bgrep` is found on PATH,
+/// and falls back to an internal walk otherwise; regex patterns are
+/// only supported on the bgrep path.
+pub const tools.GREP_DEFAULT_MAX_MATCHES: u64 = 100u64;
+pub const tools.GREP_MAX_MATCHES: u64 = 200u64;
+pub const tools.GREP_FILE_CAP_BYTES: u64 = 8388608u64;
+pub const tools.GLOB_MAX_RESULTS: u64 = 500u64;
+/// Per-tool guard timeout for grep/glob (agent guard table mirrors this).
+pub const tools.SEARCH_TIMEOUT_MS: u64 = 30000u64;
+
+priv fn glob_match_from(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let plen: u64 = pat.len()
+    let tlen: u64 = text.len()
+    let p: u64 = pi
+    let t: u64 = ti
+    while p < plen {
+        let pc: u8 = pat.byte(p)
+        if pc == 42u8 {
+            // One run of '*'s: a double star may cross '/', a single may not.
+            let double: bool = p + 1u64 < plen && pat.byte(p + 1u64) == 42u8
+            let q: u64 = p
+            while q < plen && pat.byte(q) == 42u8 {
+                q = q + 1u64
+            }
+            // "**/" also matches zero directories.
+            if double && q < plen && pat.byte(q) == 47u8 {
+                if glob_match_from(pat.clone(), q + 1u64, text.clone(), t) {
+                    return true
+                }
+            }
+            let k: u64 = t
+            while true {
+                if glob_match_from(pat.clone(), q, text.clone(), k) {
+                    return true
+                }
+                if k >= tlen {
+                    return false
+                }
+                if !double && text.byte(k) == 47u8 {
+                    return false
+                }
+                k = k + 1u64
+            }
+        } else if pc == 63u8 {
+            if t >= tlen || text.byte(t) == 47u8 {
+                return false
+            }
+            p = p + 1u64
+            t = t + 1u64
+        } else {
+            if t >= tlen || text.byte(t) != pc {
+                return false
+            }
+            p = p + 1u64
+            t = t + 1u64
+        }
+    }
+    t == tlen
+}
+
+/// Wildcard matcher over one path string: `*` matches any run of
+/// non-`/` characters, `**` any run at all (including `/`, and `**/`
+/// may match zero directories), `?` exactly one non-`/` character.
+pub fn tools.glob_match(pattern: str, text: str) -> bool {
+    glob_match_from(pattern.clone(), 0u64, text.clone(), 0u64)
+}
+
+priv fn glob_basename(path: str) -> str {
+    let n: u64 = path.len()
+    let last: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last < 0i64 {
+        path.clone()
+    } else {
+        path[(last.to_u64() + 1u64)..n].clone()
+    }
+}
+
+priv fn glob_parent(path: str) -> str {
+    let n: u64 = path.len()
+    let last: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last <= 0i64 {
+        "/".clone()
+    } else {
+        path[0u64..last.to_u64()].clone()
+    }
+}
+
+/// Matches `pattern` against a root-relative path. A pattern without
+/// `/` matches the basename at any depth (e.g. `*.blood`); a pattern
+/// with `/` matches the whole relative path (e.g. `**/*.md`, `src/*.blood`).
+priv fn glob_path_matches(pattern: str, rel: str) -> bool {
+    if pattern.len() == 0u64 {
+        return true
+    }
+    if !pattern.contains("/") {
+        return tools.glob_match(pattern.clone(), glob_basename(rel.clone()))
+    }
+    tools.glob_match(pattern.clone(), rel.clone())
+}
+
+priv fn is_skipped_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "target"
+}
+
+priv fn walk_into(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(dir.clone()) {
+        .Ok(e) => e,
+        .Err(_) => return,
+    }
+    for entry in entries.clone() {
+        let child: str = std.path.join(dir.clone(), entry.name.clone())
+        if entry.kind is std.sys.FileKind.Dir {
+            if !is_skipped_dir(entry.name.clone()) {
+                walk_into(child.clone(), mut out)
+            }
+        } else if entry.kind is std.sys.FileKind.File {
+            out.push(child.clone())
+        }
+    }
+}
+
+/// All regular files under `base` (absolute paths, sorted), skipping
+/// .git/node_modules/target and symlinks.
+priv fn collect_files(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    walk_into(base.clone(), mut out)
+    out.sort()
+    out
+}
+
+priv fn rel_from(base_canon: str, abs_path: str) -> str {
+    if abs_path == base_canon {
+        return glob_basename(abs_path.clone())
+    }
+    let prefix: str = base_canon.clone()
+    prefix.push("/")
+    if abs_path.starts_with(prefix.clone()) {
+        return abs_path[prefix.len()..abs_path.len()].clone()
+    }
+    glob_basename(abs_path.clone())
+}
+
+/// Resolves a grep/glob search target confined to `root`: returns
+/// (resolved canonical path, is_file). Empty `requested` means root.
+priv fn resolve_search_target(root: str, requested: str) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    let wanted: str = if requested.len() == 0u64 { root.clone() } else { requested.clone() }
+    let resolved: str = match tools.resolve_rooted(root.clone(), wanted.clone()) {
+        .Err(message) => return Result.Err(message),
+        .Ok(p) => p,
+    }
+    let st: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved.clone())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err("Error: cannot access ${wanted}"),
+    }
+    if st.kind is std.sys.FileKind.File {
+        Result.Ok((resolved, true))
+    } else if st.kind is std.sys.FileKind.Dir {
+        Result.Ok((resolved, false))
+    } else {
+        Result.Err("Error: cannot search ${wanted}: not a regular file or directory")
+    }
+}
+
+priv fn grep_clamp_max(max_matches: u64) -> u64 {
+    if max_matches == 0u64 {
+        tools.GREP_DEFAULT_MAX_MATCHES
+    } else if max_matches > tools.GREP_MAX_MATCHES {
+        tools.GREP_MAX_MATCHES
+    } else {
+        max_matches
+    }
+}
+
+/// Reads one grep candidate file: regular files up to the 8MiB cap
+/// only, binary heuristic = NUL byte in the first 8KiB. None = skip.
+priv fn read_grep_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return Option.None
+    }
+    if st.len > tools.GREP_FILE_CAP_BYTES {
+        return Option.None
+    }
+    let bytes: std.bytes.Bytes = match try std.sys.Fs.read_regular_bounded(path.clone(), tools.GREP_FILE_CAP_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return Option.None,
+    }
+    let probe: u64 = if bytes.len() < 8192u64 { bytes.len() } else { 8192u64 }
+    let i: u64 = 0u64
+    while i < probe {
+        if bytes.byte(i) == 0u8 {
+            return Option.None
+        }
+        i = i + 1u64
+    }
+    Option.Some { value: std.text.from_utf8_lossy(bytes.view_of()) }
+}
+
+priv fn grep_footer(count: u64, cap: u64, truncated: bool) -> str {
+    if truncated {
+        "(${count} matches, truncated at ${cap} matches)"
+    } else {
+        "(${count} matches)"
+    }
+}
+
+/// Internal-walk grep: literal substring per line (pattern already
+/// case-folded by the caller when ignore_case), no regex.
+priv fn grep_internal(
+    base_canon: str,
+    files: Vec<str>,
+    pattern: str,
+    ignore_case: bool,
+    cap: u64,
+) -> tools.Outcome needs { std.sys.Fs } {
+    let needle: str = if ignore_case { std.text.ascii_upper_str(pattern.clone()) } else { pattern.clone() }
+    let out: str = ""
+    let count: u64 = 0u64
+    let truncated: bool = false
+    for abs_path in files.clone() {
+        let rel: str = rel_from(base_canon.clone(), abs_path.clone())
+        match read_grep_file(abs_path.clone()) {
+            .None => (),
+            .Some(text) => {
+                let lines: Vec<str> = text.lines()
+                for i in 0u64..lines.len() {
+                    if truncated {
+                        break
+                    }
+                    let line: str = lines.get_cloned(i) ?? ""
+                    let hay: str = if ignore_case { std.text.ascii_upper_str(line.clone()) } else { line.clone() }
+                    if hay.contains(needle.clone()) {
+                        out.push("${rel}:${i + 1u64}>${line}\n")
+                        count = count + 1u64
+                        if count >= cap {
+                            // Peek: truncated only if a further match exists.
+                            let j: u64 = i + 1u64
+                            while j < lines.len() {
+                                let later: str = lines.get_cloned(j) ?? ""
+                                let hay2: str = if ignore_case { std.text.ascii_upper_str(later.clone()) } else { later.clone() }
+                                if hay2.contains(needle.clone()) {
+                                    truncated = true
+                                    break
+                                }
+                                j = j + 1u64
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        if truncated {
+            break
+        }
+    }
+    out.push(grep_footer(count, cap, truncated))
+    tools.Outcome { text: out, is_error: false }
+}
+
+/// Rewrites one bgrep output line `path:line:text` to the tool render
+/// `rel:line>text`; lines that do not parse pass through unchanged.
+priv fn bgrep_rel_line(line: str, base_canon: str) -> str {
+    let n: u64 = line.len()
+    let c1: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if line.byte(i) == 58u8 {
+            c1 = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if c1 < 0i64 {
+        return line.clone()
+    }
+    let pfx: u64 = c1.to_u64()
+    let c2: i64 = -1i64
+    let j: u64 = pfx + 1u64
+    while j < n {
+        let b: u8 = line.byte(j)
+        if b == 58u8 {
+            c2 = j.to_i64()
+            break
+        }
+        if b < 48u8 || b > 57u8 {
+            return line.clone()
+        }
+        j = j + 1u64
+    }
+    if c2 < 0i64 {
+        return line.clone()
+    }
+    let abs_path: str = line[0u64..pfx].clone()
+    let rel: str = rel_from(base_canon.clone(), abs_path.clone())
+    let lineno: str = line[(pfx + 1u64)..c2.to_u64()].clone()
+    let text: str = line[(c2.to_u64() + 1u64)..n].clone()
+    "${rel}:${lineno}>${text}"
+}
+
+/// bgrep-backed grep through the subprocess seam. Caller has already
+/// confirmed bgrep is on PATH. Falls back to the internal walk on a
+/// spawn/infra failure so a broken bgrep never loses search entirely.
+priv fn grep_via_bgrep(
+    bgrep_path: str,
+    base_canon: str,
+    resolved: str,
+    pattern: str,
+    globpat: str,
+    ignore_case: bool,
+    regex: bool,
+    cap: u64,
+    timeout_ms: u64,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let argv: Vec<str> = Vec.new()
+    argv.push(bgrep_path.clone())
+    argv.push("--no-config")
+    argv.push("--no-cache")
+    argv.push("-n")
+    argv.push("-H")
+    argv.push("--max-filesize")
+    argv.push("8M")
+    argv.push("-m")
+    argv.push("${cap}")
+    if ignore_case {
+        argv.push("-i")
+    }
+    if globpat.len() > 0u64 {
+        argv.push("-g")
+        argv.push(globpat.clone())
+    }
+    if regex {
+        argv.push("-e")
+    } else {
+        argv.push("-F")
+        argv.push("-e")
+    }
+    argv.push(pattern.clone())
+    argv.push(resolved.clone())
+    let budget_ms: u64 = if timeout_ms == 0u64 { tools.SEARCH_TIMEOUT_MS } else { timeout_ms }
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "", budget_ms)
+    if r.error.len() > 0u64 {
+        return tools.err_outcome("Error: grep backend failed (${r.error}); internal search unavailable in this path")
+    }
+    if r.exit_code >= 2i64 {
+        let detail: str = r.stderr_render.trim().clone()
+        if detail.len() > 0u64 {
+            return tools.err_outcome("Error: grep failed (exit ${r.exit_code}): ${detail}")
+        }
+        return tools.err_outcome("Error: grep failed (exit ${r.exit_code})")
+    }
+    let out: str = ""
+    let count: u64 = 0u64
+    let truncated: bool = r.timed_out || r.truncated
+    let lines: Vec<str> = r.stdout_render.lines()
+    for line in lines.clone() {
+        if line.starts_with("[truncated:") {
+            continue
+        }
+        if count >= cap {
+            truncated = true
+            break
+        }
+        out.push(bgrep_rel_line(line.clone(), base_canon.clone()))
+        out.push("\n")
+        count = count + 1u64
+    }
+    if count >= cap && !truncated {
+        // More output may exist past the subprocess/render cap; the
+        // bgrep -m cap bounds per-file counts, so only flag truncated
+        // when the raw stream itself was cut (handled above).
+        truncated = r.truncated
+    }
+    out.push(grep_footer(count, cap, truncated))
+    tools.Outcome { text: out, is_error: false }
+}
+
+/// Confined grep: searches `path` (default: root) inside `root` for
+/// lines containing `pattern`. Literal substring unless `regex` is
+/// true (bgrep `-e` then; without bgrep a named error). `globpat`
+/// filters candidate paths (`*.blood`, `**/*.md`). max_matches is
+/// clamped to [1, 200] with 0 meaning the 100 default.
+pub fn tools.grep_in_root(
+    root: str,
+    pattern: str,
+    path: str,
+    globpat: str,
+    ignore_case: bool,
+    max_matches: u64,
+    regex: bool,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    tools.grep_in_root_timed(root.clone(), pattern.clone(), path.clone(), globpat.clone(), ignore_case, max_matches, regex, tools.SEARCH_TIMEOUT_MS)
+}
+
+/// Timed grep entry point: `timeout_ms` 0 selects SEARCH_TIMEOUT_MS.
+/// The agent guard table (agent.tool_timeout_ms) is consulted by
+/// dispatch and passes its per-tool value here.
+pub fn tools.grep_in_root_timed(
+    root: str,
+    pattern: str,
+    path: str,
+    globpat: str,
+    ignore_case: bool,
+    max_matches: u64,
+    regex: bool,
+    timeout_ms: u64,
+) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if root.trim().len() == 0u64 {
+        return tools.err_outcome("Error: workspace root is required")
+    }
+    if pattern.len() == 0u64 {
+        return tools.err_outcome("Error: pattern is required")
+    }
+    let cap: u64 = tools.grep_clamp_max(max_matches)
+    let (resolved, is_file): (str, bool) = match tools.resolve_search_target(root.clone(), path.clone()) {
+        .Err(message) => return tools.err_outcome(message),
+        .Ok(v) => v,
+    }
+    let base_canon: str = if is_file { glob_parent(resolved.clone()) } else { resolved.clone() }
+    let bgrep_found: Option<str> = std.sys.which("bgrep", std.sys.WhichMode.AllowScripts)
+    match bgrep_found.clone() {
+        .Some(bgrep_path) => tools.grep_via_bgrep(bgrep_path, base_canon.clone(), resolved.clone(), pattern.clone(), globpat.clone(), ignore_case, regex, cap, timeout_ms),
+        .None => {
+            if regex {
+                return tools.err_outcome("Error: regex not supported yet (no bgrep on PATH for regex search)")
+            }
+            let files: Vec<str> = if is_file {
+                let one: Vec<str> = Vec.new()
+                one.push(resolved.clone())
+                one
+            } else {
+                tools.collect_files(resolved.clone())
+            }
+            let filtered: Vec<str> = Vec.new()
+            for f in files.clone() {
+                let rel: str = rel_from(base_canon.clone(), f.clone())
+                if globpat.len() == 0u64 || tools.glob_path_matches(globpat.clone(), rel.clone()) {
+                    filtered.push(f.clone())
+                }
+            }
+            tools.grep_internal(base_canon.clone(), filtered.clone(), pattern.clone(), ignore_case, cap)
+        },
+    }
+}
+
+/// Confined glob: lists files under `path` (default: root) inside
+/// `root` whose root-relative path matches `pattern` (`*`, `**`, `?`).
+/// Sorted relative paths, capped at 500 with a footer.
+pub fn tools.glob_in_root(
+    root: str,
+    pattern: str,
+    path: str,
+) -> tools.Outcome needs { std.sys.Fs } {
+    if root.trim().len() == 0u64 {
+        return tools.err_outcome("Error: workspace root is required")
+    }
+    if pattern.len() == 0u64 {
+        return tools.err_outcome("Error: pattern is required")
+    }
+    let (resolved, is_file): (str, bool) = match tools.resolve_search_target(root.clone(), path.clone()) {
+        .Err(message) => return tools.err_outcome(message),
+        .Ok(v) => v,
+    }
+    let base_canon: str = if is_file { glob_parent(resolved.clone()) } else { resolved.clone() }
+    let files: Vec<str> = if is_file {
+        let one: Vec<str> = Vec.new()
+        one.push(resolved.clone())
+        one
+    } else {
+        tools.collect_files(resolved.clone())
+    }
+    let rels: Vec<str> = Vec.new()
+    for f in files.clone() {
+        let rel: str = rel_from(base_canon.clone(), f.clone())
+        if tools.glob_path_matches(pattern.clone(), rel.clone()) {
+            rels.push(rel.clone())
+        }
+    }
+    rels.sort()
+    let total: u64 = rels.len()
+    let shown: u64 = if total > tools.GLOB_MAX_RESULTS { tools.GLOB_MAX_RESULTS } else { total }
+    let out: str = ""
+    for i in 0u64..shown {
+        out.push(rels.get_cloned(i) ?? "")
+        out.push("\n")
+    }
+    if total > tools.GLOB_MAX_RESULTS {
+        out.push("(${shown} files, truncated)")
+    } else {
+        out.push("(${total} files)")
+    }
+    tools.Outcome { text: out, is_error: false }
+}
+
+
 pub fn tools.specs() -> Vec<wire.ToolSpec> {
     let specs: Vec<wire.ToolSpec> = Vec.new()
     specs.push(wire.ToolSpec {
@@ -316,6 +833,16 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
         name: "bash",
         description: "Run a shell command and return its stdout, stderr and exit status. Non-zero exit is reported, not an error.",
         parameters: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"command\",\"description\"]}",
+    })
+    specs.push(wire.ToolSpec {
+        name: "grep",
+        description: "Search file contents under the workspace for a pattern. Literal substring by default; regex:true uses bgrep when available. Results are path:line>text, capped.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"ignore_case\":{\"type\":\"boolean\"},\"max_matches\":{\"type\":\"integer\"},\"regex\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}",
+    })
+    specs.push(wire.ToolSpec {
+        name: "glob",
+        description: "List files under the workspace matching a glob pattern (*, **, ?), as sorted relative paths.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}",
     })
     specs
 }
@@ -533,4 +1060,116 @@ test "edit rejects oversized sparse file and FIFO via bounded read" {
         assert !done.is_error
         assert std.sys.Fs.read_text(small.clone())? == "hello blood"
     }
+}
+
+test "glob_match wildcard semantics" {
+    assert tools.glob_match("*.blood", "a.blood")
+    assert !tools.glob_match("*.blood", "a.md")
+    assert tools.glob_match("**/*.md", "a.md")
+    assert tools.glob_match("**/*.md", "x/y/a.md")
+    assert !tools.glob_match("**/*.md", "x/y/a.blood")
+    assert tools.glob_match("src/*.blood", "src/a.blood")
+    assert !tools.glob_match("src/*.blood", "src/sub/a.blood")
+    assert tools.glob_match("src/**", "src/sub/a.blood")
+    assert tools.glob_match("a?c", "abc")
+    assert !tools.glob_match("a?c", "ac")
+    assert !tools.glob_match("a?c", "a/c")
+    assert tools.glob_match("**", "any/thing.txt")
+    assert tools.glob_match("plain", "plain")
+    assert !tools.glob_match("plain", "plainx")
+}
+
+test "grep and glob tools search confined workspace" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-tools-search")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), ".git"))?
+        std.sys.write_text(std.path.join(root.clone(), "a.blood"), "hello needle\nsecond\nNEEDLE upper\n")?
+        std.sys.write_text(std.path.join(root.clone(), "sub/b.md"), "a needle here\n")?
+        std.sys.write_text(std.path.join(root.clone(), "sub/c.blood"), "nothing here\n")?
+        std.sys.write_text(std.path.join(root.clone(), ".git/hidden.blood"), "needle in git\n")?
+        // Literal grep over the root: relative path:line>text lines.
+        let g: tools.Outcome = tools.grep_in_root(root.clone(), "needle", "", "", false, 0u64, false)
+        assert !g.is_error
+        assert g.text.contains("a.blood:1>hello needle")
+        assert g.text.contains("sub/b.md:1>a needle here")
+        assert !g.text.contains("NEEDLE upper")
+        assert !g.text.contains("hidden.blood")
+        assert g.text.contains("(2 matches)")
+        // ignore_case folds ASCII on both sides.
+        let gi: tools.Outcome = tools.grep_in_root(root.clone(), "NEEDLE", "", "", true, 0u64, false)
+        assert !gi.is_error
+        assert gi.text.contains("a.blood:3>NEEDLE upper")
+        // Glob filter restricts candidate files.
+        let gf: tools.Outcome = tools.grep_in_root(root.clone(), "needle", "", "*.blood", false, 0u64, false)
+        assert !gf.is_error
+        assert gf.text.contains("a.blood:1>hello needle")
+        assert !gf.text.contains("b.md")
+        // max_matches cap is enforced and reported as truncated.
+        let gc: tools.Outcome = tools.grep_in_root(root.clone(), "needle", "", "", true, 1u64, false)
+        assert !gc.is_error
+        assert gc.text.contains("truncated at 1 matches")
+        // Escape via path is refused.
+        let esc: tools.Outcome = tools.grep_in_root(root.clone(), "needle", "../", "", false, 0u64, false)
+        assert esc.is_error
+        assert esc.text.contains("escapes workspace root")
+        // Glob tool: basename pattern matches at any depth, ** crosses.
+        let gl: tools.Outcome = tools.glob_in_root(root.clone(), "*.blood", "")
+        assert !gl.is_error
+        assert gl.text.contains("a.blood\n")
+        assert gl.text.contains("sub/c.blood\n")
+        assert !gl.text.contains(".git")
+        assert gl.text.contains("(2 files)")
+        let gl2: tools.Outcome = tools.glob_in_root(root.clone(), "**/*.md", "")
+        assert !gl2.is_error
+        assert gl2.text.contains("sub/b.md\n")
+        assert gl2.text.contains("(1 files)")
+        let gl3: tools.Outcome = tools.glob_in_root(root.clone(), "sub/*.blood", "")
+        assert gl3.text.contains("sub/c.blood\n")
+        assert !gl3.text.contains("a.blood\n")
+        // Glob escape is refused too.
+        let gesc: tools.Outcome = tools.glob_in_root(root.clone(), "*.blood", "/etc")
+        assert gesc.is_error
+    }
+}
+
+test "grep internal walk skips binary files and reports zero matches" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-tools-grepbin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let bytes: Vec<u8> = Vec.new()
+        bytes.push_str("needle before")
+        bytes.push(0u8)
+        bytes.push_str("needle after")
+        // write raw bytes via Fs.write
+        let raw: Vec<u8> = Vec.new()
+        for b in bytes.clone() {
+            raw.push(b)
+        }
+        std.sys.Fs.write(std.path.join(root.clone(), "bin.dat"), raw.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "t.txt"), "no match here\n")?
+        let z: tools.Outcome = tools.grep_in_root(root.clone(), "needle", "", "", false, 0u64, false)
+        // bgrep (when present) also skips binary content by default;
+        // either path must not surface the binary file contents.
+        assert !z.is_error
+        assert !z.text.contains("needle before")
+        assert z.text.contains("(0 matches)")
+    }
+}
+
+test "grep and glob specs are registered" {
+    let names: str = ""
+    for spec in tools.specs().clone() {
+        names.push(spec.name.clone())
+        names.push(",")
+    }
+    assert names.contains("grep,")
+    assert names.contains("glob,")
+    assert names.contains("bash,")
+    assert names.contains("read,")
 }

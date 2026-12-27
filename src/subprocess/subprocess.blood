@@ -1,0 +1,543 @@
+/// Shared subprocess capability (GAP-MOTOR 2.15 seam, phase 0).
+///
+/// Extracted in spirit from the bash tool's spawn path so non-bash
+/// drivers (grep via bgrep, future LSP/terminal/subagent drivers) get
+/// the same hardened foreground run: scrubbed child env, own process
+/// group, incremental pipe reads with head+tail caps, timeout aborting
+/// the whole group, and a shareable `std.sync.Atomic<bool>` cancel
+/// token polled between read slices. The bash tool delegates here and
+/// keeps its public surface and render format byte-identical.
+///
+/// Env scrub ownership: `env_name_denied` / `scrubbed_child_env` live
+/// HERE (not in tools) to avoid a tools <-> subprocess import cycle;
+/// `tools.bash` re-exports them under its historic names as thin
+/// delegates. The deny-list semantics are unchanged from the bash tool:
+/// secret-carrier substrings (KEY/TOKEN/SECRET/PASSWORD/PASSWD/
+/// CREDENTIAL/AUTH/BEARER/JWT/SESSION, case-insensitive), exact
+/// KUBECONFIG/SSH_AUTH_SOCK, GNUPG*, dynamic-linker injection
+/// (LD_PRELOAD, LD_LIBRARY_PATH, LD_DEBUG*, DYLD_*) and shell startup
+/// hooks (BASH_ENV, ENV, PROMPT_COMMAND). It is a deny-list, not a
+/// whitelist and NOT a sandbox; see the extended note on
+/// `env_name_denied`.
+namespace subprocess
+
+/// Head+tail stream caps, reused from the bash tool: each captured
+/// stream keeps the first 32KiB and last 32KiB bytes with a middle
+/// truncation marker (64KiB total cap).
+pub const subprocess.STREAM_CAP_BYTES: u64 = 65536u64;
+pub const subprocess.HEAD_BYTES: u64 = 32768u64;
+pub const subprocess.TAIL_BYTES: u64 = 32768u64;
+priv const TAIL_SLACK: u64 = 65536u64;
+
+/// Default run budget when a caller passes timeout_ms 0. There is no
+/// cap here: per-tool caps are policy (agent guard table / bash tool
+/// clamp), not a subprocess concern.
+pub const subprocess.DEFAULT_TIMEOUT_MS: u64 = 120000u64;
+
+/// Outcome of one foreground run. `exit_code` -1 means no exit code
+/// (signal, timeout, cancel, or spawn/infra failure). `error` is ""
+/// on a normal run (including non-zero exits and timeouts), "spawn"
+/// when the child could not be started, and "infra" when the read /
+/// wait machinery failed mid-run.
+pub struct subprocess.Result {
+    pub stdout_render: str = "",
+    pub stderr_render: str = "",
+    pub exit_code: i64 = -1i64,
+    pub signal: u64 = 0u64,
+    pub timed_out: bool = false,
+    pub cancelled: bool = false,
+    pub truncated: bool = false,
+    pub error: str = "",
+}
+
+/// Resolves a caller timeout: 0 means the subprocess default.
+pub fn subprocess.effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        subprocess.DEFAULT_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+/// True when an env var name (case-insensitive) must never reach a
+/// child spawned through this capability, either because it looks like
+/// a secret carrier or because it is an injection hook:
+/// - Secret carriers: the name CONTAINS KEY, TOKEN, SECRET, PASSWORD,
+///   PASSWD, CREDENTIAL, AUTH, BEARER, JWT or SESSION. The broad
+///   substrings are deliberate: they catch DEEPSEEK_KEY, APIKEY,
+///   CUSTOM_TOKEN and MY_SESSION_ID-style variants that exact-name
+///   rules miss. False positives (MONKEY, SESSION_TYPE) are accepted:
+///   a child does not need this process's auth/session handles.
+/// - Credential infrastructure handles: exactly KUBECONFIG or
+///   SSH_AUTH_SOCK, and any GNUPG* name.
+/// - Dynamic-linker injection: LD_PRELOAD, LD_LIBRARY_PATH, any
+///   LD_DEBUG* name, any DYLD_* name.
+/// - Shell startup hooks: BASH_ENV, ENV, PROMPT_COMMAND.
+pub fn subprocess.env_name_denied(name: str) -> bool {
+    let up: str = std.text.ascii_upper_str(name.clone())
+    if up.contains("KEY") {
+        return true
+    }
+    if up.contains("TOKEN") {
+        return true
+    }
+    if up.contains("SECRET") {
+        return true
+    }
+    if up.contains("PASSWORD") {
+        return true
+    }
+    if up.contains("PASSWD") {
+        return true
+    }
+    if up.contains("CREDENTIAL") {
+        return true
+    }
+    if up.contains("AUTH") {
+        return true
+    }
+    if up.contains("BEARER") {
+        return true
+    }
+    if up.contains("JWT") {
+        return true
+    }
+    if up.contains("SESSION") {
+        return true
+    }
+    if up == "LD_PRELOAD" || up == "LD_LIBRARY_PATH" || up == "BASH_ENV" || up == "ENV" || up == "PROMPT_COMMAND" || up == "KUBECONFIG" || up == "SSH_AUTH_SOCK" {
+        return true
+    }
+    if up.starts_with("LD_DEBUG") || up.starts_with("DYLD_") || up.starts_with("GNUPG") {
+        return true
+    }
+    false
+}
+
+/// Builds the `KEY=value` child env from inherited pairs, dropping
+/// every denied name and keeping the rest (PATH, HOME, LANG, ...).
+/// Residual risk, stated plainly: a deny-list is not a whitelist. A
+/// secret exported under a non-matching custom name still passes
+/// through, and no confinement is claimed (cwd pinning is the
+/// caller's policy, not this scrub's).
+pub fn subprocess.scrubbed_child_env(pairs: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for pair in pairs {
+        if !subprocess.env_name_denied(pair.0.clone()) {
+            let entry: str = pair.0.clone()
+            entry.push("=")
+            entry.push(pair.1.clone())
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// Feeds one read chunk into the capped accumulator: head keeps the
+/// first HEAD_BYTES, tail keeps the last TAIL_BYTES (trimmed lazily
+/// past the slack), and the returned total counts every byte seen.
+priv fn feed_stream(mut head: std.bytes.Bytes, mut tail: std.bytes.Bytes, total: u64, chunk: [u8]) -> u64 {
+    if chunk.len() == 0u64 {
+        return total
+    }
+    if head.len() < subprocess.HEAD_BYTES {
+        let room: u64 = subprocess.HEAD_BYTES - head.len()
+        let take: u64 = if chunk.len() < room { chunk.len() } else { room }
+        head.push_bytes(chunk[0u64..take])
+    }
+    tail.push_bytes(chunk)
+    if tail.len() > TAIL_SLACK {
+        tail.consume(tail.len() - subprocess.TAIL_BYTES)
+    }
+    total + chunk.len()
+}
+
+priv fn materialize_stream(head: std.bytes.Bytes, tail: std.bytes.Bytes, total: u64) -> str {
+    if total == 0u64 {
+        return "".clone()
+    }
+    // Up to the cap the tail buffer still holds the whole stream.
+    if total <= subprocess.STREAM_CAP_BYTES {
+        return std.text.from_utf8_lossy(tail.view_of())
+    }
+    let out: str = std.text.from_utf8_lossy(head.view_of())
+    out.push("\n[truncated: showing first ${subprocess.HEAD_BYTES} and last ${subprocess.TAIL_BYTES} of ${total} bytes]\n")
+    let tail_len: u64 = tail.len()
+    let tail_from: u64 = if tail_len > subprocess.TAIL_BYTES { tail_len - subprocess.TAIL_BYTES } else { 0u64 }
+    out.push(std.text.from_utf8_lossy(tail.view_range(tail_from, tail_len)))
+    out
+}
+
+/// Core foreground run shared by shell and argv entry points. Mirrors
+/// the bash tool's historic loop exactly: 50ms stdout slices and 1ms
+/// stderr slices, cancel polled at the top of every iteration,
+/// timeout or cancel aborts the whole process group, and buffered
+/// pipe output is drained after a clean exit. A pre-set cancel token
+/// returns the cancelled outcome before anything is spawned.
+priv fn run_command(cmd: std.sys.Command, timeout_ms: u64, cancel: std.sync.Atomic<bool>) -> subprocess.Result needs { std.sys.Process, std.sys.Clock } {
+    let limit_ms: u64 = subprocess.effective_timeout_ms(timeout_ms)
+    let result: subprocess.Result = subprocess.Result {}
+    if std.sync.Atomic.load(cancel, std.sync.Ordering.Acquire) {
+        result.cancelled = true
+        return result
+    }
+    // own_group: the child leads its own process group, and
+    // IoChild.abort() kills the negative pgid, so grandchildren die
+    // with the leader on timeout/cancel instead of being orphaned.
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(_) => {
+            result.error = "spawn"
+            return result
+        },
+    }
+    child.close_stdin()
+    let head_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tail_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tail_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total_out: u64 = 0u64
+    let total_err: u64 = 0u64
+    let started: u64 = std.sys.Clock.now()
+    let infra_error: bool = false
+    let exited: bool = false
+    while !exited {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+        if elapsed_ms > limit_ms {
+            result.timed_out = true
+            break
+        }
+        // Cancel poll between slices: the stdout read below blocks at
+        // most 50ms and the stderr read 1ms, so a token set mid-run is
+        // honored within ~51ms of being set.
+        if std.sync.Atomic.load(cancel, std.sync.Ordering.Acquire) {
+            result.cancelled = true
+            break
+        }
+        let n_out: u64 = match try child.read_stdout_within(mut scratch_out, 50_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra_error = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if n_out > 0u64 {
+            total_out = subprocess.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
+            scratch_out.clear()
+        }
+        if infra_error {
+            break
+        }
+        let n_err: u64 = match try child.read_stderr_within(mut scratch_err, 1_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra_error = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if n_err > 0u64 {
+            total_err = subprocess.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
+            scratch_err.clear()
+        }
+        if infra_error {
+            break
+        }
+        match try child.try_wait() {
+            .Ok(.Some(exit)) => {
+                exited = true
+                match exit {
+                    std.sys.Exit.Code { code } => result.exit_code = code.to_i64(),
+                    std.sys.Exit.Signal { number } => result.signal = number.to_u64(),
+                    std.sys.Exit.Unknown => (),
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => {
+                infra_error = true
+            },
+        }
+    }
+    if result.timed_out || result.cancelled {
+        child.abort()
+    } else if infra_error {
+        child.abort()
+        result.error = "infra"
+        return result
+    } else {
+        // Drain whatever is still buffered in the pipes after exit.
+        let drain_rounds: u64 = 0u64
+        while drain_rounds < 1000u64 {
+            let a: u64 = match try child.read_stdout_some(mut scratch_out) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if a > 0u64 {
+                total_out = subprocess.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
+                scratch_out.clear()
+            }
+            let b: u64 = match try child.read_stderr_some(mut scratch_err) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if b > 0u64 {
+                total_err = subprocess.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
+                scratch_err.clear()
+            }
+            if a == 0u64 && b == 0u64 {
+                break
+            }
+            drain_rounds = drain_rounds + 1u64
+        }
+        let out: std.sys.Output = match try std.sys.IoChild.close(move child) {
+            .Ok(o) => o,
+            .Err(_) => {
+                result.error = "infra"
+                return result
+            },
+        }
+        if out.stdout.len() > 0u64 {
+            let ob: [u8] = out.stdout.clone()
+            total_out = subprocess.feed_stream(mut head_out, mut tail_out, total_out, ob)
+        }
+        if out.stderr.len() > 0u64 {
+            let eb: [u8] = out.stderr.clone()
+            total_err = subprocess.feed_stream(mut head_err, mut tail_err, total_err, eb)
+        }
+        if out.timed_out {
+            result.timed_out = true
+        }
+    }
+    result.truncated = total_out > subprocess.STREAM_CAP_BYTES || total_err > subprocess.STREAM_CAP_BYTES
+    result.stdout_render = subprocess.materialize_stream(head_out.clone(), tail_out.clone(), total_out)
+    result.stderr_render = subprocess.materialize_stream(head_err.clone(), tail_err.clone(), total_err)
+    result
+}
+
+/// Runs an explicit argv (argv[0] is the program, looked up on the
+/// scrubbed PATH when bare) in `cwd` (empty = inherit) with the
+/// scrubbed child env, own process group, head+tail output caps and
+/// a cancel token polled between read slices. `timeout_ms` 0 selects
+/// DEFAULT_TIMEOUT_MS; callers apply their own caps via policy.
+pub fn subprocess.run_argv(
+    argv: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+    cancel: std.sync.Atomic<bool>,
+) -> subprocess.Result needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let result: subprocess.Result = subprocess.Result {}
+    if argv.len() == 0u64 {
+        result.error = "spawn"
+        return result
+    }
+    let cmd: std.sys.Command = std.sys.command(argv.get_cloned(0u64) ?? "")
+    for i in 1u64..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    subprocess.run_command(cmd, timeout_ms, cancel)
+}
+
+/// Runs a shell command string (POSIX `/bin/sh -c -- <script>`) with
+/// the same hardening as `run_argv`. This is the entry point the bash
+/// tool delegates to; behavior is byte-identical to the historic
+/// bash_core spawn loop.
+pub fn subprocess.run_shell(
+    command: str,
+    cwd: str,
+    timeout_ms: u64,
+    cancel: std.sync.Atomic<bool>,
+) -> subprocess.Result needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let result: subprocess.Result = subprocess.Result {}
+    if command.len() == 0u64 {
+        result.error = "spawn"
+        return result
+    }
+    let cmd: std.sys.Command = std.sys.shell_command(command.clone())
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    subprocess.run_command(cmd, timeout_ms, cancel)
+}
+
+/// Convenience non-cancellable argv run with a never-set token.
+pub fn subprocess.run_argv_simple(
+    argv: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+) -> subprocess.Result needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    subprocess.run_argv(argv, cwd.clone(), timeout_ms, std.sync.Atomic.new<bool>(false))
+}
+
+/// Convenience non-cancellable shell run with a never-set token.
+pub fn subprocess.run_shell_simple(
+    command: str,
+    cwd: str,
+    timeout_ms: u64,
+) -> subprocess.Result needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    subprocess.run_shell(command.clone(), cwd.clone(), timeout_ms, std.sync.Atomic.new<bool>(false))
+}
+
+test "run_argv echo ok reports stdout and exit code" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let argv: Vec<str> = Vec.new()
+        argv.push("/bin/echo")
+        argv.push("ok")
+        let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "", 5000u64)
+        assert r.error == ""
+        assert !r.timed_out
+        assert !r.cancelled
+        assert !r.truncated
+        assert r.exit_code == 0i64
+        assert r.stdout_render == "ok\n"
+        assert r.stderr_render == ""
+    }
+}
+
+test "run_shell timeout kills sleep grandchild and keeps partial output" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let r: subprocess.Result = subprocess.run_shell_simple("printf 'part\\n'; sleep 30 & echo GC:$!; wait", "", 600u64)
+        assert r.timed_out
+        assert r.stdout_render.contains("part")
+        let idx: u64 = match try r.stdout_render.find("GC:") {
+            .Ok(i) => i,
+            .Err(_) => return,
+        }
+        let rest: str = r.stdout_render[idx + 3u64..r.stdout_render.len()].clone()
+        let first_line: str = rest.lines().get_cloned(0u64) ?? ""
+        let pid: u64 = try {
+            std.num.parse_u64(first_line.trim())?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        assert pid > 0u64
+        let turn: u64 = 0u64
+        while turn < 500u64 {
+            let gone: bool = try {
+                let _stat: str = std.sys.Fs.read_text("/proc/${pid}/stat")?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+                std.Malformed { .. } => true,
+            }
+            if gone {
+                break
+            }
+            let is_zombie: bool = try {
+                std.sys.Fs.read_text("/proc/${pid}/stat")?.contains(") Z")
+            } catch {
+                std.sys.IoError { .. } => true,
+                std.Malformed { .. } => true,
+            }
+            if is_zombie {
+                break
+            }
+            std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+            turn = turn + 1u64
+        }
+        let still_alive: bool = try {
+            let stat_text: str = std.sys.Fs.read_text("/proc/${pid}/stat")?
+            !stat_text.contains(") Z")
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert !still_alive
+    }
+}
+
+test "run_argv child env scrub drops secrets but keeps PATH" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("DEEPSEEK_API_KEY", "fake-secret-1"),
+            ("CUSTOM_TOKEN", "fake-secret-2"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("NORMAL_VAR", "normal-value"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let argv: Vec<str> = Vec.new()
+            argv.push("/usr/bin/env")
+            let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "", 5000u64)
+            assert r.error == ""
+            assert r.stdout_render.contains("PATH=/usr/bin:/bin")
+            assert r.stdout_render.contains("NORMAL_VAR=normal-value")
+            assert !r.stdout_render.contains("DEEPSEEK_API_KEY")
+            assert !r.stdout_render.contains("fake-secret-1")
+            assert !r.stdout_render.contains("CUSTOM_TOKEN")
+            assert !r.stdout_render.contains("fake-secret-2")
+            assert !r.stdout_render.contains("LD_PRELOAD")
+        }
+    }
+}
+
+test "run_shell caps loud output with head tail truncation marker" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let r: subprocess.Result = subprocess.run_shell_simple("head -c 200000 /dev/zero | tr '\\0' 'x'", "", 10000u64)
+        assert r.error == ""
+        assert r.truncated
+        assert r.stdout_render.contains("[truncated: showing first 32768 and last 32768 of 200000 bytes]")
+        assert r.stdout_render.len() <= 70000u64
+    }
+}
+
+test "run_argv with pre-set cancel token spawns nothing and returns cancelled" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let started: u64 = std.sys.Clock.now()
+        let argv: Vec<str> = Vec.new()
+        argv.push("/bin/sleep")
+        argv.push("30")
+        let r: subprocess.Result = subprocess.run_argv(argv.clone(), "", 60000u64, std.sync.Atomic.new<bool>(true))
+        let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1000000u64
+        assert r.cancelled
+        assert r.exit_code == -1i64
+        assert r.stdout_render == ""
+        assert elapsed_ms < 5000u64
+    }
+}
+
+test "env scrub delegate matches bash historic deny list" {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("PATH", "/usr/bin:/bin"))
+    pairs.push(("DEEPSEEK_API_KEY", "fake"))
+    pairs.push(("MY_SESSION_ID", "fake"))
+    pairs.push(("LD_DEBUG_ALL", "1"))
+    pairs.push(("NORMAL_VAR", "normal-value"))
+    let envv: Vec<str> = subprocess.scrubbed_child_env(pairs.clone())
+    let joined: str = ""
+    for entry in envv.clone() {
+        joined.push(entry.clone())
+        joined.push("\n")
+    }
+    assert joined.contains("PATH=/usr/bin:/bin\n")
+    assert joined.contains("NORMAL_VAR=normal-value\n")
+    assert !joined.contains("DEEPSEEK_API_KEY")
+    assert !joined.contains("MY_SESSION_ID")
+    assert !joined.contains("LD_DEBUG_ALL")
+    assert subprocess.env_name_denied("custom_token")
+    assert !subprocess.env_name_denied("HOME")
+}

@@ -1,0 +1,790 @@
+/// Layered settings (GAP-MOTOR 2.12, phase 0 seam): user layer at
+/// $HOME/.dsh-blood/settings.json, project layer at
+/// <cwd>/.dsh-blood/settings.json (project wins per field), pure
+/// defaults underneath. JSON is parsed with the std.json.Value DOM;
+/// unknown top-level keys, wrong field types and malformed JSON all
+/// fail loud naming the file. A file that exists but cannot be read
+/// or parsed is never silently skipped.
+///
+/// Fields v1 (all optional in files): model, effort, base_url,
+/// credential (a credential NAME, never a secret value),
+/// permission_timeout_s, stream_max_s, session_root, compression
+/// ("zstd" | "none"), credentials (name -> env var name, either a
+/// shorthand string or {"env": "VAR"}), presets (name -> subset of
+/// the scalar fields). JSON null for a scalar field means "not set
+/// in this layer" (the lower layer/default still applies). Numbers
+/// must be non-negative integers exactly as written (1.5, -5 and
+/// "30" are loud errors, not coercions). Credentials merge per
+/// credential name and presets replace per preset name across
+/// layers; everything else is per-field. No secret values ever
+/// enter this struct: the credentials map holds env var NAMES only.
+namespace settings
+
+/// Pure defaults, matching the hardcoded fallbacks that existed
+/// before this module: model/base_url from app.main, effort "high"
+/// (the loop's reasoning effort default), permission timeout 120s
+/// (agent.DEFAULT_PERMISSION_TIMEOUT_S), stream cap 600s
+/// (deepseek.DEFAULT_STREAM_MAX_S), compression "zstd"
+/// (session.compression_mode), session_root "" meaning "resolve
+/// later via session.default_root()".
+pub const settings.DEFAULT_MODEL: str = "deepseek-v4-flash";
+pub const settings.DEFAULT_BASE_URL: str = "https://api.deepseek.com";
+pub const settings.DEFAULT_EFFORT: str = "high";
+pub const settings.DEFAULT_PERMISSION_TIMEOUT_S: u64 = 120u64;
+pub const settings.DEFAULT_STREAM_MAX_S: u64 = 600u64;
+pub const settings.DEFAULT_COMPRESSION: str = "zstd";
+
+/// Resolved settings plus, per scalar field, which layer supplied
+/// the winning value ("default", "user", "project", or
+/// "preset:<name>" after with_preset). No Display/Show derive: the
+/// summary() helper is the only rendering and it contains no
+/// secret values (there are none to show).
+pub struct settings.Settings {
+    pub model: str = "deepseek-v4-flash",
+    pub effort: str = "high",
+    pub base_url: str = "https://api.deepseek.com",
+    pub credential: str = "",
+    pub permission_timeout_s: u64 = 120u64,
+    pub stream_max_s: u64 = 600u64,
+    pub session_root: str = "",
+    pub compression: str = "zstd",
+    pub sources: Vec<(str, str)> = Vec.new(),
+    pub credentials: Vec<(str, str)> = Vec.new(),
+    pub presets: Vec<(str, settings.Preset)> = Vec.new(),
+}
+
+/// One named preset: a subset of the scalar fields. Fields left as
+/// None keep whatever the base settings already resolved.
+pub struct settings.Preset {
+    pub model: Option<str> = Option.None,
+    pub effort: Option<str> = Option.None,
+    pub base_url: Option<str> = Option.None,
+    pub credential: Option<str> = Option.None,
+    pub permission_timeout_s: Option<u64> = Option.None,
+    pub stream_max_s: Option<u64> = Option.None,
+    pub session_root: Option<str> = Option.None,
+    pub compression: Option<str> = Option.None,
+}
+
+/// One settings file layer before merging: every scalar optional,
+/// credentials and presets as ordered name/value pairs.
+pub struct settings.Layer {
+    pub model: Option<str> = Option.None,
+    pub effort: Option<str> = Option.None,
+    pub base_url: Option<str> = Option.None,
+    pub credential: Option<str> = Option.None,
+    pub permission_timeout_s: Option<u64> = Option.None,
+    pub stream_max_s: Option<u64> = Option.None,
+    pub session_root: Option<str> = Option.None,
+    pub compression: Option<str> = Option.None,
+    pub credentials: Vec<(str, str)> = Vec.new(),
+    pub presets: Vec<(str, settings.Preset)> = Vec.new(),
+}
+
+/// Typed settings failures. Messages name the file and the field
+/// or key involved, never a parsed value (values in this file are
+/// not secrets, but the discipline keeps error text safe to print).
+pub enum settings.SettingsError {
+    Io { path: str, message: str },
+    MalformedJson { path: str, message: str },
+    UnknownKey { path: str, key: str },
+    WrongType { path: str, field: str },
+    InvalidValue { path: str, field: str, value: str },
+    UnknownPreset { name: str, available: str },
+}
+
+pub fn settings.SettingsError.message(e: settings.SettingsError) -> str {
+    match e {
+        .Io { path, message } => "settings: ${message}: ${path}",
+        .MalformedJson { path, message } => "settings: malformed JSON in ${path}: ${message}",
+        .UnknownKey { path, key } => "settings: unknown key '${key}' in ${path}",
+        .WrongType { path, field } => "settings: field '${field}' in ${path} has the wrong type",
+        .InvalidValue { path, field, value } => "settings: field '${field}' in ${path} has invalid value '${value}'",
+        .UnknownPreset { name, available } => "settings: unknown preset '${name}' (available: ${available})",
+    }
+}
+
+/// Pure defaults (no env, no files). session_root "" and
+/// credential "" mean "no explicit choice": the caller resolves
+/// the root via session.default_root() and the credential via
+/// credentials.resolve_credential.
+pub fn settings.default() -> settings.Settings {
+    let s: settings.Settings = settings.Settings {
+        model: settings.DEFAULT_MODEL.clone(),
+        effort: settings.DEFAULT_EFFORT.clone(),
+        base_url: settings.DEFAULT_BASE_URL.clone(),
+        credential: "".clone(),
+        permission_timeout_s: settings.DEFAULT_PERMISSION_TIMEOUT_S,
+        stream_max_s: settings.DEFAULT_STREAM_MAX_S,
+        session_root: "".clone(),
+        compression: settings.DEFAULT_COMPRESSION.clone(),
+        sources: Vec.new(),
+        credentials: Vec.new(),
+        presets: Vec.new(),
+    }
+    let s: settings.Settings = settings.with_source(move s, "model", "default")
+    let s: settings.Settings = settings.with_source(move s, "effort", "default")
+    let s: settings.Settings = settings.with_source(move s, "base_url", "default")
+    let s: settings.Settings = settings.with_source(move s, "credential", "default")
+    let s: settings.Settings = settings.with_source(move s, "permission_timeout_s", "default")
+    let s: settings.Settings = settings.with_source(move s, "stream_max_s", "default")
+    let s: settings.Settings = settings.with_source(move s, "session_root", "default")
+    settings.with_source(move s, "compression", "default")
+}
+
+priv fn settings.with_source(move s: settings.Settings, field: str, source: str) -> settings.Settings {
+    let out: Vec<(str, str)> = Vec.new()
+    let found: bool = false
+    for pair in s.sources.clone() {
+        if pair.0 == field {
+            found = true
+            out.push((field.clone(), source.clone()))
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    if !found {
+        out.push((field.clone(), source.clone()))
+    }
+    s.sources = out
+    s
+}
+
+/// Winning layer label for a scalar field, or "" when the field
+/// name is not one of the eight scalar fields.
+pub fn settings.source_of(s: settings.Settings, field: str) -> str {
+    for pair in s.sources.clone() {
+        if pair.0 == field {
+            return pair.1.clone()
+        }
+    }
+    "".clone()
+}
+
+/// One-line human summary for doctor/logs. Contains field values
+/// and credential/preset NAMES only; Settings never holds secret
+/// values, so this is always safe to print.
+pub fn settings.summary(s: settings.Settings) -> str {
+    let cred: str = if s.credential.len() > 0u64 { s.credential.clone() } else { "(default)".clone() }
+    let names: str = ""
+    for pair in s.credentials.clone() {
+        if names.len() > 0u64 {
+            names.push(",")
+        }
+        names.push(pair.0.clone())
+    }
+    let presets: str = ""
+    for pair in s.presets.clone() {
+        if presets.len() > 0u64 {
+            presets.push(",")
+        }
+        presets.push(pair.0.clone())
+    }
+    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} credentials=[${names}] presets=[${presets}]"
+}
+
+/// User settings path for a HOME value; "" when HOME is unset or
+/// empty (no user layer then, never a guessed path).
+pub fn settings.user_settings_path(home: str) -> str {
+    if home.len() == 0u64 {
+        return "".clone()
+    }
+    std.path.join(std.path.join(home, ".dsh-blood"), "settings.json")
+}
+
+/// Project settings path under a working directory.
+pub fn settings.project_settings_path(cwd: str) -> str {
+    std.path.join(std.path.join(cwd, ".dsh-blood"), "settings.json")
+}
+
+priv fn settings.aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn settings.is_known_top_key(key: str) -> bool {
+    match key {
+        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "credentials" | "presets" => true,
+        _ => false,
+    }
+}
+
+priv fn settings.opt_str_field(root: std.json.Value, key: str, label: str, path: str) -> Option<str> fails { settings.SettingsError } {
+    match settings.aget(root, key.clone()) {
+        .None => Option.None,
+        .Some(.Null) => Option.None,
+        .Some(.Str { value }) => Option.Some { value },
+        .Some(_) => fail settings.SettingsError.WrongType { path: path.clone(), field: label.clone() },
+    }
+}
+
+priv fn settings.opt_u64_field(root: std.json.Value, key: str, label: str, path: str) -> Option<u64> fails { settings.SettingsError } {
+    match settings.aget(root, key.clone()) {
+        .None => Option.None,
+        .Some(.Null) => Option.None,
+        .Some(v) => match v.as_u64() {
+            .Some(n) => Option.Some { value: n },
+            .None => fail settings.SettingsError.WrongType { path: path.clone(), field: label.clone() },
+        },
+    }
+}
+
+priv fn settings.check_compression(value: Option<str>, label: str, path: str) -> Option<str> fails { settings.SettingsError } {
+    match value {
+        .Some(c) => {
+            if c != "zstd" && c != "none" {
+                fail settings.SettingsError.InvalidValue { path: path.clone(), field: label.clone(), value: c.clone() }
+            }
+            Option.Some { value: c.clone() }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Scalar fields shared by a layer and a preset. `label_prefix`
+/// ("" or "presets.<name>.") makes error fields name the preset.
+priv fn settings.parse_scalars(root: std.json.Value, path: str, label_prefix: str) -> settings.Preset fails { settings.SettingsError } {
+    let p: settings.Preset = settings.Preset {
+        model: settings.opt_str_field(root.clone(), "model", "${label_prefix}model", path.clone())?,
+        effort: settings.opt_str_field(root.clone(), "effort", "${label_prefix}effort", path.clone())?,
+        base_url: settings.opt_str_field(root.clone(), "base_url", "${label_prefix}base_url", path.clone())?,
+        credential: settings.opt_str_field(root.clone(), "credential", "${label_prefix}credential", path.clone())?,
+        permission_timeout_s: settings.opt_u64_field(root.clone(), "permission_timeout_s", "${label_prefix}permission_timeout_s", path.clone())?,
+        stream_max_s: settings.opt_u64_field(root.clone(), "stream_max_s", "${label_prefix}stream_max_s", path.clone())?,
+        session_root: settings.opt_str_field(root.clone(), "session_root", "${label_prefix}session_root", path.clone())?,
+        compression: settings.check_compression(settings.opt_str_field(root.clone(), "compression", "${label_prefix}compression", path.clone())?, "${label_prefix}compression", path.clone())?,
+    }
+    p
+}
+
+priv fn settings.require_object(move v: std.json.Value, label: str, path: str) -> std.json.Value fails { settings.SettingsError } {
+    match v {
+        .Object { .. } => v,
+        _ => fail settings.SettingsError.WrongType { path: path.clone(), field: label.clone() },
+    }
+}
+
+/// One credentials entry: shorthand env var name string, or an
+/// object with exactly {"env": "VAR_NAME"}.
+priv fn settings.parse_credential_entry(name: str, v: std.json.Value, path: str) -> str fails { settings.SettingsError } {
+    let label: str = "credentials.${name}"
+    if name.len() == 0u64 {
+        fail settings.SettingsError.InvalidValue { path: path.clone(), field: "credentials", value: "".clone() }
+    }
+    match v {
+        .Str { value } => {
+            if value.len() == 0u64 {
+                fail settings.SettingsError.InvalidValue { path: path.clone(), field: label.clone(), value: value.clone() }
+            }
+            value.clone()
+        },
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k: str = keys.get(i)
+                if k != "env" {
+                    fail settings.SettingsError.UnknownKey { path: path.clone(), key: "${label}.${k}" }
+                }
+            }
+            match settings.aget(v.clone(), "env") {
+                .Some(.Str { value }) => {
+                    if value.len() == 0u64 {
+                        fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.env", value: value.clone() }
+                    }
+                    value.clone()
+                },
+                _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.env" },
+            }
+        },
+        _ => fail settings.SettingsError.WrongType { path: path.clone(), field: label.clone() },
+    }
+}
+
+/// Parses one settings file's text into a Layer. Pure (no I/O):
+/// the loud-failure contract for malformed JSON, unknown keys and
+/// wrong types lives here so load() is a thin file wrapper.
+/// `path` is only used in error messages.
+pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { settings.SettingsError } {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(text.clone())?
+    } catch {
+        bad => fail settings.SettingsError.MalformedJson { path: path.clone(), message: bad.format_in(text.clone()) },
+    }
+    match root.clone() {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k: str = keys.get(i)
+                if !settings.is_known_top_key(k.clone()) {
+                    fail settings.SettingsError.UnknownKey { path: path.clone(), key: k.clone() }
+                }
+            }
+        },
+        _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "(top level)".clone() },
+    }
+    let scalars: settings.Preset = settings.parse_scalars(root.clone(), path.clone(), "".clone())?
+    let layer: settings.Layer = settings.Layer {
+        model: scalars.model.clone(),
+        effort: scalars.effort.clone(),
+        base_url: scalars.base_url.clone(),
+        credential: scalars.credential.clone(),
+        permission_timeout_s: scalars.permission_timeout_s.clone(),
+        stream_max_s: scalars.stream_max_s.clone(),
+        session_root: scalars.session_root.clone(),
+        compression: scalars.compression.clone(),
+        credentials: Vec.new(),
+        presets: Vec.new(),
+    }
+    match settings.aget(root.clone(), "credentials") {
+        .None | .Some(.Null) => (),
+        .Some(cv) => {
+            let obj: std.json.Value = settings.require_object(move cv, "credentials", path.clone())?
+            match obj {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        let name: str = keys.get(i)
+                        let env_var: str = settings.parse_credential_entry(name.clone(), values.get(i), path.clone())?
+                        layer.credentials.push((name.clone(), env_var.clone()))
+                    }
+                },
+                _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "credentials".clone() },
+            }
+        },
+    }
+    match settings.aget(root.clone(), "presets") {
+        .None | .Some(.Null) => (),
+        .Some(pv) => {
+            let obj: std.json.Value = settings.require_object(move pv, "presets", path.clone())?
+            match obj {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        let name: str = keys.get(i)
+                        if name.len() == 0u64 {
+                            fail settings.SettingsError.InvalidValue { path: path.clone(), field: "presets".clone(), value: "".clone() }
+                        }
+                        let pobj: std.json.Value = settings.require_object(move values.get(i).clone(), "presets.${name}", path.clone())?
+                        match pobj.clone() {
+                            .Object { keys: pkeys, .. } => {
+                                for j in 0u64..pkeys.len() {
+                                    let k: str = pkeys.get(j)
+                                    match k.clone() {
+                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" => (),
+                                        _ => fail settings.SettingsError.UnknownKey { path: path.clone(), key: "presets.${name}.${k}" },
+                                    }
+                                }
+                            },
+                            _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "presets.${name}" },
+                        }
+                        let preset: settings.Preset = settings.parse_scalars(pobj.clone(), path.clone(), "presets.${name}.")?
+                        layer.presets.push((name.clone(), preset.clone()))
+                    }
+                },
+                _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "presets".clone() },
+            }
+        },
+    }
+    layer
+}
+
+priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, source_label: str) -> settings.Settings {
+    match p.model.clone() {
+        .Some(v) => {
+            s.model = v
+            s = settings.with_source(move s, "model", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.effort.clone() {
+        .Some(v) => {
+            s.effort = v
+            s = settings.with_source(move s, "effort", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.base_url.clone() {
+        .Some(v) => {
+            s.base_url = v
+            s = settings.with_source(move s, "base_url", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.credential.clone() {
+        .Some(v) => {
+            s.credential = v
+            s = settings.with_source(move s, "credential", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.permission_timeout_s.clone() {
+        .Some(v) => {
+            s.permission_timeout_s = v
+            s = settings.with_source(move s, "permission_timeout_s", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.stream_max_s.clone() {
+        .Some(v) => {
+            s.stream_max_s = v
+            s = settings.with_source(move s, "stream_max_s", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.session_root.clone() {
+        .Some(v) => {
+            s.session_root = v
+            s = settings.with_source(move s, "session_root", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.compression.clone() {
+        .Some(v) => {
+            s.compression = v
+            s = settings.with_source(move s, "compression", source_label.clone())
+        },
+        .None => (),
+    }
+    s
+}
+
+/// Merges one layer over resolved settings: scalar fields the
+/// layer sets win (and take its source label), credentials merge
+/// per name, presets replace per name.
+pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_label: str) -> settings.Settings {
+    let p: settings.Preset = settings.Preset {
+        model: layer.model.clone(),
+        effort: layer.effort.clone(),
+        base_url: layer.base_url.clone(),
+        credential: layer.credential.clone(),
+        permission_timeout_s: layer.permission_timeout_s.clone(),
+        stream_max_s: layer.stream_max_s.clone(),
+        session_root: layer.session_root.clone(),
+        compression: layer.compression.clone(),
+    }
+    let out: settings.Settings = settings.apply_scalars(move s.clone(), p, source_label.clone())
+    for pair in layer.credentials.clone() {
+        out.credentials = settings.upsert_credential(out.credentials.clone(), pair.0.clone(), pair.1.clone())
+    }
+    for pair in layer.presets.clone() {
+        out.presets = settings.upsert_preset(out.presets.clone(), pair.0.clone(), pair.1.clone())
+    }
+    out
+}
+
+priv fn settings.upsert_credential(pairs: Vec<(str, str)>, name: str, env_var: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let found: bool = false
+    for pair in pairs.clone() {
+        if pair.0 == name {
+            found = true
+            out.push((name.clone(), env_var.clone()))
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    if !found {
+        out.push((name.clone(), env_var.clone()))
+    }
+    out
+}
+
+priv fn settings.upsert_preset(pairs: Vec<(str, settings.Preset)>, name: str, preset: settings.Preset) -> Vec<(str, settings.Preset)> {
+    let out: Vec<(str, settings.Preset)> = Vec.new()
+    let found: bool = false
+    for pair in pairs.clone() {
+        if pair.0 == name {
+            found = true
+            out.push((name.clone(), preset.clone()))
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    if !found {
+        out.push((name.clone(), preset.clone()))
+    }
+    out
+}
+
+/// Env var name mapped to a credential name, or None when the
+/// name is not in the credentials map ("" and "default" included;
+/// the caller decides the DEEPSEEK_API_KEY fallback).
+pub fn settings.credential_env_var(s: settings.Settings, name: str) -> Option<str> {
+    for pair in s.credentials.clone() {
+        if pair.0 == name {
+            return Option.Some { value: pair.1.clone() }
+        }
+    }
+    Option.None
+}
+
+/// Comma-joined credential names in map order (for error text).
+pub fn settings.credential_names(s: settings.Settings) -> str {
+    let out: str = ""
+    for pair in s.credentials.clone() {
+        if out.len() > 0u64 {
+            out.push(",")
+        }
+        out.push(pair.0.clone())
+    }
+    out
+}
+
+/// Comma-joined preset names in definition order.
+pub fn settings.preset_names(s: settings.Settings) -> str {
+    let out: str = ""
+    for pair in s.presets.clone() {
+        if out.len() > 0u64 {
+            out.push(",")
+        }
+        out.push(pair.0.clone())
+    }
+    out
+}
+
+/// Settings with the named preset's set fields overlaid. Unknown
+/// names fail loud listing the available presets. The preset does
+/// not touch the credentials map or the preset list itself.
+pub fn settings.with_preset(s: settings.Settings, name: str) -> settings.Settings fails { settings.SettingsError } {
+    for pair in s.presets.clone() {
+        if pair.0 == name {
+            return settings.apply_scalars(move s.clone(), pair.1.clone(), "preset:${name}".clone())
+        }
+    }
+    fail settings.SettingsError.UnknownPreset { name: name.clone(), available: settings.preset_names(s.clone()) }
+}
+
+priv fn settings.read_layer(path: str) -> settings.Layer needs { std.sys.Fs } fails { settings.SettingsError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail settings.SettingsError.Io { path: path.clone(), message: "cannot stat settings file".clone() },
+    }
+    if !exists {
+        return settings.Layer {
+            model: Option.None,
+            effort: Option.None,
+            base_url: Option.None,
+            credential: Option.None,
+            permission_timeout_s: Option.None,
+            stream_max_s: Option.None,
+            session_root: Option.None,
+            compression: Option.None,
+            credentials: Vec.new(),
+            presets: Vec.new(),
+        }
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail settings.SettingsError.Io { path: path.clone(), message: "cannot read settings file".clone() },
+        std.Malformed { .. } => fail settings.SettingsError.MalformedJson { path: path.clone(), message: "file is not valid UTF-8".clone() },
+    }
+    settings.parse_layer(text.clone(), path.clone())?
+}
+
+/// Loads from explicit layer paths ("" skips a layer): defaults,
+/// then user, then project. This is the testable seam behind
+/// load(); tests point it at temp dirs.
+pub fn settings.load_from_paths(user_path: str, project_path: str) -> settings.Settings needs { std.sys.Fs } fails { settings.SettingsError } {
+    let s: settings.Settings = settings.default()
+    if user_path.len() > 0u64 {
+        let layer: settings.Layer = settings.read_layer(user_path.clone())?
+        s = settings.apply_layer(s.clone(), layer.clone(), "user".clone())
+    }
+    if project_path.len() > 0u64 {
+        let layer: settings.Layer = settings.read_layer(project_path.clone())?
+        s = settings.apply_layer(s.clone(), layer.clone(), "project".clone())
+    }
+    s
+}
+
+/// Loads layered settings for a working directory: user layer
+/// from $HOME (skipped when HOME is unset/empty), project layer
+/// from <cwd>/.dsh-blood/settings.json. Existing-but-broken files
+/// fail loud; missing files simply contribute no layer.
+pub fn settings.load(cwd: str) -> settings.Settings needs { std.sys.Fs, std.sys.Env } fails { settings.SettingsError } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    settings.load_from_paths(settings.user_settings_path(home.clone()), settings.project_settings_path(cwd.clone()))?
+}
+
+test "default() matches the pre-settings hardcoded fallbacks" {
+    let s: settings.Settings = settings.default()
+    assert s.model == "deepseek-v4-flash"
+    assert s.effort == "high"
+    assert s.base_url == "https://api.deepseek.com"
+    assert s.credential == ""
+    assert s.permission_timeout_s == 120u64
+    assert s.stream_max_s == 600u64
+    assert s.session_root == ""
+    assert s.compression == "zstd"
+    assert settings.source_of(s.clone(), "model") == "default"
+    assert settings.source_of(s.clone(), "nosuchfield") == ""
+    assert settings.user_settings_path("/home/x") == "/home/x/.dsh-blood/settings.json"
+    assert settings.user_settings_path("") == ""
+    assert settings.project_settings_path("/work") == "/work/.dsh-blood/settings.json"
+}
+
+test "layering: project wins per field, user fills the rest, sources track" {
+    let user: str = "{\"model\":\"user-model\",\"effort\":\"low\",\"permission_timeout_s\":45,\"credentials\":{\"ci\":\"CI_KEY\",\"shared\":{\"env\":\"SHARED_USER_ENV\"}},\"presets\":{\"fast\":{\"effort\":\"low\",\"stream_max_s\":60}}}"
+    let project: str = "{\"model\":\"proj-model\",\"credentials\":{\"shared\":\"SHARED_PROJ_ENV\"}}"
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer(user.clone(), "user.json")?, "user")
+    s = settings.apply_layer(s.clone(), settings.parse_layer(project.clone(), "proj.json")?, "project")
+    assert s.model == "proj-model"
+    assert settings.source_of(s.clone(), "model") == "project"
+    assert s.effort == "low"
+    assert settings.source_of(s.clone(), "effort") == "user"
+    assert s.permission_timeout_s == 45u64
+    assert s.base_url == "https://api.deepseek.com"
+    assert settings.source_of(s.clone(), "base_url") == "default"
+    // Credentials merge per name: project "shared" replaces user's.
+    assert settings.credential_env_var(s.clone(), "ci") == Option.Some { value: "CI_KEY".clone() }
+    assert settings.credential_env_var(s.clone(), "shared") == Option.Some { value: "SHARED_PROJ_ENV".clone() }
+    assert settings.credential_names(s.clone()) == "ci,shared"
+    assert settings.preset_names(s.clone()) == "fast"
+}
+
+test "null means unset in this layer and inherits the lower one" {
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"effort\":\"low\"}", "u.json")?, "user")
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"effort\":null,\"model\":\"m2\"}", "p.json")?, "project")
+    assert s.effort == "low"
+    assert settings.source_of(s.clone(), "effort") == "user"
+    assert s.model == "m2"
+}
+
+test "unknown keys, wrong types and bad values fail loud with file and field" {
+    let bad_key: bool = try {
+        let _ = settings.parse_layer("{\"bogus\":1}", "f.json")?
+        false
+    } catch { settings.SettingsError.UnknownKey { path, key } => path == "f.json" && key == "bogus", _ => false }
+    assert bad_key
+    let bad_type: bool = try {
+        let _ = settings.parse_layer("{\"model\":42}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { path, field } => path == "f.json" && field == "model", _ => false }
+    assert bad_type
+    let bad_num_str: bool = try {
+        let _ = settings.parse_layer("{\"permission_timeout_s\":\"30\"}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "permission_timeout_s", _ => false }
+    assert bad_num_str
+    let bad_num_neg: bool = try {
+        let _ = settings.parse_layer("{\"stream_max_s\":-5}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "stream_max_s", _ => false }
+    assert bad_num_neg
+    let bad_num_frac: bool = try {
+        let _ = settings.parse_layer("{\"stream_max_s\":1.5}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "stream_max_s", _ => false }
+    assert bad_num_frac
+    let bad_compression: bool = try {
+        let _ = settings.parse_layer("{\"compression\":\"zip\"}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "compression" && value == "zip", _ => false }
+    assert bad_compression
+    let bad_preset_key: bool = try {
+        let _ = settings.parse_layer("{\"presets\":{\"p\":{\"bogus\":1}}}", "f.json")?
+        false
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "presets.p.bogus", _ => false }
+    assert bad_preset_key
+    let bad_cred_shape: bool = try {
+        let _ = settings.parse_layer("{\"credentials\":{\"x\":{\"bogus\":\"Y\"}}}", "f.json")?
+        false
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "credentials.x.bogus", _ => false }
+    assert bad_cred_shape
+    let bad_cred_no_env: bool = try {
+        let _ = settings.parse_layer("{\"credentials\":{\"x\":{}}}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "credentials.x.env", _ => false }
+    assert bad_cred_no_env
+    let root_not_object: bool = try {
+        let _ = settings.parse_layer("[1,2]", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "(top level)", _ => false }
+    assert root_not_object
+}
+
+test "malformed JSON fails loud naming the file, never silently defaults" {
+    let msg: str = try {
+        let _ = settings.parse_layer("{\"model\":", "broken.json")?
+        "NOERROR".clone()
+    } catch { e => e.message() }
+    assert msg.contains("broken.json")
+    assert msg.contains("malformed")
+    assert msg != "NOERROR"
+}
+
+test "preset merge applies only set fields and unknown preset lists available" {
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"model\":\"base-model\",\"presets\":{\"fast\":{\"effort\":\"low\",\"stream_max_s\":60},\"deep\":{\"model\":\"deep-model\",\"credential\":\"ci\"}}}", "f.json")?, "project")
+    let fast: settings.Settings = settings.with_preset(s.clone(), "fast")?
+    assert fast.model == "base-model"
+    assert fast.effort == "low"
+    assert settings.source_of(fast.clone(), "effort") == "preset:fast"
+    assert fast.stream_max_s == 60u64
+    assert fast.permission_timeout_s == 120u64
+    let deep: settings.Settings = settings.with_preset(s.clone(), "deep")?
+    assert deep.model == "deep-model"
+    assert deep.credential == "ci"
+    let msg: str = try {
+        let _ = settings.with_preset(s.clone(), "nope")?
+        "NOERROR".clone()
+    } catch { e => e.message() }
+    assert msg.contains("unknown preset 'nope'")
+    assert msg.contains("fast")
+    assert msg.contains("deep")
+}
+
+test "summary renders names and sources but no secret-shaped content" {
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"credentials\":{\"ci\":\"CI_KEY\"}}", "f.json")?, "user")
+    let sum: str = settings.summary(s.clone())
+    assert sum.contains("model=deepseek-v4-flash (default)")
+    assert sum.contains("credentials=[ci]")
+    assert !sum.contains("fake-secret")
+}
+
+test "load_from_paths layers temp files and missing files mean defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-settings")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let user_path: str = std.path.join(td.path(), "user/settings.json")
+        let proj_path: str = std.path.join(td.path(), "proj/.dsh-blood/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "user"))?
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "proj/.dsh-blood"))?
+        std.sys.write_text(user_path.clone(), "{\"model\":\"u-model\",\"effort\":\"low\"}")?
+        std.sys.write_text(proj_path.clone(), "{\"model\":\"p-model\"}")?
+        let s: settings.Settings = settings.load_from_paths(user_path.clone(), proj_path.clone())?
+        assert s.model == "p-model"
+        assert s.effort == "low"
+        assert settings.source_of(s.clone(), "model") == "project"
+        // Missing files: pure defaults, no error.
+        let d: settings.Settings = settings.load_from_paths(std.path.join(td.path(), "nope/u.json"), std.path.join(td.path(), "nope/p.json"))?
+        assert d.model == "deepseek-v4-flash"
+        // Existing but malformed project file: loud, names the file.
+        std.sys.write_text(proj_path.clone(), "{oops")?
+        let msg: str = try {
+            let _ = settings.load_from_paths("".clone(), proj_path.clone())?
+            "NOERROR".clone()
+        } catch { e => e.message() }
+        assert msg.contains(proj_path.clone())
+        assert msg.contains("malformed")
+    }
+}
+
+test "load(cwd) picks up the project layer under cwd" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-settings-cwd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), ".dsh-blood"))?
+        std.sys.write_text(settings.project_settings_path(td.path()), "{\"model\":\"loaded-model\"}")?
+        let s: settings.Settings = settings.load(td.path().clone())?
+        assert s.model == "loaded-model"
+        assert settings.source_of(s.clone(), "model") == "project"
+    }
+}

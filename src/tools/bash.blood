@@ -4,7 +4,8 @@
 ///
 /// Hardening (review findings 1, 3, 4, 5):
 /// - Child env is a deny-list scrubbed copy of the inherited env (see
-///   `scrubbed_child_env`): names containing KEY/TOKEN/SECRET/PASSWORD/
+///   `scrubbed_child_env`, owned by the shared subprocess capability
+///   in src/subprocess/subprocess.blood and re-exported here): names containing KEY/TOKEN/SECRET/PASSWORD/
 ///   PASSWD/CREDENTIAL/AUTH/BEARER/JWT/SESSION, the exact handles
 ///   KUBECONFIG and SSH_AUTH_SOCK, GNUPG* names, dynamic-linker
 ///   injection vars (LD_PRELOAD, LD_LIBRARY_PATH, LD_DEBUG*, DYLD_*)
@@ -37,10 +38,6 @@ pub const tools.BASH_DEFAULT_TIMEOUT_MS: u64 = 120000u64;
 pub const tools.BASH_MAX_TIMEOUT_MS: u64 = 600000u64;
 pub const tools.BASH_STREAM_CAP_BYTES: u64 = 65536u64;
 
-priv const BASH_HEAD_BYTES: u64 = 32768u64;
-priv const BASH_TAIL_BYTES: u64 = 32768u64;
-priv const BASH_TAIL_SLACK: u64 = 65536u64;
-
 /// Clamps a model-supplied timeout: 0 (absent/invalid) gets the default,
 /// anything past the max gets the max.
 pub fn tools.clamp_timeout_ms(timeout_ms: u64) -> u64 {
@@ -72,102 +69,15 @@ pub fn tools.clamp_timeout_ms(timeout_ms: u64) -> u64 {
 ///   LD_DEBUG* name, any DYLD_* name.
 /// - Shell startup hooks: BASH_ENV, ENV, PROMPT_COMMAND.
 pub fn tools.env_name_denied(name: str) -> bool {
-    let up: str = std.text.ascii_upper_str(name.clone())
-    if up.contains("KEY") {
-        return true
-    }
-    if up.contains("TOKEN") {
-        return true
-    }
-    if up.contains("SECRET") {
-        return true
-    }
-    if up.contains("PASSWORD") {
-        return true
-    }
-    if up.contains("PASSWD") {
-        return true
-    }
-    if up.contains("CREDENTIAL") {
-        return true
-    }
-    if up.contains("AUTH") {
-        return true
-    }
-    if up.contains("BEARER") {
-        return true
-    }
-    if up.contains("JWT") {
-        return true
-    }
-    if up.contains("SESSION") {
-        return true
-    }
-    if up == "LD_PRELOAD" || up == "LD_LIBRARY_PATH" || up == "BASH_ENV" || up == "ENV" || up == "PROMPT_COMMAND" || up == "KUBECONFIG" || up == "SSH_AUTH_SOCK" {
-        return true
-    }
-    if up.starts_with("LD_DEBUG") || up.starts_with("DYLD_") || up.starts_with("GNUPG") {
-        return true
-    }
-    false
+    subprocess.env_name_denied(name.clone())
 }
 
 /// Builds the `KEY=value` child env from inherited pairs, dropping every
-/// denied name and keeping the rest (PATH, HOME, LANG, ...) so the shell
-/// stays useful. Residual risk: this is a deny-list, not a whitelist. A
-/// secret exported under a custom name that matches none of the patterns
-/// (e.g. `MYHOOK`) still passes through, and bash itself is not confined:
-/// the root only pins the cwd, command text can read files anywhere the
-/// process can. Operators must not export credentials under non-obvious
-/// names in the agent env, and must not mistake this scrub for a sandbox.
+/// denied name. Delegates to the subprocess capability, which owns the
+/// scrub (see subprocess.scrubbed_child_env for the residual-risk note);
+/// kept under the historic tools.bash name for existing callers/tests.
 pub fn tools.scrubbed_child_env(pairs: Vec<(str, str)>) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    for pair in pairs {
-        if !tools.env_name_denied(pair.0.clone()) {
-            let entry: str = pair.0.clone()
-            entry.push("=")
-            entry.push(pair.1.clone())
-            out.push(entry.clone())
-        }
-    }
-    out
-}
-
-/// Feeds one read chunk into the capped accumulator: head keeps the first
-/// `BASH_HEAD_BYTES`, tail keeps the last `BASH_TAIL_BYTES` (trimmed lazily
-/// past the slack), and the returned total counts every byte seen so the
-/// render can report exactly how much was dropped.
-priv fn feed_stream(mut head: std.bytes.Bytes, mut tail: std.bytes.Bytes, total: u64, chunk: [u8]) -> u64 {
-    if chunk.len() == 0u64 {
-        return total
-    }
-    if head.len() < BASH_HEAD_BYTES {
-        let room: u64 = BASH_HEAD_BYTES - head.len()
-        let take: u64 = if chunk.len() < room { chunk.len() } else { room }
-        head.push_bytes(chunk[0u64..take])
-    }
-    tail.push_bytes(chunk)
-    if tail.len() > BASH_TAIL_SLACK {
-        tail.consume(tail.len() - BASH_TAIL_BYTES)
-    }
-    total + chunk.len()
-}
-
-priv fn materialize_stream(head: std.bytes.Bytes, tail: std.bytes.Bytes, total: u64) -> str {
-    if total == 0u64 {
-        return "".clone()
-    }
-    // Up to the cap the tail buffer still holds the whole stream (it is
-    // only trimmed once it passes BASH_TAIL_SLACK), so render it verbatim.
-    if total <= tools.BASH_STREAM_CAP_BYTES {
-        return std.text.from_utf8_lossy(tail.view_of())
-    }
-    let out: str = std.text.from_utf8_lossy(head.view_of())
-    out.push("\n[truncated: showing first ${BASH_HEAD_BYTES} and last ${BASH_TAIL_BYTES} of ${total} bytes]\n")
-    let tail_len: u64 = tail.len()
-    let tail_from: u64 = if tail_len > BASH_TAIL_BYTES { tail_len - BASH_TAIL_BYTES } else { 0u64 }
-    out.push(std.text.from_utf8_lossy(tail.view_range(tail_from, tail_len)))
-    out
+    subprocess.scrubbed_child_env(pairs.clone())
 }
 
 /// Renders one foreground result. `exit_code` < 0 means no exit code
@@ -247,159 +157,21 @@ priv fn tools.bash_core(
             .Ok(p) => p,
         }
     }
-    let cmd: std.sys.Command = std.sys.shell_command(command.clone())
-    cmd.env = Option.Some { value: tools.scrubbed_child_env(std.sys.Env.vars()) }
-    if effective_workdir.len() > 0u64 {
-        std.sys.in_dir(mut cmd, effective_workdir.clone())
+    // Delegates to the shared subprocess capability (own_group spawn,
+    // scrubbed env, head+tail capped incremental reads, spare cancel
+    // poll, timeout group-abort). Render format and error surface are
+    // unchanged: spawn failure and infra failure map to the historic
+    // error texts, everything else renders through render_bash.
+    let r: subprocess.Result = subprocess.run_shell(command.clone(), effective_workdir.clone(), limit_ms, cancel)
+    if r.error == "spawn" {
+        return tools.Outcome { text: "Error: cannot spawn shell for command", is_error: true }
     }
-    // own_group: the child leads its own process group, and IoChild.abort()
-    // kills the negative pgid, so grandchildren (background jobs) die with
-    // the leader on timeout instead of being orphaned.
-    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Pipe,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        own_group: true,
-        reset_sigpipe: true,
-    }
-    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, opts) {
-        .Ok(c) => c,
-        .Err(_) => return tools.Outcome { text: "Error: cannot spawn shell for command", is_error: true },
-    }
-    child.close_stdin()
-    let head_out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let tail_out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let head_err: std.bytes.Bytes = std.bytes.Bytes.new()
-    let tail_err: std.bytes.Bytes = std.bytes.Bytes.new()
-    let scratch_out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let scratch_err: std.bytes.Bytes = std.bytes.Bytes.new()
-    let total_out: u64 = 0u64
-    let total_err: u64 = 0u64
-    let started: u64 = std.sys.Clock.now()
-    let timed_out: bool = false
-    let cancelled: bool = false
-    let infra_error: bool = false
-    let exit_code: i64 = -1i64
-    let signal: u64 = 0u64
-    let exited: bool = false
-    while !exited {
-        let now_ns: u64 = std.sys.Clock.now()
-        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
-        if elapsed_ms > limit_ms {
-            timed_out = true
-            break
-        }
-        // Cancel poll between slices: the stdout read below blocks at
-        // most 50ms and the stderr read 1ms, so a token set mid-run is
-        // honored within ~51ms of being set (budget: ~200ms).
-        if std.sync.Atomic.load(cancel, std.sync.Ordering.Acquire) {
-            cancelled = true
-            break
-        }
-        let n_out: u64 = match try child.read_stdout_within(mut scratch_out, 50_000_000u64) {
-            .Ok(n) => n,
-            .Err(e) => {
-                match e.kind {
-                    std.sys.IoKind.TimedOut => 0u64,
-                    _ => {
-                        infra_error = true
-                        0u64
-                    },
-                }
-            },
-        }
-        if n_out > 0u64 {
-            total_out = tools.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
-            scratch_out.clear()
-        }
-        if infra_error {
-            break
-        }
-        let n_err: u64 = match try child.read_stderr_within(mut scratch_err, 1_000_000u64) {
-            .Ok(n) => n,
-            .Err(e) => {
-                match e.kind {
-                    std.sys.IoKind.TimedOut => 0u64,
-                    _ => {
-                        infra_error = true
-                        0u64
-                    },
-                }
-            },
-        }
-        if n_err > 0u64 {
-            total_err = tools.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
-            scratch_err.clear()
-        }
-        if infra_error {
-            break
-        }
-        match try child.try_wait() {
-            .Ok(.Some(exit)) => {
-                exited = true
-                match exit {
-                    std.sys.Exit.Code { code } => exit_code = code.to_i64(),
-                    std.sys.Exit.Signal { number } => signal = number.to_u64(),
-                    std.sys.Exit.Unknown => (),
-                }
-            },
-            .Ok(.None) => (),
-            .Err(_) => {
-                infra_error = true
-            },
-        }
-    }
-    if timed_out || cancelled {
-        child.abort()
-    } else if infra_error {
-        child.abort()
+    if r.error == "infra" {
         return tools.Outcome { text: "Error: command execution failed", is_error: true }
-    } else {
-        // Drain whatever is still buffered in the pipes after exit.
-        let drain_rounds: u64 = 0u64
-        while drain_rounds < 1000u64 {
-            let a: u64 = match try child.read_stdout_some(mut scratch_out) {
-                .Ok(n) => n,
-                .Err(_) => 0u64,
-            }
-            if a > 0u64 {
-                total_out = tools.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
-                scratch_out.clear()
-            }
-            let b: u64 = match try child.read_stderr_some(mut scratch_err) {
-                .Ok(n) => n,
-                .Err(_) => 0u64,
-            }
-            if b > 0u64 {
-                total_err = tools.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
-                scratch_err.clear()
-            }
-            if a == 0u64 && b == 0u64 {
-                break
-            }
-            drain_rounds = drain_rounds + 1u64
-        }
-        let out: std.sys.Output = match try std.sys.IoChild.close(move child) {
-            .Ok(o) => o,
-            .Err(_) => return tools.Outcome { text: "Error: command execution failed", is_error: true },
-        }
-        if out.stdout.len() > 0u64 {
-            let ob: [u8] = out.stdout.clone()
-            total_out = tools.feed_stream(mut head_out, mut tail_out, total_out, ob)
-        }
-        if out.stderr.len() > 0u64 {
-            let eb: [u8] = out.stderr.clone()
-            total_err = tools.feed_stream(mut head_err, mut tail_err, total_err, eb)
-        }
-        if out.timed_out {
-            timed_out = true
-        }
     }
-    let stdout: str = tools.materialize_stream(head_out.clone(), tail_out.clone(), total_out)
-    let stderr: str = tools.materialize_stream(head_err.clone(), tail_err.clone(), total_err)
     tools.Outcome {
-        text: tools.render_bash(stdout, stderr, exit_code, signal, timed_out, cancelled, limit_ms),
-        is_error: cancelled,
+        text: tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, r.timed_out, r.cancelled, limit_ms),
+        is_error: r.cancelled,
     }
 }
 
