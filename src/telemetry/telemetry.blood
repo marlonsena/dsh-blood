@@ -386,20 +386,32 @@ priv fn telemetry.tstr(v: std.json.Value, key: str) -> str {
     }
 }
 
-priv fn telemetry.twait_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+/// Polls until `path` exists AND reads back non-blank content (up to
+/// ~30s, matching mcp_client.test_wait_file's budget), returning the
+/// content seen. Existence alone is not enough: the capture server
+/// creates the ready file with open('w') before writing the port, so
+/// an exists-only wait can read an empty file; and a cold python3 on
+/// macos-latest needs well over the old 5s (100x50ms) budget before
+/// it writes anything at all (the identical MCP fake-server test,
+/// with a 600x50ms wait, passes there).
+priv fn telemetry.twait_content(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let tries: u64 = 0u64
-    while tries < 100u64 {
-        let ready_now: bool = try {
-            std.sys.Fs.exists(path.clone())?
+    let content: str = "".clone()
+    while tries < 600u64 {
+        let seen: str = try {
+            std.sys.Fs.read_text(path.clone())?
         } catch {
-            std.sys.IoError { .. } => false,
+            std.sys.IoError { .. } => "".clone(),
+            std.Malformed { .. } => "".clone(),
         }
-        if ready_now {
-            break
+        if seen.trim().len() > 0u64 {
+            return seen
         }
+        content = seen
         tries = tries + 1u64
         std.sys.Clock.sleep(std.time.nanos(50000000u64))
     }
+    content
 }
 
 test "session_id_hash is the first 16 hex of sha256 (known vector)" {
@@ -559,13 +571,7 @@ test "flush_test posts the payload to a loopback capture server" {
                 return
             },
         }
-        telemetry.twait_file(ready_path.clone())
-        let port: str = try {
-            std.sys.Fs.read_text(ready_path.clone())?
-        } catch {
-            std.sys.IoError { .. } => "".clone(),
-            std.Malformed { .. } => "".clone(),
-        }
+        let port: str = telemetry.twait_content(ready_path.clone())
         let port_t: str = port.trim().clone()
         assert port_t.len() > 0u64
         let url: str = "http://127.0.0.1:${port_t}/v1/traces"
@@ -575,13 +581,7 @@ test "flush_test posts the payload to a loopback capture server" {
         events.push(telemetry.tool_completed("bash", 5200u64, 5300u64, true))
         events.push(telemetry.turn_ended(5100u64, 6000u64, 2u64, 1u64, "completed"))
         assert telemetry.flush_test(url.clone(), events.clone())
-        telemetry.twait_file(capture_path.clone())
-        let body: str = try {
-            std.sys.Fs.read_text(capture_path.clone())?
-        } catch {
-            std.sys.IoError { .. } => "".clone(),
-            std.Malformed { .. } => "".clone(),
-        }
+        let body: str = telemetry.twait_content(capture_path.clone())
         assert body.len() > 0u64
         assert !body.contains("\"arguments\"")
         // Consume the linear child before any `?` below can exit.
