@@ -597,6 +597,110 @@ def main() -> int:
             items = env["result"]["value"]["items"]
             check("session/list sees created session",
                   len(items) == 1 and items[0]["sessionId"] == sid, json.dumps(env))
+            _, env = srv.post("/api/settings/describe",
+                              {"type": "client-request", "rpcId": "r-desc",
+                               "method": "settings/describe", "payload": {"args": {}}})
+            desc = env["result"]["value"]
+            ns0 = desc["namespaces"][0]
+            check("settings/describe real payload (upstream shape)",
+                  env["result"]["ok"] is True
+                  and desc["writable"] is False and desc["hasDocument"] is False
+                  and ns0["ns"] == "dsh-blood" and ns0["applies"] == "live"
+                  and ns0["revision"] == 0 and isinstance(ns0["schema"], dict)
+                  and isinstance(ns0["value"].get("model"), str)
+                  and bool(ns0["value"]["model"])
+                  and "summary" in ns0["value"]
+                  and any(s.get("path") == ["apiKey"]
+                          and isinstance(s.get("set"), bool) for s in ns0["secrets"]),
+                  json.dumps(env))
+            secret = os.environ.get("DEEPSEEK_API_KEY", "")
+            check("settings/describe carries no secret value",
+                  not secret or secret not in json.dumps(env))
+
+            def cmd(line, rpc):
+                _st, e = srv.post("/api/commands/execute",
+                                  {"type": "client-request", "rpcId": rpc,
+                                   "method": "commands/execute",
+                                   "payload": {"args": {"agentId": sid,
+                                                        "line": line}}})
+                return e
+
+            def cmd_result(env):
+                return env["result"]["value"]["result"]
+
+            _, env = srv.post("/api/commands/list",
+                              {"type": "client-request", "rpcId": "r-clist",
+                               "method": "commands/list",
+                               "payload": {"args": {"agentId": sid}}})
+            cmds = env["result"]["value"]
+            names = [c.get("name") for c in cmds]
+            check("commands/list contains expected ids",
+                  env["result"]["ok"] is True
+                  and {"compact", "doctor", "goal", "goal_start",
+                       "goal_complete", "goal_block", "model", "plan",
+                       "todo", "echo"} <= set(names)
+                  and all(isinstance(c.get("name"), str)
+                          and isinstance(c.get("description"), str) for c in cmds),
+                  json.dumps(env))
+            _, env = srv.post("/api/commands/list",
+                              {"type": "client-request", "rpcId": "r-clist2",
+                               "method": "commands/list",
+                               "payload": {"args": {"agentId": "gw-no-such-session"}}})
+            check("commands/list unknown session -> session/not-found",
+                  env["result"]["ok"] is False
+                  and env["result"]["error"]["code"] == "session/not-found",
+                  json.dumps(env))
+            env = cmd("/doctor", "r-cdoc")
+            check("commands/execute doctor returns text",
+                  env["result"]["ok"] is True
+                  and cmd_result(env)["kind"] == "success"
+                  and "model=" in cmd_result(env).get("text", ""),
+                  json.dumps(env))
+            env = cmd("/model deepseek-v4-pro", "r-cmod")
+            check("commands/execute model selects",
+                  cmd_result(env)["kind"] == "success"
+                  and "deepseek-v4-pro" in cmd_result(env).get("text", ""),
+                  json.dumps(env))
+            env = cmd("/nope", "r-cunk")
+            check("commands/execute unknown -> named error, no crash",
+                  env["result"]["ok"] is True
+                  and cmd_result(env)["kind"] == "error"
+                  and "unknown command" in cmd_result(env).get("text", ""),
+                  json.dumps(env))
+            env = cmd("/compact", "r-ccomp")
+            check("commands/execute compact -> structured unavailable",
+                  cmd_result(env)["kind"] == "error"
+                  and "not implemented" in cmd_result(env).get("text", ""),
+                  json.dumps(env))
+            env = cmd("/goal ship the smoke goal", "r-cgoal")
+            check("commands/execute goal start success",
+                  cmd_result(env)["kind"] == "success"
+                  and "active" in cmd_result(env).get("text", ""),
+                  json.dumps(env))
+            env = cmd("/goal", "r-cgoal2")
+            check("commands/execute goal view derives from log",
+                  cmd_result(env)["kind"] == "success"
+                  and "ship the smoke goal" in cmd_result(env).get("text", ""),
+                  json.dumps(env))
+            env = cmd("/goal complete smoke evidence", "r-cgoal3")
+            check("commands/execute goal complete success",
+                  cmd_result(env)["kind"] == "success"
+                  and "complete" in cmd_result(env).get("text", ""),
+                  json.dumps(env))
+            _, env = srv.post("/api/session/page",
+                              {"type": "client-request", "rpcId": "r-gpage",
+                               "method": "session/page",
+                               "payload": {"args": {"address": {"kind": "session", "sessionId": sid}}}})
+            page_text = json.dumps(env)
+            check("goal tool pair landed in session log",
+                  "goal_start" in page_text and "goal_complete" in page_text,
+                  page_text[:400])
+            env = cmd("/plan sketch the smoke layout", "r-cplan")
+            check("commands/execute plan enter+propose success",
+                  cmd_result(env)["kind"] == "success", json.dumps(env))
+            env = cmd("/plan off", "r-cplan2")
+            check("commands/execute plan off success",
+                  cmd_result(env)["kind"] == "success", json.dumps(env))
         except Exception as e:  # noqa: BLE001
             check("unary dispatch", False, repr(e))
 
