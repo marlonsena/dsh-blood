@@ -225,4 +225,10 @@ Local: `blood check .` ok, `blood test .` 367 passed 0 failed
    `catch {}`, and the restored function never existed. Fix: dump
    re-wraps as `function <name> {<definition>}`. Verified with real
    pwsh 7.4.6: gated test 3/3 with pwsh on PATH, full suite 413
-   passed with and without pwsh on PATH.
+   passed with and without pwsh on PATH. CI 52126700028: gated test
+   green on ubuntu+macos (ubuntu Test fully green; macos 412/413).
+   Remaining red is pre-existing/outside pwsh.blood: macos
+   `telemetry.flush_test` loopback assert (telemetry.blood:570,
+   also failing in 52126081470) and ubuntu Lint warnings in
+   agent/settings/tools/lsp (newly exposed once Test passed;
+   pwsh.blood itself is lint-clean).
