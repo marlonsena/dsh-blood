@@ -1924,7 +1924,7 @@ priv fn agent.merge_child_sequential(parent: agent.ApprovalPolicy, child: agent.
 /// is instead recorded as a footer note on the result text the
 /// parent receives. ACP/CLI subagent variants do not route
 /// through this helper and fire neither event in v1.
-priv fn agent.run_child_turn(ctx: agent.RunCtx, root: str, agent_type: str, child_policy: agent.ApprovalPolicy, child_session_id: str, prompt_text: str, append: bool, turn_no: u64, max_turns: u64) -> (Result<str, str>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn agent.run_child_turn(ctx: agent.RunCtx, root: str, agent_type: str, child_policy: agent.ApprovalPolicy, child_session_id: str, prompt_text: str, append: bool, turn_no: u64, max_turns: u64) -> (Result<str, str>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let start_dec: hooks.HookDecision = hooks.run_event_hooks(child_policy.ext_hooks.clone(), "SubagentStart", agent_type.clone(), hooks.subagent_start_payload(agent_type.clone(), prompt_text.clone(), root.clone()), root.clone())
     if !start_dec.allowed {
         let why: str = if start_dec.reason.len() > 0u64 { start_dec.reason.clone() } else { "blocked by hook".clone() }
@@ -1958,6 +1958,51 @@ priv fn agent.run_child_turn(ctx: agent.RunCtx, root: str, agent_type: str, chil
     } else {
         (Result.Err(final_text), evolved, turns)
     }
+}
+
+// --- Parallel workflow steps (phase 5) --------------------------------------
+//
+// Real parallel fork execution for `mode == "parallel"` under an
+// allow_all parent policy (see the workflow arm in
+// dispatch_with_terminals and workflow.blood's header). A heap job
+// (child policy clone included) cannot be moved into a fork and a
+// borrowed capture escapes the loop, so jobs travel through one
+// unbounded Channel declared outside the fork loop: the parent sends
+// every pre-allocated job before forking, each worker receives
+// exactly one (`recv` on the borrowed channel, the std sync test
+// pattern), and the channel is released after the scope joins. The
+// per-child `provide { std.sys.Env.Snapshot }` sits in the fork body
+// because the host Env layer is non-shareable across pool threads
+// (probe evidence in workflow.blood's header); the other host
+// services (Fs/Stdio/Process/Clock/Random) are stateless and ride
+// the ambient layers. Each job carries its own child session id and
+// a fresh session file via run_once_impl, exactly like a sequential
+// step.
+
+/// One parallel workflow step, transferred parent -> worker through
+/// the jobs channel. `idx` is the 0-based step index so results
+/// join back in step order regardless of completion order.
+pub struct agent.WfJob {
+    pub idx: u64 = 0u64,
+    pub ctx: agent.RunCtx = agent.RunCtx {},
+    pub root: str = "",
+    pub agent_type: str = "general",
+    pub child_policy: agent.ApprovalPolicy = agent.ApprovalPolicy {},
+    pub child_session_id: str = "",
+    pub prompt: str = "",
+}
+
+/// Worker body for one parallel workflow fork: receives one job from
+/// the shared jobs channel and runs its child turn (fresh session
+/// file, SubagentStart/Stop hooks inside run_child_turn). Returns
+/// the job index, the child result text (Err carries the rendered
+/// RunError, like run_child_turn), the evolved child policy and the
+/// provider steps used, for the parent's merge-back.
+priv fn agent.run_wf_job(ch: std.sync.Channel<agent.WfJob>) -> (u64, Result<str, str>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let job: agent.WfJob = ch.recv() ?? agent.WfJob {}
+    let ji: u64 = job.idx
+    let (r, pol, turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(job.ctx.clone(), job.root.clone(), job.agent_type.clone(), job.child_policy.clone(), job.child_session_id.clone(), job.prompt.clone(), false, 1u64, agent.SUBAGENT_DEFAULT_MAX_TURNS)
+    (ji, r, pol, turns)
 }
 
 // --- ACP subagent variant (phase 3) ---------------------------------------
@@ -2454,7 +2499,7 @@ priv fn agent.run_cli_subagent(agent_type: str, root: str, prompt_text: str, pol
 /// every other tool returns the registry untouched. The caller
 /// owns closing it once (`lsp.close_all`); `dispatch_full` delegates
 /// with an empty registry and closes whatever it created.
-pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, move mcp_clients: Vec<mcp_client.Session>, move lsps: Vec<lsp.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, move mcp_clients: Vec<mcp_client.Session>, move lsps: Vec<lsp.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     let policy: agent.ApprovalPolicy = policy_in.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
@@ -2841,12 +2886,15 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         // Workflow/ralph spawn (phase 5): approval, hooks and guard
         // recording above already applied as usual, so the workflow
         // and ralph tools themselves are consulted/hooked/guarded
-        // exactly like every other tool. Parallel mode is accepted
-        // and recorded but executed sequentially: the fork wiring
-        // blocker is the needs{Tasks} cascade documented with probe
-        // evidence in workflow.blood's header (not the .Scheduler
-        // cap, which package.blood already grants), so sequential
-        // {{steps.N}} substitution semantics are preserved here.
+        // exactly like every other tool. Parallel mode executes for
+        // real (one fork per step, see run_wf_job above) only under
+        // an allow_all parent policy with no acp steps: allow_all
+        // never consults stdin/mailbox, so children need no shared
+        // approval round-trips, and {{steps.N}} placeholders are
+        // rejected upfront because no earlier output exists yet.
+        // Every other parallel request keeps the sequential fallback
+        // ({{steps.N}} substitution keeps sequential semantics) and
+        // the result header records requested vs executed mode.
         "workflow" => {
             match workflow.parse_args(call.arguments.clone()) {
                 .Err(message) => tools.Outcome { text: message, is_error: true },
@@ -2862,6 +2910,96 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
                         tools.Outcome { text: "Error: workflow tool requires loop context (no provider credentials threaded into dispatch)", is_error: true }
                     } else if workflow.workflow_readonly_denial(wf.clone(), policy.read_only) {
                         tools.Outcome { text: "Error: workflow is not allowed in a read-only session: a step with agent_type 'general' or 'acp' could write past the read-only boundary; use agent_type 'explore' for every step in a read-only session", is_error: true }
+                    } else if wf.mode.clone() == "parallel" && policy.mode.clone() == "allow_all" && !workflow.workflow_has_acp_step(wf.clone()) {
+                        match workflow.first_placeholder_step(wf.clone()) {
+                            .Some(bad_idx) => tools.Outcome { text: "Error: tool arguments: field 'steps[${bad_idx}]' prompt contains a {{steps.N}} placeholder, which mode 'parallel' cannot resolve because steps run concurrently and no earlier step output exists yet; remove the placeholder or use mode 'sequential'", is_error: true },
+                            .None => {
+                                // Real parallel execution: pre-allocate
+                                // every child session id and policy clone
+                                // in this sequential parent loop (counter
+                                // increments never race), send the jobs,
+                                // then fork one worker per step and join
+                                // in step (creation) order. Concurrency
+                                // cap is the literal scope bound; the
+                                // fork count is the step count (<= 25).
+                                let labels: Vec<str> = Vec.new()
+                                let child_ids: Vec<str> = Vec.new()
+                                let jobs_ch: std.sync.Channel<agent.WfJob> = std.sync.Channel.new(0u64)
+                                let base_id: str = if ctx.session_id.len() > 0u64 {
+                                    ctx.session_id.clone()
+                                } else if policy.session_id.len() > 0u64 {
+                                    policy.session_id.clone()
+                                } else {
+                                    "subagent".clone()
+                                }
+                                for i in 0u64..wf.steps.len() {
+                                    let step: workflow.Step = wf.steps.get_cloned(i) ?? workflow.Step {}
+                                    policy.subagent_counter = policy.subagent_counter + 1u64
+                                    let child_session_id: str = agent.subagent_session_id(base_id.clone(), policy.subagent_counter)
+                                    let child_policy: agent.ApprovalPolicy = agent.child_policy(policy.clone(), step.agent_type.clone())
+                                    let label: str = if step.label.len() > 0u64 { step.label.clone() } else { "${i + 1u64}".clone() }
+                                    labels.push(label)
+                                    child_ids.push(child_session_id.clone())
+                                    let job: agent.WfJob = agent.WfJob { idx: i, ctx: ctx.clone(), root: root.clone(), agent_type: step.agent_type.clone(), child_policy, child_session_id, prompt: step.prompt.clone() }
+                                    jobs_ch.send(move job)
+                                }
+                                let joined: Vec<(u64, Result<str, str>, agent.ApprovalPolicy, u64)> = Vec.new()
+                                scope(max_concurrency = 25) {
+                                    let tasks: Vec<std.tasks.Task<(u64, Result<str, str>, agent.ApprovalPolicy, u64), std.tasks.NoError>> = Vec.new()
+                                    for i in 0u64..wf.steps.len() {
+                                        let t: std.tasks.Task<(u64, Result<str, str>, agent.ApprovalPolicy, u64), std.tasks.NoError> = fork { provide { std.sys.Env.Snapshot } { agent.run_wf_job(jobs_ch) } }
+                                        tasks.push_linear(move t)
+                                    }
+                                    for t in move tasks {
+                                        match std.tasks.Task.join<(u64, Result<str, str>, agent.ApprovalPolicy, u64), std.tasks.NoError>(move t) {
+                                            .Ok(v) => joined.push_linear(move v),
+                                            .Err(_) => joined.push((999999u64, Result.Err("parallel step join failed".clone()), policy.clone(), 0u64)),
+                                        }
+                                    }
+                                }
+                                std.sync.Channel.release(move jobs_ch)
+                                // Merge back in step order: the
+                                // request-id counter is the max over
+                                // children, cancelled is the OR, the
+                                // subagent counter keeps the parent's
+                                // pre-allocated end value and stdin_buf
+                                // is untouched (allow_all children
+                                // never read it).
+                                let results: Vec<workflow.StepResult> = Vec.new()
+                                let max_request: u64 = policy.next_request_id
+                                let any_cancelled: bool = policy.cancelled
+                                for i in 0u64..wf.steps.len() {
+                                    let label: str = labels.get_cloned(i) ?? "${i + 1u64}".clone()
+                                    let child_sid: str = child_ids.get_cloned(i) ?? ""
+                                    let found: bool = false
+                                    for entry in joined.clone() {
+                                        let (eidx, eres, epol, _eturns): (u64, Result<str, str>, agent.ApprovalPolicy, u64) = entry.clone()
+                                        if eidx == i && !found {
+                                            found = true
+                                            if epol.next_request_id > max_request {
+                                                max_request = epol.next_request_id
+                                            }
+                                            if epol.cancelled {
+                                                any_cancelled = true
+                                            }
+                                            match eres.clone() {
+                                                .Ok(text) => results.push(workflow.StepResult { label: label.clone(), text: text.clone(), is_error: false }),
+                                                .Err(message) => results.push(workflow.StepResult { label: label.clone(), text: "Error: subagent session ${child_sid} failed: ${message}", is_error: true }),
+                                            }
+                                        }
+                                    }
+                                    if !found {
+                                        results.push(workflow.StepResult { label: label.clone(), text: "Error: subagent session ${child_sid} failed: parallel step did not return a result", is_error: true })
+                                    }
+                                }
+                                policy.next_request_id = max_request.clone()
+                                if any_cancelled {
+                                    policy.cancelled = true
+                                }
+                                let (rendered, ok_count): (str, u64) = workflow.render_results(wf.mode.clone(), "parallel".clone(), results.clone())
+                                tools.Outcome { text: rendered, is_error: ok_count == 0u64 }
+                            },
+                        }
                     } else {
                         let results: Vec<workflow.StepResult> = Vec.new()
                         let outputs: Vec<str> = Vec.new()
@@ -3000,7 +3138,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
 /// use `dispatch_with_terminals` directly and thread (and
 /// finally close) the registry themselves; run_once_impl does
 /// exactly that.
-pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     let (outcome, policy2, pbash2, terms2, pws2, mcp2, lsps2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), call.clone(), policy.clone(), move pbash, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), ctx.clone())
     terminal.close_all(move terms2)
     pwsh_persistent.close(move pws2)
@@ -3014,7 +3152,7 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
 /// context" (after approval/hook/guard, like every other tool).
 /// Kept for existing threaded-pbash callers and tests; run loops
 /// must use `dispatch_full` so subagents can spawn.
-priv fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     agent.dispatch_full(root.clone(), call.clone(), policy.clone(), move pbash, agent.RunCtx {})
 }
 
@@ -3027,7 +3165,7 @@ priv fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, pol
 /// persistent shell across calls use `dispatch_with_policy_and_pbash`
 /// directly and thread (and finally close) the session themselves;
 /// run_once_impl does exactly that.
-priv fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     let (outcome, policy2, pbash): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), call.clone(), policy.clone(), bash_persistent.Session {})
     bash_persistent.close(move pbash)
     (outcome, policy2)
@@ -3038,7 +3176,7 @@ priv fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent
 /// choice at this call site, not a default: ACP must use
 /// `client_policy` via `dispatch_with_policy`, and new callers must
 /// choose their policy explicitly there too.
-priv fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     let (outcome, _pol): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), agent.allow_all_policy())
     outcome
 }
@@ -3048,7 +3186,7 @@ priv fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome 
 /// with an error instead of running unconfined. Like `dispatch_in_root`
 /// it names `allow_all_policy()` explicitly; it is not a safe default
 /// for new callers (ACP uses `client_policy`).
-pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     let root: str = match std.sys.Env.var("PWD") {
         .Some(p) => p,
         .None => "".clone(),
@@ -3590,7 +3728,7 @@ priv fn agent.run_once_impl(
     append: bool,
     turn_no: u64,
     max_turns: u64,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let policy: agent.ApprovalPolicy = policy_in.clone()
     policy.cancelled = false
     agent.clear_cancel_sentinel(policy.clone())
@@ -4344,7 +4482,7 @@ pub fn agent.run_once_with_policy(
     session_id: str,
     user_prompt: str,
     policy: agent.ApprovalPolicy,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, Vec.new(), policy, false, 1u64, agent.MAX_TURNS)
     (r, pol)
 }
@@ -4365,7 +4503,7 @@ pub fn agent.run_once_with_policy_appending(
     user_prompt: str,
     policy: agent.ApprovalPolicy,
     turn_no: u64,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, Vec.new(), policy, true, turn_no, agent.MAX_TURNS)
     (r, pol)
 }
@@ -4386,7 +4524,7 @@ pub fn agent.run_once_with_policy_appending_attachments(
     attachments: Vec<wire.AttachmentRef>,
     policy: agent.ApprovalPolicy,
     turn_no: u64,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, attachments, policy, true, turn_no, agent.MAX_TURNS)
     (r, pol)
 }
@@ -4405,7 +4543,7 @@ pub fn agent.run_once(
     session_root: str,
     session_id: str,
     user_prompt: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { deepseek.ProviderError, std.sys.IoError, std.Malformed } {
     let (r, _policy): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, session_root, session_id, user_prompt, agent.allow_all_policy())
     match r {
         .Ok(t) => t,
@@ -4506,7 +4644,7 @@ test "assistant_data stores reasoning signature id and encrypted_content on the 
 /// session (id compat-fixture-1, cwd /tmp/dsh-blood-compat-cwd) through
 /// the real builders and writer; otherwise a no-op pass.
 test "compat fixture session writes a v4 zstd session when env root is set" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root: str = match std.sys.Env.var("DSH_BLOOD_COMPAT_OUT") {
             .Some(s) => s,
             .None => "",
@@ -4547,7 +4685,7 @@ test "compat fixture session writes a v4 zstd session when env root is set" {
 /// user/message carries an upstream-shaped image block, plus the real
 /// sidecar file through session.write_attachment; otherwise a no-op.
 test "image fixture session writes a v4 zstd session with image block when env root is set" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root: str = match std.sys.Env.var("DSH_BLOOD_IMAGE_COMPAT_OUT") {
             .Some(s) => s,
             .None => "",
@@ -4597,7 +4735,7 @@ test "tool_result_data escapes provider supplied call id" {
 }
 
 test "suffix derivation equals full fold on a multi-turn fixture log" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-suffix")?
         defer std.r#test.TempDir.close_quiet(move td)
         let w: session.Writer = session.open_with_mode(td.path(), "/work/proj", "sess-suffix", 20000u64, "zstd")?
@@ -4643,7 +4781,7 @@ test "suffix derivation equals full fold on a multi-turn fixture log" {
 }
 
 test "dispatch_in_root confines read and bash workdir to the root" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-confine")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -4664,7 +4802,7 @@ test "dispatch_in_root confines read and bash workdir to the root" {
 }
 
 test "dispatch rejects malformed tool arguments naming the field" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-args")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = td.path()
@@ -4715,7 +4853,7 @@ priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
 }
 
 test "dispatch plan gate blocks mutating tools in plan mode and todo records state" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
     let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-plan")?
     defer std.r#test.TempDir.close_quiet(move td)
     let root: str = td.path()
@@ -4753,7 +4891,7 @@ test "dispatch plan gate blocks mutating tools in plan mode and todo records sta
 }
 
 test "approval hook: reject prevents bash execution, allow executes, cancel preset prevents" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-approval")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = td.path()
@@ -4787,7 +4925,7 @@ test "approval hook: reject prevents bash execution, allow executes, cancel pres
 }
 
 test "approval consult pure modes deny by default where required" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"ls\",\"description\":\"list\"}" }
         let allow_policy: agent.ApprovalPolicy = agent.allow_all_policy()
         let (a, _pa): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(allow_policy.clone(), call.clone())
@@ -4902,7 +5040,7 @@ test "tool_call update builder mirrors replay shape and precedes the permission 
 }
 
 test "ApprovalPolicy default is reject_all (fail-closed construction)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let bare: agent.ApprovalPolicy = agent.ApprovalPolicy {}
         assert bare.mode == "reject_all"
         let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"touch nope.txt\",\"description\":\"must not run\"}" }
@@ -4916,7 +5054,7 @@ test "ApprovalPolicy default is reject_all (fail-closed construction)" {
 }
 
 test "failed turn keeps advanced policy: fresh perm id, buffered lines consumed once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         // Buffered stdin: perm-1 allow, perm-2 allow, then a pipelined
         // line that must survive both consults untouched.
         let buffered: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}\n"
@@ -4955,7 +5093,7 @@ test "failed turn keeps advanced policy: fresh perm id, buffered lines consumed 
 }
 
 test "consult preserves unrelated lines queued before the answer for post-turn dispatch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         // A pipelined prompt arrives BEFORE the permission answer in
         // the same buffered chunk; a stray line follows it. Neither
         // may be dropped: both stay queued, in order, after the
@@ -5013,7 +5151,7 @@ test "permission timeout env parsing and deadline math are pure and clamped" {
 }
 
 test "consult with permission timeout env 0 keeps the wait-forever compat path" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
             ("DSH_BLOOD_PERMISSION_TIMEOUT_S", "0"),
         ])?
@@ -5042,7 +5180,7 @@ test "poll backoff doubles from the 2ms floor to the 50ms cap and resets on data
 }
 
 test "line queue poll delivers reader lines by cursor, sees cancel sentinel and eof" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = "/tmp/dsh-blood-lineq-test"
         match try std.sys.Fs.remove_tree(dir.clone()) {
             .Ok(_) => (),
@@ -5111,7 +5249,7 @@ test "line queue poll delivers reader lines by cursor, sees cancel sentinel and 
 }
 
 test "line queue poll drains all consecutive lines and stops at a gap" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = "/tmp/dsh-blood-lineq-drain-test"
         match try std.sys.Fs.remove_tree(dir.clone()) {
             .Ok(_) => (),
@@ -5256,7 +5394,7 @@ test "gateway nonce event ids differ per consult and result check rejects stale 
 }
 
 test "gateway consult times out and denies when no result arrives" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let mdir: str = "/tmp/dsh-blood-gw-consult-test"
         match try std.sys.Fs.make_dir_all(mdir.clone()) {
             .Ok(_) => (),
@@ -5280,7 +5418,7 @@ test "gateway consult times out and denies when no result arrives" {
 }
 
 test "gateway consult creates a missing mailbox dir and times out denied" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let mdir: str = "/tmp/dsh-blood-gw-consult-create/sub/.approvals"
         match try std.sys.Fs.remove_tree("/tmp/dsh-blood-gw-consult-create".clone()) {
             .Ok(_) => (),
@@ -5304,7 +5442,7 @@ test "gateway consult creates a missing mailbox dir and times out denied" {
 }
 
 test "gateway consult without mailbox dir denies by default" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
             let pol: agent.ApprovalPolicy = agent.gateway_policy("s-1", "")
             let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo x\",\"description\":\"d\"}" }
@@ -5355,7 +5493,7 @@ test "matching_hook equals prefix and empty matchers" {
 }
 
 test "dispatch deny hook blocks tool before execution and allow hook does not" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-hook")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5379,7 +5517,7 @@ test "dispatch deny hook blocks tool before execution and allow hook does not" {
 }
 
 test "dispatch external hooks: pre deny blocks execution, post appends to result" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-exthook")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5406,7 +5544,7 @@ test "dispatch external hooks: pre deny blocks execution, post appends to result
 }
 
 test "dispatch repeat detection appends guard reminder on third identical call" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-repeat")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5448,7 +5586,7 @@ test "context budget guard constant and pure helper wired for the loop" {
 }
 
 test "dispatch grep and glob tools through policy" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-searchdisp")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5511,7 +5649,7 @@ test "compaction decision fires once over threshold and budget fallback truncate
 }
 
 test "UserPromptSubmit hook block fails turn before provider call and before user append" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-ups")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5543,7 +5681,7 @@ test "UserPromptSubmit hook block fails turn before provider call and before use
 }
 
 test "SessionStart hook additionalContext lands in the logged system/message" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-ss")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5574,7 +5712,7 @@ test "SessionStart hook additionalContext lands in the logged system/message" {
 }
 
 test "dispatch web_fetch blocks SSRF URL before network and skill loads a temp skill" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-phase2")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5611,7 +5749,7 @@ test "dispatch web_fetch blocks SSRF URL before network and skill loads a temp s
 }
 
 test "dispatch_with_policy_and_pbash threads one persistent session across calls" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-pbash")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5652,7 +5790,7 @@ test "dispatch_with_policy_and_pbash threads one persistent session across calls
 }
 
 test "plan mode dispatch allows web_fetch and skill but denies bash_persistent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-plan2")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5774,7 +5912,7 @@ test "child_policy clones parent with depth+1, cleared cancel and explore read-o
 }
 
 test "dispatch read_only policy denies mutating tools but allows reads" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-readonly")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5807,7 +5945,7 @@ test "dispatch read_only policy denies mutating tools but allows reads" {
 }
 
 test "dispatch task errors: empty ctx, depth cap, bad args and child failure never crash parent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-task")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5853,7 +5991,7 @@ test "dispatch task errors: empty ctx, depth cap, bad args and child failure nev
 }
 
 test "dispatch workflow and ralph validation: depth, empty steps, read-only denial never crash parent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5920,8 +6058,8 @@ test "dispatch workflow and ralph validation: depth, empty steps, read-only deni
 }
 
 @timeout(ms: 120000)
-test "dispatch workflow dead-provider steps: sequential failures counted, parallel falls back" {
-    provide { std.sys.Host } {
+test "dispatch workflow dead-provider steps: sequential failures counted, parallel executes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -5943,11 +6081,12 @@ test "dispatch workflow dead-provider steps: sequential failures counted, parall
         assert o_wf.text.contains("[workflow steps=2 ok=0 failed=2]")
         assert p_wf.subagent_counter == 2u64
         assert p_wf.subagent_depth == 0u64
-        // Parallel mode (allow_all policy) is accepted but falls
-        // back to sequential execution (workflow.blood header pins
-        // the fork-wiring blocker): both dead-provider steps still
-        // run in order, each section carries its per-step error,
-        // and the counter advances by 2 with no crash.
+        // Parallel mode (allow_all policy) executes for real now:
+        // one fork per step, joined in step order. Both
+        // dead-provider steps run concurrently, each section
+        // carries its per-step error, the header records the real
+        // parallel execution (no fallback note) and the counter
+        // advances by the pre-allocated 2.
         let par_call: wire.ToolCall = wire.ToolCall { id: "w3", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"par one\",\"label\":\"alpha\"},{\"prompt\":\"par two\",\"label\":\"beta\"}],\"mode\":\"parallel\"}" }
         // Fresh session id for the parallel leg: the sequential leg
         // already minted parent-1-sub-1/2 session files, and a reused
@@ -5956,6 +6095,94 @@ test "dispatch workflow dead-provider steps: sequential failures counted, parall
         let par_ctx: agent.RunCtx = ctx.clone()
         par_ctx.session_id = "parent-par".clone()
         let (o_par, p_par, pb_par): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), par_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, par_ctx.clone())
+        bash_persistent.close(move pb_par)
+        assert o_par.is_error
+        assert o_par.text.contains("[workflow mode=parallel]")
+        assert !o_par.text.contains("sequential fallback")
+        assert o_par.text.contains("## step alpha")
+        assert o_par.text.contains("## step beta")
+        assert o_par.text.contains("provider error")
+        assert o_par.text.contains("[workflow steps=2 ok=0 failed=2]")
+        assert p_par.subagent_counter == 2u64
+        // Both parallel children created their own session files
+        // (pre-allocated ids parent-par-sub-1/2) before failing at
+        // the dead provider.
+        let sub1_path: str = session.session_path_mode(session_root.clone(), root.clone(), "parent-par-sub-1".clone(), "zstd".clone())
+        let sub1_exists: bool = match try std.sys.Fs.exists(sub1_path) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        assert sub1_exists
+        let sub2_path: str = session.session_path_mode(session_root.clone(), root.clone(), "parent-par-sub-2".clone(), "zstd".clone())
+        let sub2_exists: bool = match try std.sys.Fs.exists(sub2_path) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        assert sub2_exists
+    }
+}
+
+@timeout(ms: 120000)
+test "dispatch workflow parallel rejects steps placeholders upfront with zero child sessions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let session_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(session_root.clone())?
+        let ctx: agent.RunCtx = agent.RunCtx { api_key: "sk-test".clone(), base_url: "http://127.0.0.1:9".clone(), model: "deepseek-v4-flash".clone(), session_root: session_root.clone(), session_id: "parent-ph".clone() }
+        let par_call: wire.ToolCall = wire.ToolCall { id: "w1", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"first job\",\"label\":\"one\"},{\"prompt\":\"build on {{steps.0}}\",\"label\":\"two\"}],\"mode\":\"parallel\"}" }
+        // Allow_all parallel with a {{steps.N}} placeholder: named
+        // error before any spawn, so the subagent counter never
+        // moves and no child session file exists in either mode.
+        let (o_par, p_par, pb_par): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), par_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb_par)
+        assert o_par.is_error
+        assert o_par.text.contains("steps[1]")
+        assert o_par.text.contains("{{steps.N}}")
+        assert o_par.text.contains("mode 'parallel'")
+        assert !o_par.text.contains("[workflow steps=")
+        assert p_par.subagent_counter == 0u64
+        let sub1_zstd: str = session.session_path_mode(session_root.clone(), root.clone(), "parent-ph-sub-1".clone(), "zstd".clone())
+        let sub1_plain: str = session.session_path_mode(session_root.clone(), root.clone(), "parent-ph-sub-1".clone(), "none".clone())
+        let sub2_zstd: str = session.session_path_mode(session_root.clone(), root.clone(), "parent-ph-sub-2".clone(), "zstd".clone())
+        let sub2_plain: str = session.session_path_mode(session_root.clone(), root.clone(), "parent-ph-sub-2".clone(), "none".clone())
+        let any_exists: bool = false
+        for path in [sub1_zstd, sub1_plain, sub2_zstd, sub2_plain] {
+            match try std.sys.Fs.exists(path) {
+                .Ok(b) => {
+                    if b {
+                        any_exists = true
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        assert !any_exists
+    }
+}
+
+@timeout(ms: 120000)
+test "dispatch workflow parallel under client policy keeps sequential fallback header" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let session_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(session_root.clone())?
+        let ctx: agent.RunCtx = agent.RunCtx { api_key: "sk-test".clone(), base_url: "http://127.0.0.1:9".clone(), model: "deepseek-v4-flash".clone(), session_root: session_root.clone(), session_id: "parent-client".clone() }
+        let par_call: wire.ToolCall = wire.ToolCall { id: "w3", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"par one\",\"label\":\"alpha\"},{\"prompt\":\"par two\",\"label\":\"beta\"}],\"mode\":\"parallel\"}" }
+        // Client policy: the workflow consult itself is answered by
+        // the pre-buffered perm-1 allow-once response (the pattern
+        // the consult tests use). Parallel execution is gated to
+        // allow_all (client consults share stdin round-trips), so
+        // the steps run sequentially against the dead provider and
+        // the header preserves the recorded fallback.
+        let pol: agent.ApprovalPolicy = agent.client_policy("parent-client".clone())
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}\n".clone()))
+        let (o_par, p_par, pb_par): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), par_call.clone(), pol.clone(), bash_persistent.Session {}, ctx.clone())
         bash_persistent.close(move pb_par)
         assert o_par.is_error
         assert o_par.text.contains("requested parallel: parallel fork unavailable, sequential fallback")
@@ -5969,7 +6196,7 @@ test "dispatch workflow dead-provider steps: sequential failures counted, parall
 
 @timeout(ms: 120000)
 test "dispatch ralph dead-provider: first turn fails, loop stops at iterations=1" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6004,7 +6231,7 @@ test "task spec is appended after bash_persistent and named in the system prompt
 /// Polls job_poll through dispatch until completed (30s cap, 20ms
 /// slices) and returns the last outcome. Keeps the sleep outside the
 /// test body (sleep_in_test).
-priv fn agent.test_wait_job_completed(root: str, poll_call: wire.ToolCall, policy: agent.ApprovalPolicy, first: tools.Outcome) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn agent.test_wait_job_completed(root: str, poll_call: wire.ToolCall, policy: agent.ApprovalPolicy, first: tools.Outcome) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     let last_poll: tools.Outcome = first.clone()
     let rounds: u64 = 0u64
     while rounds < 1500u64 {
@@ -6020,7 +6247,7 @@ priv fn agent.test_wait_job_completed(root: str, poll_call: wire.ToolCall, polic
 }
 
 test "dispatch jobs tools run end to end through dispatch_full" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-jobs")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6127,7 +6354,7 @@ test "acp argv parsing and synthetic permission call are named and safe" {
 }
 
 test "dispatch task acp variant denies read-only and fails by name without a child on PATH" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-taskacp")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6222,7 +6449,7 @@ test "cli subagent templates parse substitute and default argv" {
 }
 
 test "dispatch task cli variants deny read-only and depth and fail by name without the binary" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-taskcli")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6277,7 +6504,7 @@ test "dispatch task cli variants deny read-only and depth and fail by name witho
 }
 
 test "dispatch task cli variant runs env-template argv and reports exit code and stderr" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-taskclirun")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6330,7 +6557,7 @@ test "dispatch task cli variant runs env-template argv and reports exit code and
 }
 
 test "dispatch_with_terminals threads one registry across calls and read-only denies create" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-terminal")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6411,7 +6638,7 @@ test "dispatch_with_terminals threads one registry across calls and read-only de
 }
 
 test "dispatch goal tools thread state through the policy and plan mode denies them" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-goal")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6459,7 +6686,7 @@ test "dispatch goal tools thread state through the policy and plan mode denies t
 }
 
 test "dispatch goal pause resume clear flow threads state through the policy" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-goal-prc")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6520,7 +6747,7 @@ test "dispatch goal pause resume clear flow threads state through the policy" {
 }
 
 test "dispatch lsp diagnostics without a server binary is a named error not a crash" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-lsp")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6565,7 +6792,7 @@ test "dispatch lsp diagnostics without a server binary is a named error not a cr
 }
 
 test "dispatch schedule tools add list and remove under the workspace root" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-schedule")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6623,7 +6850,7 @@ test "dispatch schedule tools add list and remove under the workspace root" {
 }
 
 test "dispatch pwsh tools answer named error without binary and thread persistent session" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-pwsh")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -6698,7 +6925,7 @@ test "dispatch pwsh tools answer named error without binary and thread persisten
 }
 
 test "mcp dispatch: legacy entrypoint names unavailable, plan mode denies mcp tools" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-mcp")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")

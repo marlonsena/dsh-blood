@@ -775,7 +775,7 @@ test "session_search skips unreadable session files and counts them" {
 }
 
 test "settings.session_root root is honored via explicit root and dispatch ctx (F2)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-session-query-settings-root")?
         defer std.r#test.TempDir.close_quiet(move td)
         // Temp HOME with settings.json session_root=<custom A> (no env override).

@@ -852,7 +852,7 @@ priv fn run_prompt(
     id_token: str,
     rec: acp.SessionRec,
     params: std.json.Value,
-) -> (Vec<str>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (Vec<str>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let out: Vec<str> = Vec.new()
     let pol: agent.ApprovalPolicy = s.policy.clone()
     pol.session_id = rec.session_id.clone()
@@ -940,7 +940,7 @@ priv fn run_prompt(
 pub fn acp.Server.handle_line(
     mut s: acp.Server,
     line: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let out: Vec<str> = Vec.new()
     if line.len() == 0u64 {
         return out
@@ -1461,7 +1461,7 @@ priv fn acp.reader_loop(move args: acp.ReaderArgs) -> u64 needs { std.sys.Stdio,
 /// pipelined lines (a permission response or a cancel sent right after
 /// the prompt) are seen in order. EOF (the driver's dispose tier 1)
 /// exits cleanly with 0; SIGTERM default disposition terminates.
-pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
     // Phase 0 wiring: settings for the process cwd ($PWD, the
     // codebase's cwd proxy), preset via DSH_BLOOD_PRESET, then
     // explicit env > settings > defaults (app.effective_*). A
@@ -1725,7 +1725,7 @@ test "drain_lines splits complete lines and keeps the partial tail" {
 }
 
 test "initialize answers protocol version 1 and echoes numeric and string ids" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         let out: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}")
         assert out.len() == 1u64
@@ -1742,7 +1742,7 @@ test "initialize answers protocol version 1 and echoes numeric and string ids" {
 }
 
 test "prompt image ingest validates mime base64 and caps" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let parse: std.json.Value = std.json.decode<std.json.Value>("{\"prompt\":[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"image\",\"data\":\"AQID\",\"mimeType\":\"image/png\"}]}")?
         let ok_pair: (Vec<wire.AttachmentRef>, str) = acp.prompt_attachments(parse)
         assert ok_pair.1 == ""
@@ -1781,7 +1781,7 @@ test "prompt image ingest validates mime base64 and caps" {
 }
 
 test "prompt image ingest rejects decoded bytes over the 5MiB cap" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let data: str = ""
         for _i in 0u64..1750000u64 {
             data.push("AAAA")
@@ -1793,7 +1793,7 @@ test "prompt image ingest rejects decoded bytes over the 5MiB cap" {
 }
 
 test "session lifecycle: new, list, resume, set_config_option, close" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         let bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"relative/path\",\"mcpServers\":[]}}")
         assert (bad.get_cloned(0u64) ?? "").contains("\"code\":-32602")
@@ -1826,7 +1826,7 @@ test "session lifecycle: new, list, resume, set_config_option, close" {
 }
 
 test "session/new twice mints distinct s-<pid>-<ns>-<16hex> ids; list and resume keep working" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         let first: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/a\",\"mcpServers\":[]}}")
         let sid1: str = acp.result_session_id(first.get_cloned(0u64) ?? "")
@@ -1851,7 +1851,7 @@ test "session/new twice mints distinct s-<pid>-<ns>-<16hex> ids; list and resume
 }
 
 test "prompt dispatch validates session and API key without network" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         let unknown: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"acp-9\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
         assert (unknown.get_cloned(0u64) ?? "").contains("\"code\":-32602")
@@ -1866,7 +1866,7 @@ test "prompt dispatch validates session and API key without network" {
 }
 
 test "missing credential at start: initialize ok, prompt fails -32603 with typed error" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "settings-model", "/tmp/acp-test-root")
         srv.credential_error = "credentials: credential 'default' resolves to env var DEEPSEEK_API_KEY, which is not set (checked process env, project .env, cwd .env)"
         let init: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}")
@@ -1890,7 +1890,7 @@ test "missing credential at start: initialize ok, prompt fails -32603 with typed
 }
 
 test "cancel is a silent notification; unknown methods and bad JSON answer errors" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
@@ -2033,7 +2033,7 @@ test "approval_policy_for_env: mailbox selects gateway policy, others keep clien
 }
 
 test "session/new with supplied sessionId uses it verbatim and idempotently" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "m", "/tmp/acp-test-root")
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"sessionId\":\"gw-sess-1\",\"mcpServers\":[]}}")
         assert (created.get_cloned(0u64) ?? "").contains("\"sessionId\":\"gw-sess-1\"")
@@ -2047,7 +2047,7 @@ test "session/new with supplied sessionId uses it verbatim and idempotently" {
 }
 
 test "server defaults to client-mediated approval; cancel sets flag and next prompt clears it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         assert srv.policy.mode == "client"
         assert !srv.policy.cancelled
@@ -2068,7 +2068,7 @@ test "server defaults to client-mediated approval; cancel sets flag and next pro
 }
 
 test "failed prompt persists the advanced policy (no perm-id reuse, buffer kept)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         // Empty session root makes session.open fail fast inside the
         // turn (no network): the prompt settles as ERR_INTERNAL, and
         // the policy the turn carried back must be the persisted one.
@@ -2100,7 +2100,7 @@ test "failed prompt persists the advanced policy (no perm-id reuse, buffer kept)
 }
 
 test "session/cancel for another session is ignored once the policy names one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
@@ -2144,7 +2144,7 @@ priv fn line_seq(line: str) -> u64 {
 }
 
 test "three ACP prompts append to exactly one session file with contiguous seq" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-acp-append")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = td.path()
@@ -2213,7 +2213,7 @@ test "three ACP prompts append to exactly one session file with contiguous seq" 
 }
 
 test "ACP prompt via open_append recovers a torn-tail session file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-acp-torn")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = td.path()
@@ -2261,7 +2261,7 @@ test "ACP prompt via open_append recovers a torn-tail session file" {
 }
 
 test "session/list enriches readable sessions with a stored title over the heuristic and omits it otherwise" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-acp-title")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = td.path()

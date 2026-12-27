@@ -10,38 +10,45 @@
 /// sandbox match: steps are prompts handed to child subagents under
 /// the parent approval policy, never code executed by this module.
 ///
-/// Parallel mode: accepted and recorded, but executed sequentially.
-/// Probe evidence (2026-12-27, /tmp/wfprobe, package caps including
-/// .Scheduler): std.tasks fork itself works under PoolTasks
-/// (captured locals are fine, Vec<Task> via push_linear, joins in
-/// step order, concurrent sleeps overlap), and a fork worker
-/// reaching std.sys.Env is refused with "worker_violation: the
-/// worker reaches an `extern service` not declared `shareable`"
-/// (EnvSys is non-shareable by design) -- fixed per child by
-/// `provide { std.sys.Env.Snapshot }` inside the fork. The
-/// remaining blocker is service wiring: `provide { std.tasks.Tasks
-/// = std.tasks.PoolTasks }` is legal only at main/test roots, and
-/// a non-entry fn providing it must declare `needs { std.tasks.Tasks
-/// }`, which every caller up to a root must also declare
-/// ("cannot provide layer `std.tasks.PoolTasks` in a non-entry
-/// function without holding its service"). Tasks has no default
-/// layer (a test root without an explicit provide is refused:
-/// "this call needs `std.tasks.Tasks`, which the enclosing
-/// definition does not hold"), so wiring fork into
-/// dispatch_full/run_once_impl forces a needs{Tasks} cascade
-/// through app.main, the ACP loop and the gateway serve path plus
-/// ~148 dispatch call sites (tests included) -- a change wider
-/// than this module. std.sys.Threads.spawn is not a substitute:
-/// it requires zero captured locals and stateless layers only, so
-/// a child turn (captured ctx/policy/prompt over stateful live
-/// services) cannot ride it. Until that cascade lands as its own
-/// reviewed change, a parallel request falls back to sequential
-/// execution ({{steps.N}} substitution keeps sequential semantics,
-/// so later steps may build on earlier outputs exactly as in
-/// sequential mode) and the result header records both the
-/// requested and the executed mode. This module is pure (parsing,
-/// placeholder substitution, marker detection, rendering); all
-/// spawning lives in agent.blood.
+/// Parallel mode executes for real (one `fork` per step, joined in
+/// step order) when the parent approval policy is allow_all and
+/// every step is in-process (general/explore): allow_all never
+/// consults stdin/mailbox, so children need no shared approval
+/// round-trips. Probe evidence (2026-12-27, /tmp/wfprobe +
+/// /tmp/wfprobe2, package caps including .Scheduler): std.tasks
+/// fork works under PoolTasks (captured Copy locals are fine,
+/// Vec<Task> via push_linear, joins in step order, concurrent
+/// sleeps overlap, heap payloads including policy-shaped structs
+/// cross threads via a Channel declared outside the fork loop), and
+/// a fork worker reaching std.sys.Env is refused with
+/// "worker_violation: the worker reaches an `extern service` not
+/// declared `shareable`" (EnvSys is non-shareable by design) --
+/// fixed per child by `provide { std.sys.Env.Snapshot }` inside
+/// the fork; the other host services are stateless and ride the
+/// ambient layers. Child session ids are pre-allocated by the
+/// sequential parent loop before any fork (no counter races), each
+/// child runs its own run_once_impl session file, and merge-back
+/// takes next_request_id = max(children), cancelled = OR, the
+/// parent's pre-allocated subagent_counter, and leaves stdin_buf
+/// untouched. A parallel prompt containing `{{steps.` is rejected
+/// upfront by name, before any spawn, because no earlier output
+/// exists to substitute. The needs{Tasks} cascade this wiring
+/// required has landed: dispatch/run_once chains declare
+/// `needs { std.tasks.Tasks }` up to roots that provide PoolTasks
+/// (app.main around run_cli, ACP/print/gateway-child entry via the
+/// same root, and test roots). std.sys.Threads.spawn is not a
+/// substitute: it requires zero captured locals and stateless
+/// layers only, so a child turn cannot ride it.
+///
+/// Sequential fallback: a parallel request under any other policy
+/// (client/gateway consults share stdin/mailbox round-trips that
+/// must not race across children) or with an `acp` step (external
+/// process driven on the parent-threaded policy) executes
+/// sequentially, where {{steps.N}} substitution keeps sequential
+/// semantics exactly as in sequential mode, and the result header
+/// records both the requested and the executed mode. This module
+/// is pure (parsing, placeholder substitution, marker detection,
+/// rendering); all spawning lives in agent.blood.
 namespace workflow
 
 pub const workflow.MAX_STEPS: u64 = 25u64;
@@ -289,6 +296,31 @@ pub fn workflow.workflow_readonly_denial(wf: workflow.Args, read_only: bool) -> 
     false
 }
 
+/// True when any step is an external ACP step. Pure.
+pub fn workflow.workflow_has_acp_step(wf: workflow.Args) -> bool {
+    for i in 0u64..wf.steps.len() {
+        if (wf.steps.get_cloned(i) ?? workflow.Step {}).agent_type.clone() == "acp" {
+            return true
+        }
+    }
+    false
+}
+
+/// Index of the first step whose prompt contains a `{{steps.`
+/// placeholder, or None. Parallel execution rejects any such prompt
+/// upfront (steps run concurrently, so no earlier output exists to
+/// substitute); sequential execution substitutes well-formed
+/// placeholders and leaves the rest verbatim. Pure.
+pub fn workflow.first_placeholder_step(wf: workflow.Args) -> Option<u64> {
+    for i in 0u64..wf.steps.len() {
+        let step: workflow.Step = wf.steps.get_cloned(i) ?? workflow.Step {}
+        if step.prompt.contains("{{steps.") {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None
+}
+
 /// Byte length of the UTF-8 char starting with lead byte `b`
 /// (continuation bytes count as 1; the scan never splits a valid
 /// char boundary because callers only land on boundaries).
@@ -435,8 +467,9 @@ pub fn workflow.ralph_turn_prompt(prompt: str, iteration: u64, max_iterations: u
 }
 
 /// Renders step results: a mode header naming requested vs executed
-/// mode (parallel requests record the sequential fallback caused
-/// by the std.tasks wiring blocker in the module header), one
+/// mode (parallel requests that fell back to sequential execution
+/// -- a non-allow_all policy or an acp step, see the module
+/// header -- record the fallback), one
 /// `## step <label>` section per step with its capped text, and a
 /// footer with ok/failed counts. Returns (text, ok_count).
 pub fn workflow.render_results(requested_mode: str, executed_mode: str, results: Vec<workflow.StepResult>) -> (str, u64) {
@@ -477,7 +510,7 @@ pub fn workflow.render_ralph(iterations: u64, marker_found: bool, final_output: 
 pub fn workflow.workflow_spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "workflow",
-        description: "Run a sequence of subagent steps and return every step result. steps is an array of {prompt (required), agent_type (general default, explore read-only, or acp external), label} objects; a later step prompt may embed {{steps.N}} (0-based) to insert an earlier step's output. mode sequential (default) runs steps in order, each able to build on previous outputs; mode parallel is accepted but currently executes sequentially because parallel fork execution is blocked on std.tasks service wiring (the Tasks service has no default layer, so fork in dispatch would require a needs cascade to the app roots that has not landed yet); the result header records the sequential fallback and {{steps.N}} substitution keeps sequential semantics. max_steps caps the step count (default and hard maximum 25). A failed step shows its error in its section and later steps still run. Workflow is available only at the top level: subagents cannot call it.",
+        description: "Run a sequence of subagent steps and return every step result. steps is an array of {prompt (required), agent_type (general default, explore read-only, or acp external), label} objects; a later step prompt may embed {{steps.N}} (0-based) to insert an earlier step's output. mode sequential (default) runs steps in order, each able to build on previous outputs; mode parallel runs in-process steps concurrently (one fork per step, joined in step order) only under an allow_all approval policy and with no acp steps, and rejects prompts containing {{steps.N}} placeholders before any step runs; under any other policy, or with an acp step, mode parallel falls back to sequential execution, the result header records the fallback, and {{steps.N}} substitution keeps sequential semantics there. max_steps caps the step count (default and hard maximum 25). A failed step shows its error in its section and later steps still run. Workflow is available only at the top level: subagents cannot call it.",
         parameters: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"agent_type\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}},\"mode\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"}},\"required\":[\"steps\"]}",
     }
 }
@@ -564,6 +597,38 @@ test "workflow placeholder substitution replaces steps.N and leaves the rest ver
     assert workflow.substitute_steps("keep {{steps.9}} and {{steps.x}} and {{steps}}".clone(), outputs.clone()) == "keep {{steps.9}} and {{steps.x}} and {{steps}}"
     assert workflow.substitute_steps("plain text, no placeholders".clone(), outputs.clone()) == "plain text, no placeholders"
     assert workflow.substitute_steps("héllo {{steps.0}}".clone(), outputs.clone()) == "héllo alpha"
+}
+
+test "workflow parallel guards detect acp steps and placeholder prompts" {
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"a\"},{\"prompt\":\"acp job\",\"agent_type\":\"acp\"}],\"mode\":\"parallel\"}".clone()) {
+        .Ok(a) => {
+            assert workflow.workflow_has_acp_step(a.clone())
+            match workflow.first_placeholder_step(a.clone()) {
+                .Some(_) => assert false,
+                .None => (),
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"plain\"},{\"prompt\":\"build on {{steps.0}}\",\"agent_type\":\"explore\"}],\"mode\":\"parallel\"}".clone()) {
+        .Ok(a) => {
+            assert !workflow.workflow_has_acp_step(a.clone())
+            match workflow.first_placeholder_step(a.clone()) {
+                .Some(idx) => assert idx == 1u64,
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match workflow.parse_args("{\"steps\":[{\"prompt\":\"{{steps.2}} first\"}]}".clone()) {
+        .Ok(a) => {
+            match workflow.first_placeholder_step(a.clone()) {
+                .Some(idx) => assert idx == 0u64,
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
 }
 
 test "ralph marker detection and iteration planning over canned outputs" {
