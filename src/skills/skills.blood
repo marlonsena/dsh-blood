@@ -196,7 +196,15 @@ priv fn skills.scan_root(root: str, mut out: Vec<skills.Skill>) needs { std.sys.
     }
     let dir_names: Vec<str> = Vec.new()
     for entry in entries.clone() {
-        if entry.kind is std.sys.FileKind.Dir {
+        // Follow symlinks when classifying: a skill dir symlinked in
+        // from elsewhere (common setup) must still be discovered.
+        // Broken links and plain files fail the follow-stat dir check.
+        let entry_path: str = std.path.join(root.clone(), entry.name.clone())
+        let is_dir: bool = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry_path.clone())) {
+            .Ok(st) => st.kind is std.sys.FileKind.Dir,
+            .Err(_) => false,
+        }
+        if is_dir {
             dir_names.push(entry.name.clone())
         }
     }
@@ -462,6 +470,26 @@ test "discover walks up, nearest wins, home last, sorted, malformed skipped" {
         assert home_only[0].name == "homeonly"
         // No roots, no skills.
         assert skills.discover_from(std.path.join(root.clone(), "nowhere"), "".clone()).len() == 0u64
+    }
+}
+
+test "discover follows symlinked skill dir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-skills-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let proj: str = std.path.join(root.clone(), "proj")
+        let proj_skills: str = std.path.join(std.path.join(proj.clone(), ".dsh-blood"), "skills")
+        std.sys.Fs.make_dir_all(proj_skills.clone())?
+        // Real skill lives outside the workspace, symlinked in.
+        let real_dir: str = std.path.join(root.clone(), "real-skills/linked")
+        std.sys.Fs.make_dir_all(real_dir.clone())?
+        std.sys.write_text(std.path.join(real_dir.clone(), "SKILL.md"), "---\nname: linked\ndescription: via symlink\n---\nlinked body\n")?
+        std.sys.Fs.symlink(real_dir.clone(), std.path.join(proj_skills.clone(), "linked").clone())?
+        let found: Vec<skills.Skill> = skills.discover_from(proj.clone(), "".clone())
+        assert found.len() == 1u64
+        assert found[0].name == "linked"
+        assert found[0].description == "via symlink"
     }
 }
 
