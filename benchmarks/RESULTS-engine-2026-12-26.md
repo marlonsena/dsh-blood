@@ -55,3 +55,25 @@ long-lived idle process.
 All processes exited 0 on stdin EOF. Official references remain
 unmeasured in this run (no idle ACP server binary exposed by the
 official CLI): `--version` RSS 69.6 MB, web idle 269.6 MB.
+
+## Update: official density MEASURED (2026-12-27, replaces projection)
+
+Script `benchmarks/measure_official_density.py` spawned 1/5/10/20
+isolated official `dsh web` servers (temp HOME/DSH_HOME under /tmp,
+127.0.0.1 ephemeral ports, killed after; the pre-existing user
+server on port 3080 was not touched). VmRSS from /proc status,
+PSS from smaps_rollup, summed over each server process tree
+(single-node trees observed).
+
+| N | Official VmRSS sum | Official PSS sum | Blood VmRSS sum (measured) | Blood PSS sum (measured) |
+|---:|---:|---:|---:|---:|
+| 1 | 194.0 MB | 147.0 MB | 3.66 MB | ~0.32 MB |
+| 5 | 993.2 MB | 715.5 MB | — | — |
+| 10 | 1,985.4 MB | 1,396.7 MB | — | — |
+| 20 | 3,971.3 MB | 2,750.0 MB | 73.3 MB | 6.46 MB |
+
+Ratios at N=20: VmRSS 54x, PSS 426x in Blood's favor. Per-process
+official PSS ~137.5 MB vs Blood ~0.32 MB. The demo video's 5,392 MB
+figure was a projection from the single-server web idle constant
+(269.6 MB, GUI-loaded server); the measured idle web server here
+is ~194 MB VmRSS — use this table, not the projection, for claims.
