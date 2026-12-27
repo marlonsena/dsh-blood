@@ -387,15 +387,31 @@ priv fn jobs.proc_info(pid: u64) -> (bool, str, bool) needs { std.sys.Fs } {
 /// Alive for a stored job: /proc readable, not a zombie, and the
 /// starttime matches what was captured at spawn (pid-reuse guard).
 /// An empty stored starttime degrades to existence only.
-priv fn jobs.pid_alive(info: jobs.JobInfo) -> bool needs { std.sys.Fs } {
+/// Darwin has no /proc: proc_info is unreadable there, so fall back
+/// to a `/bin/kill -0 <pid>` existence probe (the pid-reuse guard
+/// degrades to existence, same as an empty stored starttime). Without
+/// this every macOS job reads dead at first poll and refresh persists
+/// a bogus "failed" before the wrapper marker lands (CI 2026-12-27).
+priv fn jobs.pid_alive(info: jobs.JobInfo) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let (readable, starttime, is_zombie): (bool, str, bool) = jobs.proc_info(info.pid)
-    if !readable || is_zombie {
+    if readable {
+        if is_zombie {
+            return false
+        }
+        if info.proc_starttime.len() > 0u64 && info.proc_starttime != starttime {
+            return false
+        }
+        return true
+    }
+    if info.pid == 0u64 {
         return false
     }
-    if info.proc_starttime.len() > 0u64 && info.proc_starttime != starttime {
-        return false
-    }
-    true
+    let argv: Vec<str> = Vec.new()
+    argv.push("/bin/kill".clone())
+    argv.push("-0".clone())
+    argv.push("${info.pid}".clone())
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "".clone(), 5000u64)
+    r.error.len() == 0u64 && r.exit_code == 0i64
 }
 
 /// Parses the wrapper marker out of status.txt contents.
@@ -487,7 +503,7 @@ priv fn jobs.kill_group(pid: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Proce
 
 /// Bounded wait until the leader no longer reads alive (zombie counts
 /// as gone). ~2s worst case in 10ms slices.
-priv fn jobs.wait_dead(info: jobs.JobInfo) needs { std.sys.Fs, std.sys.Clock } {
+priv fn jobs.wait_dead(info: jobs.JobInfo) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let turn: u64 = 0u64
     while turn < 200u64 {
         if !jobs.pid_alive(info.clone()) {

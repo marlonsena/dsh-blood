@@ -5709,7 +5709,7 @@ test "dispatch pwsh tools answer named error without binary and thread persisten
         // When a pwsh binary is available, dispatch_with_terminals
         // threads ONE persistent session across calls ($env persists).
         if pwsh.available() {
-            let set_call: wire.ToolCall = wire.ToolCall { id: "pw3", name: "pwsh_persistent", arguments: "{\"command\":\"$$env:DSHB_PWVAR = threaded9\",\"description\":\"set marker\"}" }
+            let set_call: wire.ToolCall = wire.ToolCall { id: "pw3", name: "pwsh_persistent", arguments: "{\"command\":\"$$env:DSHB_PWVAR = \\\"threaded9\\\"\",\"description\":\"set marker\"}" }
             let (s1_o, s1_pol, s1_pb, s1_t, s1_pws, s1_mcp): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), set_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
             assert !s1_o.is_error
             assert s1_pws.id.len() > 0u64

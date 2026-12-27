@@ -1064,7 +1064,9 @@ test "pwsh persistent persists Set-Location and env when pwsh available, else na
                 .Ok(v) => v,
                 .Err(_) => return,
             }
-            let (o1, s1): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s, "{\"command\":\"$$env:FOO = bar42\",\"description\":\"set FOO\"}".clone(), root.clone())
+            // Quoted RHS: bareword `bar42` is a command invocation in
+            // PowerShell, not a string (real-pwsh regression, CI 2026-12-27).
+            let (o1, s1): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s, "{\"command\":\"$$env:FOO = \\\"bar42\\\"\",\"description\":\"set FOO\"}".clone(), root.clone())
             assert !o1.is_error
             let (o2, s2): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s1, "{\"command\":\"Set-Location sub\",\"description\":\"enter subdir\"}".clone(), root.clone())
             assert !o2.is_error

@@ -422,6 +422,20 @@ priv fn terminal.unread_text(buf: std.bytes.Bytes, base: u64, cursor: u64) -> st
     std.text.from_utf8_lossy(buf.view_range(from, buf.len()))
 }
 
+/// Capability probe: util-linux `script` accepts `-c <command>`;
+/// BSD `script` (macOS) has no `-c` and exits with a usage error,
+/// which used to kill every macOS session at spawn (CI 2026-12-27).
+priv fn terminal.script_supports_dash_c(script_path: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let argv: Vec<str> = Vec.new()
+    argv.push(script_path.clone())
+    argv.push("-q".clone())
+    argv.push("-c".clone())
+    argv.push("true".clone())
+    argv.push("/dev/null".clone())
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "".clone(), 5000u64)
+    r.error.len() == 0u64 && r.exit_code == 0i64
+}
+
 /// Spawns a fresh shell for terminal `id` in `resolved` (already
 /// confined to `root` by the caller). `script` path when found
 /// on PATH (real PTY), plain pipe bash otherwise (see header).
@@ -437,13 +451,25 @@ priv fn terminal.spawn_shell(id: str, resolved: str, root: str) -> Result<termin
         env_pairs.push("TERM=xterm".clone())
     }
     let script_path: Option<str> = std.sys.which("script", std.sys.WhichMode.AllowScripts)
+    let dash_c: bool = match script_path.clone() {
+        .Some(p) => terminal.script_supports_dash_c(p.clone()),
+        .None => false,
+    }
     let cmd: std.sys.Command = match script_path.clone() {
         .Some(p) => {
             let c: std.sys.Command = std.sys.command(p.clone())
             std.sys.arg(mut c, "-q")
-            std.sys.arg(mut c, "-c")
-            std.sys.arg(mut c, "/bin/bash --norc -i")
-            std.sys.arg(mut c, "/dev/null")
+            if dash_c {
+                std.sys.arg(mut c, "-c")
+                std.sys.arg(mut c, "/bin/bash --norc -i")
+                std.sys.arg(mut c, "/dev/null")
+            } else {
+                // BSD script: command argv follows the output file.
+                std.sys.arg(mut c, "/dev/null")
+                std.sys.arg(mut c, "/bin/bash")
+                std.sys.arg(mut c, "--norc")
+                std.sys.arg(mut c, "-i")
+            }
             c
         },
         .None => {
