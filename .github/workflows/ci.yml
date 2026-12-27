@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Clang and lld (Linux)
         if: runner.os == 'Linux'
@@ -27,9 +27,27 @@ jobs:
 
       - name: Install Blood toolchain
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          # Pinned: installer script and toolchain version must match the
+          # version verified locally (0.0.24). Bump deliberately in its
+          # own commit; never track raw/HEAD "latest".
+          for attempt in 1 2 3; do
+            if curl -fsSL --retry 3 --retry-delay 5 -o install.sh https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh \
+              && sh install.sh --version 0.0.24; then
+              break
+            fi
+            echo "Blood install attempt $attempt failed" >&2
+            if [ "$attempt" = "3" ]; then exit 1; fi
+            sleep 5
+          done
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain diagnostics
+        run: |
+          blood --version
+          clang --version || true
+          uname -a
+          which pwsh || echo "pwsh: absent"
+          pwsh --version || true
 
       - name: Check
         run: blood check .
