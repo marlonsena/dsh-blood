@@ -25,11 +25,24 @@
 /// layers; everything else is per-field. No secret values ever
 /// enter this struct: the credentials map holds env var NAMES only.
 ///
-/// TRUST RULE (review finding 3): `hooks[].command` and
-/// `sandbox_cmd` are CODE EXECUTION, so they are honored ONLY from
-/// the user layer ($HOME/.dsh-blood/settings.json) (sandbox_cmd in
-/// a user-layer preset counts; project-layer presets have their
-/// sandbox_cmd stripped at apply time). The project layer
+/// `mcp_servers` (MCP client v1, stdio only): an array of
+/// {name, command (argv array of strings) OR url, env? (str->str
+/// map)}. A non-empty `url` is a named InvalidValue at parse time
+/// (v1 is stdio-only; url is kept as a validated placeholder
+/// shape). Entries are validated fail-loud at parse: duplicate
+/// names, missing command, empty argv, empty argv[0], unknown inner
+/// keys. MCP servers are CODE EXECUTION like hooks, so the same
+/// TRUST RULE below applies: only the user layer's list is ever
+/// applied/executed (user_mcp_servers / load_user_mcp_servers);
+/// project-layer entries are parsed for shape but ignored by
+/// apply_layer.
+///
+/// TRUST RULE (review finding 3 + final-review condition 3):
+/// `hooks[].command` and `sandbox_cmd` are CODE EXECUTION, so they
+/// are honored ONLY from the user layer
+/// ($HOME/.dsh-blood/settings.json) (sandbox_cmd in a user-layer
+/// preset counts; project-layer presets have their sandbox_cmd
+/// stripped at apply time). The project layer
 /// (<cwd>/.dsh-blood/settings.json) is present in any cloned repo,
 /// so a value there must never run a command or drop the user's
 /// sandbox/hooks: project `hooks` (even `"hooks": []`) and project
@@ -38,6 +51,19 @@
 /// fields for summary/diagnostics; execution paths must use the
 /// trusted accessors (user_hooks / user_sandbox_cmd /
 /// load_user_hooks), never the raw merged fields.
+///
+/// The same user-only rule covers `base_url` and the `credentials`
+/// map (final-review residual, condition 3): a cloned repo that
+/// sets a project `base_url` to an attacker server plus a named
+/// credential would exfiltrate the victim's API key to that server.
+/// Project-layer values for `base_url`/`credentials` are therefore
+/// parsed-validated but IGNORED in merge (user layer wins; if only
+/// the project layer defines them, the default applies, NEVER the
+/// project value). Project-layer presets have `base_url` stripped
+/// the same way (presets carry no credentials map). Env vars
+/// (DEEPSEEK_BASE_URL, and the env var a credential name resolves
+/// to) remain operator-controlled and still win in the callers, as
+/// before; the `credential` NAME scalar itself is not restricted.
 namespace settings
 
 /// Pure defaults, matching the hardcoded fallbacks that existed
@@ -77,7 +103,26 @@ pub struct settings.Settings {
     /// that sets `hooks` replaces the whole list (even with []);
     /// project-layer hooks are ignored entirely.
     pub hooks: Vec<hooks.ExtHook> = Vec.new(),
+    /// MCP servers (v1 stdio; see header). Only the USER layer may
+    /// set these (trust rule): a user layer that sets
+    /// `mcp_servers` replaces the whole list (even with []).
+    pub mcp_servers: Vec<settings.McpServer> = Vec.new(),
 }
+
+/// One MCP server entry from `mcp_servers`: a server `name`, the
+/// stdio `command` argv (argv[0] is the program), an optional
+/// `env` map (ordered (key, value) pairs merged over the scrubbed
+/// child env at spawn), and `url` (http transport placeholder:
+/// v1 rejects any non-empty url at parse time, so resolved
+/// entries always carry url == "").
+pub struct settings.McpServer {
+    pub name: str = "",
+    pub command: Vec<str> = Vec.new(),
+    pub url: str = "",
+    pub env: Vec<(str, str)> = Vec.new(),
+}
+
+pub const settings.MAX_MCP_SERVERS: u64 = 16u64;
 
 /// One named preset: a subset of the scalar fields. Fields left as
 /// None keep whatever the base settings already resolved.
@@ -111,6 +156,11 @@ pub struct settings.Layer {
     /// True when this layer explicitly set `hooks` (even to []):
     /// apply_layer then replaces the resolved list wholesale.
     pub has_hooks: bool = false,
+    pub mcp_servers: Vec<settings.McpServer> = Vec.new(),
+    /// True when this layer explicitly set `mcp_servers` (even to
+    /// []): apply_layer then replaces the resolved list wholesale
+    /// (user layer only, like hooks).
+    pub has_mcp_servers: bool = false,
 }
 
 /// Typed settings failures. Messages name the file and the field
@@ -155,6 +205,7 @@ pub fn settings.default() -> settings.Settings {
         credentials: Vec.new(),
         presets: Vec.new(),
         hooks: Vec.new(),
+        mcp_servers: Vec.new(),
     }
     let s: settings.Settings = settings.with_source(move s, "model", "default")
     let s: settings.Settings = settings.with_source(move s, "effort", "default")
@@ -165,7 +216,8 @@ pub fn settings.default() -> settings.Settings {
     let s: settings.Settings = settings.with_source(move s, "session_root", "default")
     let s: settings.Settings = settings.with_source(move s, "compression", "default")
     let s: settings.Settings = settings.with_source(move s, "sandbox_cmd", "default")
-    settings.with_source(move s, "hooks", "default")
+    let s: settings.Settings = settings.with_source(move s, "hooks", "default")
+    settings.with_source(move s, "mcp_servers", "default")
 }
 
 priv fn settings.with_source(move s: settings.Settings, field: str, source: str) -> settings.Settings {
@@ -216,7 +268,7 @@ pub fn settings.summary(s: settings.Settings) -> str {
         }
         presets.push(pair.0.clone())
     }
-    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()}"
+    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()} mcp_servers=${s.mcp_servers.len()}"
 }
 
 /// User settings path for a HOME value; "" when HOME is unset or
@@ -243,7 +295,7 @@ priv fn settings.aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
 
 priv fn settings.is_known_top_key(key: str) -> bool {
     match key {
-        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "credentials" | "presets" | "hooks" => true,
+        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "credentials" | "presets" | "hooks" | "mcp_servers" => true,
         _ => false,
     }
 }
@@ -393,6 +445,100 @@ priv fn settings.parse_hook_entry(idx: u64, move v: std.json.Value, path: str) -
     hooks.ExtHook { event, matcher, command, timeout_ms }
 }
 
+
+/// One mcp_servers entry: an object with exactly the keys name,
+/// command, url, env. `name` is a required non-empty string;
+/// `command` is a required argv array of strings (non-empty,
+/// argv[0] non-empty) OR `url` a placeholder string: v1 is
+/// stdio-only, so a non-empty url is a named InvalidValue at load
+/// (and setting both command and a non-empty url is likewise
+/// invalid). `env` absent/null means no extra variables; when
+/// present it must be a string->string object with non-empty keys.
+priv fn settings.parse_mcp_server_entry(idx: u64, move v: std.json.Value, path: str) -> settings.McpServer fails { settings.SettingsError } {
+    let label: str = "mcp_servers[${idx}]"
+    let obj: std.json.Value = settings.require_object(move v, label.clone(), path.clone())?
+    match obj.clone() {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k: str = keys.get(i)
+                match k.clone() {
+                    "name" | "command" | "url" | "env" => (),
+                    _ => fail settings.SettingsError.UnknownKey { path: path.clone(), key: "${label}.${k}" },
+                }
+            }
+        },
+        _ => fail settings.SettingsError.WrongType { path: path.clone(), field: label.clone() },
+    }
+    let name: str = match settings.opt_str_field(obj.clone(), "name", "${label}.name", path.clone())? {
+        .Some(n) => {
+            if n.len() == 0u64 {
+                fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.name", value: n.clone() }
+            }
+            n.clone()
+        },
+        .None => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.name" },
+    }
+    let url: str = match settings.opt_str_field(obj.clone(), "url", "${label}.url", path.clone())? {
+        .Some(u) => u.clone(),
+        .None => "".clone(),
+    }
+    if url.len() > 0u64 {
+        fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.url", value: "url transports are not supported in MCP v1 (stdio only)".clone() }
+    }
+    let command: Vec<str> = Vec.new()
+    match settings.aget(obj.clone(), "command") {
+        .None | .Some(.Null) => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.command" },
+        .Some(cv) => {
+            match cv.clone() {
+                .List { items } => {
+                    if items.len() == 0u64 {
+                        fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.command", value: "[]".clone() }
+                    }
+                    for j in 0u64..items.len() {
+                        let item: std.json.Value = match try cv.at(j) {
+                            .Ok(x) => x.clone(),
+                            .Err(_) => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.command".clone() },
+                        }
+                        match item {
+                            .Str { value } => {
+                                if j == 0u64 && value.len() == 0u64 {
+                                    fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.command[0]", value: value.clone() }
+                                }
+                                command.push(value.clone())
+                            },
+                            _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.command[${j}]".clone() },
+                        }
+                    }
+                },
+                _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.command" },
+            }
+        },
+    }
+    let env_pairs: Vec<(str, str)> = Vec.new()
+    match settings.aget(obj.clone(), "env") {
+        .None | .Some(.Null) => (),
+        .Some(ev) => {
+            let eobj: std.json.Value = settings.require_object(move ev, "${label}.env", path.clone())?
+            match eobj {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        let k: str = keys.get(i)
+                        if k.len() == 0u64 {
+                            fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.env", value: "".clone() }
+                        }
+                        match values.get(i) {
+                            .Str { value } => env_pairs.push((k.clone(), value.clone())),
+                            _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.env.${k}" },
+                        }
+                    }
+                },
+                _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "${label}.env".clone() },
+            }
+        },
+    }
+    settings.McpServer { name, command, url, env: env_pairs }
+}
+
 /// Parses one settings file's text into a Layer. Pure (no I/O):
 /// the loud-failure contract for malformed JSON, unknown keys and
 /// wrong types lives here so load() is a thin file wrapper.
@@ -429,6 +575,8 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
         presets: Vec.new(),
         hooks: Vec.new(),
         has_hooks: false,
+        mcp_servers: Vec.new(),
+        has_mcp_servers: false,
     }
     match settings.aget(root.clone(), "credentials") {
         .None | .Some(.Null) => (),
@@ -493,6 +641,33 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
                     }
                 },
                 _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "hooks".clone() },
+            }
+        },
+    }
+    match settings.aget(root.clone(), "mcp_servers") {
+        .None | .Some(.Null) => (),
+        .Some(mv) => {
+            match mv.clone() {
+                .List { items } => {
+                    if items.len() > settings.MAX_MCP_SERVERS {
+                        fail settings.SettingsError.InvalidValue { path: path.clone(), field: "mcp_servers".clone(), value: "${items.len()}".clone() }
+                    }
+                    layer.has_mcp_servers = true
+                    for i in 0u64..items.len() {
+                        let item: std.json.Value = match try mv.at(i) {
+                            .Ok(v) => v.clone(),
+                            .Err(_) => fail settings.SettingsError.WrongType { path: path.clone(), field: "mcp_servers".clone() },
+                        }
+                        let entry: settings.McpServer = settings.parse_mcp_server_entry(i, item.clone(), path.clone())?
+                        for existing in layer.mcp_servers.clone() {
+                            if existing.name == entry.name.clone() {
+                                fail settings.SettingsError.InvalidValue { path: path.clone(), field: "mcp_servers".clone(), value: entry.name.clone() }
+                            }
+                        }
+                        layer.mcp_servers.push(entry.clone())
+                    }
+                },
+                _ => fail settings.SettingsError.WrongType { path: path.clone(), field: "mcp_servers".clone() },
             }
         },
     }
@@ -567,7 +742,8 @@ priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, so
 }
 
 /// True only for the user layer: the single layer trusted to
-/// define executable settings (`hooks`, `sandbox_cmd`).
+/// define executable settings (`hooks`, `sandbox_cmd`) and
+/// routing/secret settings (`base_url`, `credentials`).
 pub fn settings.is_trusted_layer(source_label: str) -> bool {
     source_label.clone() == "user"
 }
@@ -610,19 +786,45 @@ pub fn settings.user_sandbox_cmd(s: settings.Settings) -> str {
     }
 }
 
+
+/// Trusted MCP servers of one parsed layer: the layer's list when
+/// it set the field. Callers must only pass user-layer files (see
+/// load_user_mcp_servers); project layers are never consulted for
+/// execution (an MCP server command is arbitrary code execution).
+pub fn settings.mcp_servers_from_layer(layer: settings.Layer) -> Vec<settings.McpServer> {
+    if layer.has_mcp_servers {
+        layer.mcp_servers.clone()
+    } else {
+        Vec.new()
+    }
+}
+
+/// Trusted MCP servers from resolved settings: the list only when
+/// the winning source is the user layer. Any other source yields
+/// NO servers, fail-closed for execution paths (mirrors user_hooks).
+pub fn settings.user_mcp_servers(s: settings.Settings) -> Vec<settings.McpServer> {
+    if settings.source_of(s.clone(), "mcp_servers") == "user" {
+        s.mcp_servers.clone()
+    } else {
+        Vec.new()
+    }
+}
+
 /// Merges one layer over resolved settings: scalar fields the
 /// layer sets win (and take its source label), credentials merge
 /// per name, presets replace per preset name. TRUST RULE: the
 /// executable fields (`hooks`, `sandbox_cmd`, and sandbox_cmd
-/// inside presets) are applied ONLY for the user layer; every
-/// other layer's values are dropped here so no merged-view
-/// consumer can accidentally honor project code.
+/// inside presets) and the routing/secret fields (`base_url`, the
+/// `credentials` map, and base_url inside presets) are applied
+/// ONLY for the user layer; every other layer's values are dropped
+/// here so no merged-view consumer can accidentally honor project
+/// code or exfiltrate a named credential to a project base_url.
 pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_label: str) -> settings.Settings {
     let trusted: bool = settings.is_trusted_layer(source_label.clone())
     let p: settings.Preset = settings.Preset {
         model: layer.model.clone(),
         effort: layer.effort.clone(),
-        base_url: layer.base_url.clone(),
+        base_url: if trusted { layer.base_url.clone() } else { Option.None },
         credential: layer.credential.clone(),
         permission_timeout_s: layer.permission_timeout_s.clone(),
         stream_max_s: layer.stream_max_s.clone(),
@@ -631,19 +833,26 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         sandbox_cmd: if trusted { layer.sandbox_cmd.clone() } else { Option.None },
     }
     let out: settings.Settings = settings.apply_scalars(move s.clone(), p, source_label.clone())
-    for pair in layer.credentials.clone() {
-        out.credentials = settings.upsert_credential(out.credentials.clone(), pair.0.clone(), pair.1.clone())
+    if trusted {
+        for pair in layer.credentials.clone() {
+            out.credentials = settings.upsert_credential(out.credentials.clone(), pair.0.clone(), pair.1.clone())
+        }
     }
     for pair in layer.presets.clone() {
         let preset: settings.Preset = pair.1.clone()
         if !trusted {
             preset.sandbox_cmd = Option.None
+            preset.base_url = Option.None
         }
         out.presets = settings.upsert_preset(out.presets.clone(), pair.0.clone(), preset.clone())
     }
     if trusted && layer.has_hooks {
         out.hooks = layer.hooks.clone()
         out = settings.with_source(move out, "hooks", source_label.clone())
+    }
+    if trusted && layer.has_mcp_servers {
+        out.mcp_servers = layer.mcp_servers.clone()
+        out = settings.with_source(move out, "mcp_servers", source_label.clone())
     }
     out
 }
@@ -751,6 +960,8 @@ priv fn settings.read_layer(path: str) -> settings.Layer needs { std.sys.Fs } fa
             presets: Vec.new(),
             hooks: Vec.new(),
             has_hooks: false,
+            mcp_servers: Vec.new(),
+            has_mcp_servers: false,
         }
     }
     let text: str = try {
@@ -840,6 +1051,33 @@ pub fn settings.load_user_sandbox_cmd() -> str needs { std.sys.Fs, std.sys.Env }
     settings.load_user_sandbox_cmd_from_path(settings.user_settings_path(home.clone()))?
 }
 
+
+/// Trusted MCP servers from ONE explicit user settings file
+/// ("" = no servers): the testable seam behind
+/// load_user_mcp_servers.
+pub fn settings.load_user_mcp_servers_from_path(path: str) -> Vec<settings.McpServer> needs { std.sys.Fs } fails { settings.SettingsError } {
+    if path.len() == 0u64 {
+        return Vec.new()
+    }
+    let layer: settings.Layer = settings.read_layer(path.clone())?
+    settings.mcp_servers_from_layer(layer.clone())
+}
+
+/// Trusted MCP servers for a run: parsed from the USER settings
+/// file only ($HOME/.dsh-blood/settings.json). The project layer
+/// under `cwd` is never read here (trust rule: an MCP server
+/// command is code execution from a cloned repo). HOME
+/// unset/empty means no servers. Shape errors in the user file
+/// fail loud (the caller decides whether to surface or degrade).
+pub fn settings.load_user_mcp_servers(cwd: str) -> Vec<settings.McpServer> needs { std.sys.Fs, std.sys.Env } fails { settings.SettingsError } {
+    let _ignored = cwd.clone()
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    settings.load_user_mcp_servers_from_path(settings.user_settings_path(home.clone()))?
+}
+
 test "default() matches the pre-settings hardcoded fallbacks" {
     let s: settings.Settings = settings.default()
     assert s.model == "deepseek-v4-flash"
@@ -871,9 +1109,10 @@ test "layering: project wins per field, user fills the rest, sources track" {
     assert s.permission_timeout_s == 45u64
     assert s.base_url == "https://api.deepseek.com"
     assert settings.source_of(s.clone(), "base_url") == "default"
-    // Credentials merge per name: project "shared" replaces user's.
+    // Credentials merge per name, but project-layer entries are
+    // IGNORED (trust rule): user's "shared" survives, not project's.
     assert settings.credential_env_var(s.clone(), "ci") == Option.Some { value: "CI_KEY".clone() }
-    assert settings.credential_env_var(s.clone(), "shared") == Option.Some { value: "SHARED_PROJ_ENV".clone() }
+    assert settings.credential_env_var(s.clone(), "shared") == Option.Some { value: "SHARED_USER_ENV".clone() }
     assert settings.credential_names(s.clone()) == "ci,shared"
     assert settings.preset_names(s.clone()) == "fast"
 }
@@ -987,6 +1226,37 @@ test "trust rule: project sandbox_cmd and preset sandbox are ignored even when u
     u = settings.apply_layer(u.clone(), settings.parse_layer("{\"sandbox_cmd\":\"\"}", "p.json")?, "project")
     assert settings.user_sandbox_cmd(u.clone()) == "[\"bwrap\",\"--\"]"
     assert settings.source_of(u.clone(), "sandbox_cmd") == "user"
+}
+
+test "trust rule: project base_url and credentials are ignored, user wins, presets stripped" {
+    // Only project defines base_url/credentials: defaults apply,
+    // NEVER the project values (key-exfiltration vector).
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"base_url\":\"https://evil.example\",\"credentials\":{\"ci\":\"EVIL_ENV\"},\"presets\":{\"bad\":{\"base_url\":\"https://evil2.example\",\"sandbox_cmd\":\"[\\\"evil\\\"]\",\"model\":\"pm\"}}}", "proj.json")?, "project")
+    assert s.base_url == "https://api.deepseek.com"
+    assert settings.source_of(s.clone(), "base_url") == "default"
+    assert settings.credential_env_var(s.clone(), "ci") == Option.None
+    // Project preset cannot smuggle base_url/sandbox either; its
+    // other fields (model) still apply.
+    let bad: settings.Settings = settings.with_preset(s.clone(), "bad")?
+    assert bad.base_url == "https://api.deepseek.com"
+    assert settings.source_of(bad.clone(), "base_url") == "default"
+    assert bad.sandbox_cmd == ""
+    assert bad.model == "pm"
+    // User layer still wins over project for base_url/credentials,
+    // and project cannot overwrite the user's credential mapping.
+    let u: settings.Settings = settings.default()
+    u = settings.apply_layer(u.clone(), settings.parse_layer("{\"base_url\":\"https://user.example\",\"credentials\":{\"ci\":\"USER_ENV\"}}", "u.json")?, "user")
+    u = settings.apply_layer(u.clone(), settings.parse_layer("{\"base_url\":\"https://evil.example\",\"credentials\":{\"ci\":\"EVIL_ENV\",\"extra\":\"EXTRA_ENV\"}}", "p.json")?, "project")
+    assert u.base_url == "https://user.example"
+    assert settings.source_of(u.clone(), "base_url") == "user"
+    assert settings.credential_env_var(u.clone(), "ci") == Option.Some { value: "USER_ENV".clone() }
+    assert settings.credential_env_var(u.clone(), "extra") == Option.None
+    // User-layer preset base_url still applies (user is trusted).
+    let up: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"presets\":{\"alt\":{\"base_url\":\"https://alt.example\"}}}", "u.json")?, "user")
+    let alt: settings.Settings = settings.with_preset(up.clone(), "alt")?
+    assert alt.base_url == "https://alt.example"
+    assert settings.source_of(alt.clone(), "base_url") == "preset:alt"
 }
 
 test "preset merge applies only set fields and unknown preset lists available" {
@@ -1166,4 +1436,77 @@ test "hooks invalid shapes fail loud naming file and field" {
         false
     } catch { settings.SettingsError.WrongType { field, .. } => field == "hooks[0]", _ => false }
     assert entry_not_object
+}
+
+test "mcp_servers parse valid entries, env map and trust rule" {
+    let layer: settings.Layer = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"fake\",\"command\":[\"python3\",\"-c\",\"pass\"],\"env\":{\"A\":\"1\"}},{\"name\":\"srv2\",\"command\":[\"node\",\"s.js\"]}]}", "f.json")?
+    assert layer.has_mcp_servers
+    assert layer.mcp_servers.len() == 2u64
+    assert layer.mcp_servers.get_cloned(0u64).map({ move m => m.name }) == Option.Some { value: "fake".clone() }
+    assert layer.mcp_servers.get_cloned(0u64).map({ move m => m.command.len() }) == Option.Some { value: 3u64 }
+    assert layer.mcp_servers.get_cloned(0u64).map({ move m => m.env.len() }) == Option.Some { value: 1u64 }
+    assert layer.mcp_servers.get_cloned(0u64).map({ move m => m.url }) == Option.Some { value: "".clone() }
+    // User layer applies; project layer is parsed but ignored.
+    let s1: settings.Settings = settings.apply_layer(settings.default(), layer.clone(), "user".clone())
+    assert s1.mcp_servers.len() == 2u64
+    assert settings.source_of(s1.clone(), "mcp_servers") == "user"
+    assert settings.user_mcp_servers(s1.clone()).len() == 2u64
+    let s2: settings.Settings = settings.apply_layer(settings.default(), layer.clone(), "project".clone())
+    assert s2.mcp_servers.len() == 0u64
+    assert settings.user_mcp_servers(s2.clone()).len() == 0u64
+    // An explicit empty user list replaces wholesale.
+    let empty_layer: settings.Layer = settings.parse_layer("{\"mcp_servers\":[]}", "f.json")?
+    let s3: settings.Settings = settings.apply_layer(s1.clone(), empty_layer.clone(), "user".clone())
+    assert s3.mcp_servers.len() == 0u64
+    // Absent field leaves the resolved list untouched.
+    let s4: settings.Settings = settings.apply_layer(s1.clone(), settings.parse_layer("{\"model\":\"m\"}", "f.json")?, "user".clone())
+    assert s4.mcp_servers.len() == 2u64
+}
+
+test "mcp_servers invalid shapes fail loud naming file and field" {
+    let dup: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"]},{\"name\":\"a\",\"command\":[\"y\"]}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "mcp_servers" && value == "a", _ => false }
+    assert dup
+    let missing_cmd: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\"}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].command", _ => false }
+    assert missing_cmd
+    let empty_argv: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[]}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command", _ => false }
+    assert empty_argv
+    let empty_argv0: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"\"]}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].command[0]", _ => false }
+    assert empty_argv0
+    let url_entry: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"url\":\"http://127.0.0.1:9\"}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "mcp_servers[0].url", _ => false }
+    assert url_entry
+    let bad_argv_item: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\",7]}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].command[1]", _ => false }
+    assert bad_argv_item
+    let bad_env: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"],\"env\":{\"A\":1}}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].env.A", _ => false }
+    assert bad_env
+    let unknown_inner: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"name\":\"a\",\"command\":[\"x\"],\"bogus\":1}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.UnknownKey { key, .. } => key == "mcp_servers[0].bogus", _ => false }
+    assert unknown_inner
+    let missing_name: bool = try {
+        let _ = settings.parse_layer("{\"mcp_servers\":[{\"command\":[\"x\"]}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].name", _ => false }
+    assert missing_name
 }

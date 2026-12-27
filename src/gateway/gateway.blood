@@ -1042,7 +1042,7 @@ pub fn gateway.dispatch_rpc(
                 mailbox_dir: mailbox_dir.clone(),
             }
             gateway.prompt_entry(move job)
-            gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}")
+            gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true,\"approvalsMode\":\"mailbox\"}")
         },
         "session/cancel" => {
             // v1: no cancel wiring into a running prompt thread yet
@@ -1791,7 +1791,7 @@ pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs,
     ready.push_u64(cfg.port)
     ready.push("/ (gui: ${cfg.gui_dir}, auth: ")
     ready.push(if cfg.token.len() > 0u64 { "bearer token required" } else { "localhost trust (DSH_BLOOD_GUI_TOKEN unset)" })
-    ready.push(")\n")
+    ready.push("); approvals via mailbox (single-thread v1)\n")
     match try std.sys.Stdio.write_out(ready.clone()) {
         .Ok(_) => (),
         .Err(_) => (),

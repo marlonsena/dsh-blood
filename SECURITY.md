@@ -62,6 +62,17 @@ report.
   execution is blocked by the toolchain confining `std.sys.Env`
   (read throughout the agent run path) to a single thread; see the
   probe note in `src/gateway/gateway.blood`.
+- Trust boundaries, explicitly: the gateway binds `127.0.0.1` by
+  default (expose it only with a token set); GUI approvals are
+  mailbox-based (0700 dir, O_EXCL 0600 request files, nonce-bearing
+  event ids, single-user local trust) and the live GUI round-trip is
+  blocked in single-thread v1 because a parked prompt blocks the
+  gateway loop, so consults deny by default on timeout unless an
+  external writer answers the mailbox; project-layer settings
+  cannot set `base_url`, `credentials`, `hooks`, or `sandbox_cmd`
+  (user layer and process env only), so a cloned repo cannot point
+  a named credential at an attacker server or execute code through
+  settings.
 - The CLI `print` mode intentionally runs with an allow-all approval
   policy (named `PRINT_POLICY_MODE` in `src/app/main.blood`) and
   requires `DEEPSEEK_API_KEY` in the environment. It is a local

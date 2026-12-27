@@ -424,7 +424,7 @@ test "env precedence: pick_env prefers non-empty env, credential_name defaults" 
     assert app.pick_env("", "") == ""
     let s: settings.Settings = settings.default()
     assert app.credential_name(s.clone()) == "default"
-    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"credential\":\"ci\",\"model\":\"settings-model\",\"base_url\":\"https://settings.example\",\"session_root\":\"/tmp/settings-root\",\"compression\":\"none\"}", "f.json")?, "project")
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"credential\":\"ci\",\"model\":\"settings-model\",\"base_url\":\"https://settings.example\",\"session_root\":\"/tmp/settings-root\",\"compression\":\"none\"}", "f.json")?, "user")
     assert app.credential_name(s.clone()) == "ci"
     assert app.pick_env("env-model", s.model.clone()) == "env-model"
     assert s.base_url == "https://settings.example"

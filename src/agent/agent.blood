@@ -390,6 +390,15 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
                 },
             }
         }
+    } else if tool == "task" {
+        // `prompt` required non-blank; `agent_type` enum (general,
+        // explore, acp, claude-code, codex) and `max_turns` shape/cap
+        // live in parse_task_args, the single parser the task arm
+        // also uses, so the two validations cannot drift.
+        match agent.parse_task_args(arguments.clone()) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
     }
     // Workflow/ralph (phase 5): full argument validation lives in
     // workflow.blood's parsers (steps array shape/count/caps, mode,
@@ -601,6 +610,12 @@ pub fn agent.tool_timeout_ms(tool: str, requested_ms: u64) -> u64 {
         tools.clamp_timeout_ms(requested_ms)
     } else if tool == "grep" || tool == "glob" {
         30000u64
+    } else if tool == "task" {
+        // CLI subagent drivers (claude-code/codex) may run a full
+        // external agent session; capped at 600s (see CLI drivers).
+        // The in-process/acp variants have their own bounds and do
+        // not consult this value.
+        600000u64
     } else {
         0u64
     }
@@ -952,6 +967,109 @@ pub fn agent.gateway_event_id(session_id: str, n: u64, started_ms: u64) -> str {
     "perm-${agent.sanitize_mailbox_id(session_id.clone())}-${n}-${started_ms}"
 }
 
+/// Event id with an unpredictable nonce segment appended:
+/// `perm-<session>-<n>-<started_ms>-<nonce>`. Production consults
+/// use this form (final-review condition 2): the nonce (8 bytes from
+/// std.sys.Random, hex) makes the request/result file names
+/// unguessable, so a pre-planted stale `.res.json` cannot collide
+/// with a later consult even at the same counter and millisecond.
+/// Pure.
+pub fn agent.gateway_event_id_nonce(session_id: str, n: u64, started_ms: u64, nonce: str) -> str {
+    "perm-${agent.sanitize_mailbox_id(session_id.clone())}-${n}-${started_ms}-${agent.sanitize_mailbox_id(nonce.clone())}"
+}
+
+priv fn agent.mailbox_hex2(b: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(digits.byte(((b >> 4u8) & 15u8).to_u64()))
+    out.push_byte(digits.byte((b & 15u8).to_u64()))
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "".clone(),
+    }
+}
+
+/// Fresh mailbox nonce: 8 bytes from std.sys.Random hex-encoded (16
+/// chars). If the OS random read fails, fall back to the Fs.temp_seed
+/// OS nonce mixed with the consult coordinates (never a constant).
+pub fn agent.mailbox_nonce(session_id: str, n: u64, started_ms: u64) -> str needs { std.sys.Random, std.sys.Fs } {
+    let rnd: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { .. } => {
+            let seed: (i32, u64) = std.sys.Fs.temp_seed("${session_id.clone()}-${n}-${started_ms}")
+            return "${seed.1}-${seed.0}"
+        },
+    }
+    let out: str = ""
+    for i in 0u64..rnd.len() {
+        let b: u8 = rnd.get_cloned(i) ?? 0u8
+        out.push(agent.mailbox_hex2(b.clone()))
+    }
+    out
+}
+
+/// Creates the mailbox dir and every missing ancestor at 0700
+/// (session.ensure_private_dir is priv to session.blood, so agent
+/// keeps this copy of the pattern; existing dirs keep their mode).
+/// Trust model (final-review condition 2): the mailbox is
+/// single-user local storage — the dir is 0700 (and session_root
+/// itself is created 0700 by session.blood), so only the operator's
+/// own processes can plant or answer request files.
+priv fn agent.ensure_mailbox_dir(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.len() == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, dir)
+    }
+    let cur: str = if dir.starts_with("/") { "/" } else { "" }
+    for seg in dir.split("/") {
+        if seg.len() == 0u64 || seg == "." {
+            continue
+        }
+        if cur.len() > 0u64 && !cur.ends_with("/") {
+            cur.push("/")
+        }
+        cur.push(seg)
+        let standing: bool = std.sys.Fs.exists(cur.clone())?
+        if standing {
+            continue
+        }
+        try {
+            std.sys.Fs.create_dir_mode(cur.clone(), 448u32)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is std.sys.IoKind.Exists {
+                    match try std.sys.Fs.exists(path.clone()) {
+                        .Ok(true) => (),
+                        .Ok(false) => fail std.sys.IoError { kind, path },
+                        .Err(_) => fail std.sys.IoError { kind, path },
+                    }
+                } else {
+                    fail std.sys.IoError { kind, path }
+                }
+            },
+        }
+    }
+    ()
+}
+
+/// Writes the mailbox request file O_EXCL at 0600 (mode bits at
+/// creation plus an explicit chmod, mirroring transport's
+/// write_private_file): a pre-planted file or symlink at the request
+/// path fails the create instead of being followed or overwritten.
+priv fn agent.write_mailbox_request(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.CreateNew, 384u32)?
+    try {
+        std.sys.set_file_mode(fd, 384u32)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
 /// Request-file path for `event_id` inside `mailbox_dir`. Pure.
 pub fn agent.gateway_req_path(mailbox_dir: str, event_id: str) -> str {
     std.path.join(mailbox_dir.clone(), "${agent.sanitize_mailbox_id(event_id.clone())}.req.json")
@@ -1047,16 +1165,72 @@ pub fn agent.parse_gateway_result(text: str) -> (bool, bool) {
     }
 }
 
+/// Parses a result-file body for ONE specific consult
+/// (final-review condition 2): when the body carries an `eventId`
+/// and/or `startedMs` field (top level, the whole-args shape), both
+/// must match this consult exactly or the answer is not matched
+/// (keep polling). Bodies without those fields (the bare-outcome
+/// shape the gateway writes from `$events/result`, and external
+/// writers like the smoke) are bound by the nonce-bearing result
+/// file name instead, then parsed by parse_gateway_result. Pure.
+pub fn agent.gateway_result_for(text: str, expected_event_id: str, started_ms: u64) -> (bool, bool) {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(text.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .Some(v) => {
+            match agent.aget(v.clone(), "eventId") {
+                .Some(.Str { value }) => {
+                    if value != expected_event_id.clone() {
+                        return (false, false)
+                    }
+                },
+                .Some(_) => return (false, false),
+                .None => (),
+            }
+            match agent.aget(v.clone(), "startedMs") {
+                .Some(.Number { value }) => {
+                    let got: u64 = try {
+                        std.num.parse_u64(value.text.clone())?
+                    } catch {
+                        std.Malformed { .. } => return (false, false),
+                        std.Overflow { .. } => return (false, false),
+                    }
+                    if got != started_ms {
+                        return (false, false)
+                    }
+                },
+                .Some(_) => return (false, false),
+                .None => (),
+            }
+            agent.parse_gateway_result(text.clone())
+        },
+        .None => (false, false),
+    }
+}
+
 /// Builds the mailbox request file body for one gateway consult:
 /// everything the gateway needs to emit the `$events` waterfall
 /// (`approval/request`) and everything an approval card needs to
 /// render informed consent (tool name, parsed raw input or args
 /// summary, the one-shot options). Pure.
 pub fn agent.build_gateway_request_file(event_id: str, session_id: str, call: wire.ToolCall) -> str {
+    agent.build_gateway_request_file_at(event_id.clone(), session_id.clone(), call.clone(), 0u64)
+}
+
+/// Same as build_gateway_request_file, plus a `startedMs` field
+/// (omitted when started_ms is 0) so a responder can echo it back
+/// and gateway_result_for can cross-check it. Pure.
+pub fn agent.build_gateway_request_file_at(event_id: str, session_id: str, call: wire.ToolCall, started_ms: u64) -> str {
     let out: str = "{\"eventId\":"
     out.push(agent.pjs(event_id.clone()))
     out.push(",\"sessionId\":")
     out.push(agent.pjs(session_id.clone()))
+    if started_ms > 0u64 {
+        out.push(",\"startedMs\":${started_ms}")
+    }
     out.push(",\"toolCallId\":")
     out.push(agent.pjs(call.id.clone()))
     out.push(",\"tool\":")
@@ -1077,7 +1251,7 @@ pub fn agent.build_gateway_request_file(event_id: str, session_id: str, call: wi
 /// cancel flag) for the caller to keep. Client mode performs the
 /// request/response exchange on Stdio (see the policy docs above); the
 /// other modes are pure.
-pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
     if policy.cancelled {
         return (agent.Approval { allowed: false, reason: "cancelled by client" }, policy)
@@ -1099,17 +1273,33 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
                 return (agent.Approval { allowed: false, reason: "gateway mailbox not configured; denied by default" }, policy)
             }
             let started_ms: u64 = agent.now_ms()
-            let event_id: str = agent.gateway_event_id(policy.session_id.clone(), policy.next_request_id, started_ms)
+            // Nonce-bearing event id (condition 2): the random
+            // segment makes req/res file names unguessable, so a
+            // pre-planted stale result cannot collide with this
+            // consult even at the same counter and millisecond.
+            let nonce: str = agent.mailbox_nonce(policy.session_id.clone(), policy.next_request_id, started_ms)
+            let event_id: str = agent.gateway_event_id_nonce(policy.session_id.clone(), policy.next_request_id, started_ms, nonce.clone())
             policy.next_request_id = policy.next_request_id + 1u64
             let timeout_s: u64 = match std.sys.Env.var("DSH_BLOOD_PERMISSION_TIMEOUT_S") {
                 .Some(v) => agent.permission_timeout_s(v),
                 .None => agent.DEFAULT_PERMISSION_TIMEOUT_S,
             }
+            // Mailbox trust model: single-user local storage. The
+            // dir is created 0700 here (session_root itself is 0700
+            // via session.blood), so only the operator's own
+            // processes can write request/response files.
+            try {
+                agent.ensure_mailbox_dir(policy.mailbox_dir.clone())?
+            } catch {
+                std.sys.IoError { .. } => return (agent.Approval { allowed: false, reason: "cannot create gateway approval mailbox; denied by default" }, policy),
+            }
             let req_path: str = agent.gateway_req_path(policy.mailbox_dir.clone(), event_id.clone())
             let res_path: str = agent.gateway_res_path(policy.mailbox_dir.clone(), event_id.clone())
             // Stale-result guard: clear any same-named leftovers
             // before publishing the request, so only an answer to
-            // THIS consult can satisfy the poll below.
+            // THIS consult can satisfy the poll below (the nonce
+            // already makes a collision practically impossible;
+            // this covers a same-process replay).
             try {
                 std.sys.Fs.remove(res_path.clone())?
             } catch {
@@ -1120,9 +1310,12 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
             } catch {
                 std.sys.IoError { .. } => (),
             }
-            let body: str = agent.build_gateway_request_file(event_id.clone(), policy.session_id.clone(), call.clone())
+            let body: str = agent.build_gateway_request_file_at(event_id.clone(), policy.session_id.clone(), call.clone(), started_ms)
+            // O_EXCL 0600 publish: a pre-planted request file or
+            // symlink at this path fails closed instead of being
+            // followed or overwritten.
             try {
-                std.sys.write_text(req_path.clone(), body.clone())?
+                agent.write_mailbox_request(req_path.clone(), body.clone())?
             } catch {
                 std.sys.IoError { .. } => return (agent.Approval { allowed: false, reason: "cannot write gateway approval request; denied by default" }, policy),
             }
@@ -1141,7 +1334,7 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
                         std.Malformed { .. } => (),
                     }
                     if text.len() > 0u64 {
-                        let (matched, allowed): (bool, bool) = agent.parse_gateway_result(text.clone())
+                        let (matched, allowed): (bool, bool) = agent.gateway_result_for(text.clone(), event_id.clone(), started_ms)
                         if matched {
                             decision = if allowed {
                                 agent.Approval { allowed: true }
@@ -1334,7 +1527,8 @@ pub struct agent.TaskArgs {
 }
 
 /// Parses raw `task` arguments JSON `{"prompt": "...", "agent_type":
-/// "general"|"explore", "max_turns": n}`. `prompt` is required and
+/// "general"|"explore"|"acp"|"claude-code"|"codex", "max_turns": n}`.
+/// `prompt` is required and
 /// non-blank (stored verbatim); `agent_type` defaults to "general";
 /// `max_turns` defaults to 10, must be >= 1, and is CAPPED at 25
 /// rather than rejected above the cap. Every violation is a named
@@ -1359,10 +1553,10 @@ pub fn agent.parse_task_args(arguments: str) -> Result<agent.TaskArgs, str> {
     }
     let agent_type: str = if agent_type_raw.len() == 0u64 {
         "general".clone()
-    } else if agent_type_raw == "general" || agent_type_raw == "explore" || agent_type_raw == "acp" {
+    } else if agent_type_raw == "general" || agent_type_raw == "explore" || agent_type_raw == "acp" || agent_type_raw == "claude-code" || agent_type_raw == "codex" {
         agent_type_raw.clone()
     } else {
-        return Result.Err("Error: tool arguments: field 'agent_type' must be 'general', 'explore' or 'acp' (got '${agent_type_raw}')")
+        return Result.Err("Error: tool arguments: field 'agent_type' must be 'general', 'explore', 'acp', 'claude-code' or 'codex' (got '${agent_type_raw}')")
     }
     let max_turns_raw: u64 = match agent.opt_u64_arg(root.clone(), "max_turns", agent.SUBAGENT_DEFAULT_MAX_TURNS) {
         .Err(e) => return Result.Err(e),
@@ -1580,7 +1774,7 @@ pub fn agent.acp_synthetic_call(ev: acp_client.Event, n: u64) -> wire.ToolCall {
 /// acp variant. Final text is the concatenated agent_message_chunk
 /// text (or the last agent_message text when no chunk arrived),
 /// capped at SUBAGENT_RESULT_CAP with the acp session footer.
-priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
     let argv: Vec<str> = match agent.acp_task_argv() {
         .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
@@ -1687,6 +1881,247 @@ priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.Approv
     }
 }
 
+// --- CLI subagent variants: claude-code / codex (GAP-MOTOR 2.8) --------
+//
+// `agent_type == "claude-code"` and `agent_type == "codex"` spawn the
+// operator's locally installed coding-agent CLIs as one-shot
+// subprocesses through the shared subprocess seam and return their
+// final stdout text to the parent session:
+//
+//   claude-code  ["claude", "-p", prompt]
+//                (`claude -p <prompt>` prints the response and exits)
+//   codex        ["codex", "exec", "-C", root, prompt]
+//                (`codex exec` runs non-interactively and prints the
+//                final message to stdout; `-C` pins its cwd)
+//
+// Both run with the workspace root as the subprocess cwd (the seam's
+// `in_dir`), so Claude Code works in the workspace without a flag.
+//
+// Overrides: env `DSH_BLOOD_CLAUDE_CMD_JSON` / `DSH_BLOOD_CODEX_CMD_JSON`
+// hold a JSON argv template (array of non-empty strings). The literal
+// placeholders `{prompt}` and `{root}` are substituted in ANY argv
+// element (multiple occurrences per element allowed); a template with
+// no `{prompt}` gets the prompt appended as the final argument. The
+// defaults above are templates too (`{root}` appears only in codex).
+//
+// AUTH LIMITATION (v1, deliberate): execution goes through
+// `subprocess.run_argv`, whose child env is scrubbed by the seam's
+// deny-list (any name containing KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL/
+// AUTH/BEARER/JWT/SESSION, case-insensitive). That drops
+// `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and friends: API-key env auth
+// does NOT reach these CLIs through this driver. The supported path
+// is the CLIs' own subscription/OAuth login state, stored in files
+// under HOME (`~/.claude`, `~/.codex`): HOME survives the scrub and
+// the CLI reads its own login files. Operators who only have API-key
+// auth should run the CLI themselves; wiring secret env through the
+// seam is out of scope here (the scrub is a security boundary for
+// every other subprocess caller).
+//
+// Policy: the task arm denies both variants from read-only sessions
+// and at the depth cap BEFORE any spawn, like the acp variant: an
+// external CLI drives its own tools inside the workspace and this
+// session's read_only boundary cannot govern them, so there is no
+// honored read-only mode for these drivers in v1. No provider loop
+// context (RunCtx) is needed: the external CLI carries its own auth.
+//
+// Sandbox note: when a sandbox wrapper is configured, `run_argv`
+// runs the CLI through it like any other target; a broken/missing
+// wrapper fails closed as a named `sandbox` error outcome and the
+// CLI is never spawned directly.
+
+/// Env var carrying the claude-code argv template (JSON array).
+pub const agent.CLAUDE_ENV_VAR: str = "DSH_BLOOD_CLAUDE_CMD_JSON";
+/// Env var carrying the codex argv template (JSON array).
+pub const agent.CODEX_ENV_VAR: str = "DSH_BLOOD_CODEX_CMD_JSON";
+/// Foreground budget for one CLI subagent run (600s), mirrored by
+/// `agent.tool_timeout_ms("task", 0)`.
+pub const agent.CLI_TIMEOUT_MS: u64 = 600000u64;
+
+/// Default argv template for a CLI driver, before placeholder
+/// substitution: claude-code `["claude","-p","{prompt}"]`, codex
+/// `["codex","exec","-C","{root}","{prompt}"]`. Any other agent_type
+/// yields an empty template (callers only pass the two CLI types).
+pub fn agent.cli_default_template(agent_type: str) -> Vec<str> {
+    let tmpl: Vec<str> = Vec.new()
+    if agent_type == "claude-code" {
+        tmpl.push("claude".clone())
+        tmpl.push("-p".clone())
+        tmpl.push("{prompt}".clone())
+    } else if agent_type == "codex" {
+        tmpl.push("codex".clone())
+        tmpl.push("exec".clone())
+        tmpl.push("-C".clone())
+        tmpl.push("{root}".clone())
+        tmpl.push("{prompt}".clone())
+    }
+    tmpl
+}
+
+/// Name of the env var holding the argv template for a CLI driver
+/// ("" for non-CLI types).
+pub fn agent.cli_env_var(agent_type: str) -> str {
+    if agent_type == "claude-code" {
+        agent.CLAUDE_ENV_VAR.clone()
+    } else if agent_type == "codex" {
+        agent.CODEX_ENV_VAR.clone()
+    } else {
+        "".clone()
+    }
+}
+
+/// Substitutes `{root}` then `{prompt}` placeholders in every argv
+/// element of a CLI template (split/join, so a prompt containing
+/// literal `{root}` text stays verbatim). When no element contained
+/// `{prompt}`, the prompt is appended as the final argument so a
+/// placeholder-free custom template never silently drops the task.
+/// Pure.
+pub fn agent.substitute_cli_template(template: Vec<str>, prompt: str, root: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let saw_prompt: bool = false
+    for arg in template.clone() {
+        if arg.contains("{prompt}") {
+            saw_prompt = true
+        }
+        let with_root: str = std.text.join(arg.split("{root}".clone()), root.clone())
+        let with_prompt: str = std.text.join(with_root.split("{prompt}".clone()), prompt.clone())
+        out.push(with_prompt.clone())
+    }
+    if !saw_prompt {
+        out.push(prompt.clone())
+    }
+    out
+}
+
+/// Parses one CLI argv template text (env override value): a JSON
+/// array of non-empty strings. Reuses the subprocess seam's sandbox
+/// template parser (same shape contract) and rebadges failures with
+/// the env var name so the operator can fix the configuration. Pure.
+pub fn agent.parse_cli_argv_json(raw: str, env_name: str) -> Result<Vec<str>, str> {
+    let t: subprocess.SandboxTemplate = subprocess.parse_sandbox_template(raw.clone())
+    if t.error.len() > 0u64 {
+        return Result.Err("Error: env var ${env_name} ${t.error}")
+    }
+    Result.Ok(t.argv.clone())
+}
+
+/// Resolves the final argv for one CLI subagent run: the env override
+/// template when set, else the driver default template. Placeholder
+/// substitution happens here so the returned argv is spawn-ready.
+priv fn agent.cli_task_argv(agent_type: str, prompt: str, root: str) -> Result<Vec<str>, str> needs { std.sys.Env } {
+    let env_name: str = agent.cli_env_var(agent_type.clone())
+    match std.sys.Env.var(env_name.clone()) {
+        .Some(raw) => {
+            match agent.parse_cli_argv_json(raw.clone(), env_name.clone()) {
+                .Err(message) => Result.Err(message),
+                .Ok(tmpl) => Result.Ok(agent.substitute_cli_template(tmpl.clone(), prompt.clone(), root.clone())),
+            }
+        },
+        .None => Result.Ok(agent.substitute_cli_template(agent.cli_default_template(agent_type.clone()), prompt.clone(), root.clone())),
+    }
+}
+
+/// Last `limit` bytes of `text`, backing the start off any split
+/// UTF-8 continuation sequence so the excerpt stays valid UTF-8.
+/// Pure.
+pub fn agent.tail_subagent_text(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let start: u64 = text.len() - limit
+    while start < text.len() {
+        let b: u8 = text.byte(start)
+        if b < 128u8 || b >= 192u8 {
+            break
+        }
+        start = start + 1u64
+    }
+    text[start..text.len()].clone()
+}
+
+/// Runs ONE external coding-agent CLI (see the CLI variants header)
+/// and returns the tool Outcome plus the parent policy unchanged
+/// (there is no approval round-trip mid-run: the CLI's own tool use
+/// happens inside its process). The caller has already enforced the
+/// depth cap and the read-only denial. A missing binary is detected
+/// by a PATH lookup BEFORE spawn and answered as a named error
+/// outcome, never a crash; a non-zero exit (or timeout) is an error
+/// outcome carrying the capped stdout and the stderr tail.
+priv fn agent.run_cli_subagent(agent_type: str, root: str, prompt_text: str, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let policy: agent.ApprovalPolicy = policy.clone()
+    let env_name: str = agent.cli_env_var(agent_type.clone())
+    let argv: Vec<str> = match agent.cli_task_argv(agent_type.clone(), prompt_text.clone(), root.clone()) {
+        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
+        .Ok(v) => v,
+    }
+    if argv.len() == 0u64 {
+        return (tools.Outcome { text: "Error: ${agent_type} subagent argv resolved empty; set ${env_name} to a JSON array of strings", is_error: true }, policy)
+    }
+    let prog: str = argv.get_cloned(0u64) ?? ""
+    let spawn_argv: Vec<str> = Vec.new()
+    if prog.contains("/") {
+        // Path-like program: no PATH lookup; verify existence so a
+        // typo'd absolute path is a named error, not a spawn crash.
+        let exists: bool = match try std.sys.Fs.exists(prog.clone()) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if !exists {
+            return (tools.Outcome { text: "Error: ${agent_type} subagent binary '${prog}' not found (no such file); install the CLI or set ${env_name} to a custom argv template", is_error: true }, policy)
+        }
+        spawn_argv = argv.clone()
+    } else {
+        match std.sys.which(prog.clone(), std.sys.WhichMode.AllowScripts) {
+            .Some(found) => {
+                spawn_argv.push(found.clone())
+                for i in 1u64..argv.len() {
+                    spawn_argv.push(argv.get_cloned(i) ?? "")
+                }
+            },
+            .None => return (tools.Outcome { text: "Error: ${agent_type} subagent binary '${prog}' not found on PATH; install the CLI or set ${env_name} to a custom argv template", is_error: true }, policy),
+        }
+    }
+    let r: subprocess.Result = subprocess.run_argv_simple(spawn_argv.clone(), root.clone(), agent.CLI_TIMEOUT_MS)
+    if r.error == "spawn" {
+        return (tools.Outcome { text: "Error: ${agent_type} subagent failed to start binary '${prog}': not found on PATH or not executable; set ${env_name} to a custom argv template", is_error: true }, policy)
+    }
+    if r.error == "sandbox" {
+        return (tools.Outcome { text: "Error: ${agent_type} subagent blocked by sandbox seam (nothing was spawned): ${r.error_message}", is_error: true }, policy)
+    }
+    let capped_out: str = agent.cap_subagent_text(r.stdout_render.clone(), agent.SUBAGENT_RESULT_CAP)
+    let stderr_tail: str = agent.tail_subagent_text(r.stderr_render.clone(), 4096u64)
+    if r.timed_out {
+        let text: str = "Error: ${agent_type} subagent timed out after ${agent.CLI_TIMEOUT_MS}ms (600s cap)".clone()
+        if capped_out.trim().len() > 0u64 {
+            text.push("\n${capped_out}")
+        }
+        if stderr_tail.trim().len() > 0u64 {
+            text.push("\n[stderr tail]\n${stderr_tail}")
+        }
+        return (tools.Outcome { text, is_error: true }, policy)
+    }
+    if r.cancelled {
+        return (tools.Outcome { text: "Error: ${agent_type} subagent was cancelled before completion", is_error: true }, policy)
+    }
+    if r.error.len() > 0u64 {
+        let text: str = "Error: ${agent_type} subagent failed (${r.error})".clone()
+        if stderr_tail.trim().len() > 0u64 {
+            text.push("\n[stderr tail]\n${stderr_tail}")
+        }
+        return (tools.Outcome { text, is_error: true }, policy)
+    }
+    if r.exit_code != 0i64 {
+        let text: str = "Error: ${agent_type} subagent exited with code ${r.exit_code}".clone()
+        if capped_out.trim().len() > 0u64 {
+            text.push("\n${capped_out}")
+        }
+        if stderr_tail.trim().len() > 0u64 {
+            text.push("\n[stderr tail]\n${stderr_tail}")
+        }
+        return (tools.Outcome { text, is_error: true }, policy)
+    }
+    (tools.Outcome { text: "${capped_out}\n[${agent_type} session cli]", is_error: false }, policy)
+}
+
 /// Full dispatch: `dispatch_with_policy_and_pbash` plus the loop
 /// `RunCtx` the `task` arm needs to spawn in-process subagents.
 /// This is the real implementation behind `dispatch_with_policy`;
@@ -1707,19 +2142,30 @@ priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.Approv
 /// The caller owns closing it once (`terminal.close_all`).
 /// `dispatch_full` below delegates with an empty registry and
 /// closes whatever it created (legacy stateless semantics).
-pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+///
+/// MCP registry (v1): threaded in and out exactly like
+/// `pbash`/`terms`; `mcp_<server>_<tool>` calls route to the
+/// matching client session via `mcp_client.call_by_wire` AFTER
+/// approval/hooks/guard (so approval consult applies), consume
+/// and replace that one session in place, and every other tool
+/// returns the registry untouched. The caller owns closing it
+/// once (`mcp_client.close_all`); run_once_impl connects per
+/// turn (v1 per-turn connections). `dispatch_full` delegates
+/// with an empty registry, so `mcp_*` calls there answer the
+/// named "MCP not available in this entrypoint" error.
+pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, move mcp_clients: Vec<mcp_client.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
     if call.id.len() == 0u64 {
-        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms, pws)
+        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent"
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name.starts_with("mcp_")
     if !known {
-        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms, pws)
+        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
     match agent.validate_args(call.name.clone(), call.arguments.clone()) {
-        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash, terms, pws),
+        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash, terms, pws, mcp_clients),
         .Ok(_) => (),
     }
     // Plan-mode gate (phase 1): in plan mode only read-only and
@@ -1727,7 +2173,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
     // approval consult (no round-trip spent on a denied-by-plan call).
     // todo/plan tools validate their own arguments in their runners.
     if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws)
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
     // Read-only gate (phase 3): an explore subagent (read_only,
     // inherited by descendants) may not run mutating tools, even
@@ -1740,20 +2186,20 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
     // arm because an external agent could write). job_start is
     // bash-equivalent mutating here; job_poll/job_list/job_kill
     // only observe/stop jobs the session already started.
-    if policy.read_only && (call.name.clone() == "write" || call.name.clone() == "edit" || call.name.clone() == "bash" || call.name.clone() == "bash_persistent" || call.name.clone() == "job_start" || call.name.clone() == "terminal_create" || call.name.clone() == "terminal_write" || call.name.clone() == "schedule_add" || call.name.clone() == "schedule_remove" || call.name.clone() == "pwsh" || call.name.clone() == "pwsh_persistent") {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed: this session is read-only (subagent type 'explore' cannot use mutating tools: write, edit, bash, bash_persistent, job_start, terminal_create, terminal_write, schedule_add, schedule_remove, pwsh, pwsh_persistent)", is_error: true }, policy, pbash, terms, pws)
+    if policy.read_only && (call.name.clone() == "write" || call.name.clone() == "edit" || call.name.clone() == "bash" || call.name.clone() == "bash_persistent" || call.name.clone() == "job_start" || call.name.clone() == "terminal_create" || call.name.clone() == "terminal_write" || call.name.clone() == "schedule_add" || call.name.clone() == "schedule_remove" || call.name.clone() == "pwsh" || call.name.clone() == "pwsh_persistent" || call.name.clone().starts_with("mcp_")) {
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed: this session is read-only (subagent type 'explore' cannot use mutating tools: write, edit, bash, bash_persistent, job_start, terminal_create, terminal_write, schedule_add, schedule_remove, pwsh, pwsh_persistent, mcp_*)", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
     // Approval hook (phase 4): consulted after validation, before any
     // execution. A reject (or a cancel consumed earlier) becomes a tool
     // error result so the model continues without the side effect.
     if policy.cancelled {
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash, terms, pws)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
     let (decision, pol2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(policy.clone(), call.clone())
     policy = pol2.clone()
     if !decision.allowed {
         let reason: str = if decision.reason.len() > 0u64 { decision.reason.clone() } else { "rejected by policy" }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy, pbash, terms, pws)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
     // Hook seam (phase 0, GAP-MOTOR 2.3): internal before_tool hooks
     // are consulted AFTER approval and BEFORE execution. A matching
@@ -1763,7 +2209,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
     let (hook_matched, hook): (bool, agent.Hook) = agent.matching_hook(policy.before_tool.clone(), call.name.clone())
     if hook_matched && hook.action.clone() == "deny" {
         let reason: str = if hook.message.len() > 0u64 { hook.message.clone() } else { "denied by hook".clone() }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy, pbash, terms, pws)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
     }
     // External PreToolUse hooks (phase 5, GAP-MOTOR 2.3): external
     // command hooks from settings, consulted AFTER the internal
@@ -1778,10 +2224,10 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         match hooks.run_pre_hooks(policy.ext_hooks.clone(), call.name.clone(), call.arguments.clone(), root.clone()) {
             .Ok(dec) => {
                 if !dec.allowed {
-                    return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook '${dec.command}': ${dec.reason}", is_error: true }, policy, pbash, terms, pws)
+                    return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook '${dec.command}': ${dec.reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
                 }
             },
-            .Err(reason) => return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook: ${reason}", is_error: true }, policy, pbash, terms, pws),
+            .Err(reason) => return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook: ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients),
         }
     }
     // Guard repeat detection (phase 0, GAP-MOTOR 2.13): streak is how
@@ -1797,21 +2243,21 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
     // leaves it untouched and returns it as-is. The branches are the
     // two arms of one if, so the linear session is consumed exactly
     // once on either path.
-    let (outcome, pbash_out, terms_out, pws_out): (tools.Outcome, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = if call.name.clone() == "bash_persistent" {
+    let (outcome, pbash_out, terms_out, pws_out, mcp_out): (tools.Outcome, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = if call.name.clone() == "bash_persistent" {
         if pbash.id.len() == 0u64 {
             // Never started (the Session {} default: dead, empty id):
             // start fresh at the workspace root. A started session
             // always carries an id (bash_persistent.start stamps one),
             // so id-empty cannot be a killed-by-timeout session.
             match bash_persistent.start(root.clone()) {
-                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws),
+                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws, mcp_clients),
                 .Ok(s) => {
                     // Consume the never-started placeholder (no child
                     // to reap) so the linear session is not dropped;
                     // the fresh session replaces it.
                     bash_persistent.close(move pbash)
                     let (o_out, s_out): (tools.Outcome, bash_persistent.Session) = bash_persistent.run_with_session(move s, call.arguments.clone(), root.clone())
-                    (o_out, s_out, terms, pws)
+                    (o_out, s_out, terms, pws, mcp_clients)
                 },
             }
         } else {
@@ -1820,7 +2266,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
             // when dead, and the (possibly dead) replacement session
             // threads out either way.
             let (o_out, s_out): (tools.Outcome, bash_persistent.Session) = bash_persistent.run_with_session(move pbash, call.arguments.clone(), root.clone())
-            (o_out, s_out, terms, pws)
+            (o_out, s_out, terms, pws, mcp_clients)
         }
     } else if call.name.clone() == "pwsh_persistent" {
         if pws.id.len() == 0u64 {
@@ -1828,18 +2274,18 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
             // mirroring bash_persistent above. Start failure answers
             // the named error and leaves the placeholder untouched.
             match pwsh_persistent.start(root.clone()) {
-                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws),
+                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws, mcp_clients),
                 .Ok(s) => {
                     pwsh_persistent.close(move pws)
                     let (o_out, s_out): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s, call.arguments.clone(), root.clone())
-                    (o_out, pbash, terms, s_out)
+                    (o_out, pbash, terms, s_out, mcp_clients)
                 },
             }
         } else {
             // Started session (alive, or dead after timeout/kill):
             // run_with_session answers its own dead-session error.
             let (o_out, s_out): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move pws, call.arguments.clone(), root.clone())
-            (o_out, pbash, terms, s_out)
+            (o_out, pbash, terms, s_out, mcp_clients)
         }
     } else if call.name.clone() == "terminal_create" || call.name.clone() == "terminal_write" || call.name.clone() == "terminal_read" || call.name.clone() == "terminal_kill" || call.name.clone() == "terminal_list" {
         // Terminal registry (phase 4): plan mode already denied
@@ -1848,7 +2294,16 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         // are denied there too), and the read-only gate denied
         // create/write. Approval/hook/guard already ran.
         let (o_out, terms2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(move terms, call.name.clone(), call.arguments.clone(), root.clone())
-        (o_out, pbash, terms2, pws)
+        (o_out, pbash, terms2, pws, mcp_clients)
+    } else if call.name.clone().starts_with("mcp_") {
+        // MCP dispatch (v1): approval/hooks/guard already ran
+        // above, exactly like every other tool. Routing and the
+        // named unknown/not-available errors live in
+        // mcp_client.call_by_wire. Plan mode already denied
+        // mcp_* names (plan.allows default-deny) and the
+        // read-only gate denied them above.
+        let (o_out, mcp_out2): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move mcp_clients, call.name.clone(), call.arguments.clone())
+        (o_out, pbash, terms, pws, mcp_out2)
     } else {
         let o: tools.Outcome = match call.name.clone() {
         "read" => tools.read_in_root(root.clone(), args.file_path.clone(), args.offset, args.limit),
@@ -1938,7 +2393,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         "propose_plan" => {
             let text: str = match plan.parse_plan_text(call.arguments.clone()) {
                 .Ok(t) => t,
-                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy, pbash, terms, pws),
+                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy, pbash, terms, pws, mcp_clients),
             }
             let r: (tools.Outcome, plan.PlanState) = plan.run_propose(policy.plan_state.clone(), text)
             policy.plan_state = r.1.clone()
@@ -1951,10 +2406,11 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         },
         // Subagent spawn (phase 3): approval, hooks and guard
         // recording above already applied as usual. Argument
-        // parsing comes first so the acp variant (which needs no
-        // loop provider context: the external agent carries its own
-        // credentials) can branch before the in-process ctx/depth
-        // checks. The general/explore path is unchanged: ctx check,
+        // parsing comes first so the acp and CLI (claude-code/codex)
+        // variants (which need no loop provider context: the external
+        // agent/CLI carries its own credentials) can branch before
+        // the in-process ctx check. The general/explore path is
+        // unchanged: ctx check,
         // depth check, synchronous child in its own fresh session
         // file, shared sequential policy state merged back (see
         // RunCtx docs).
@@ -1980,6 +2436,30 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
                             policy.stdin_buf = acp_pol.stdin_buf.clone()
                             policy.cancelled = acp_pol.cancelled
                             acp_outcome
+                        }
+                    } else if task_args.agent_type.clone() == "claude-code" || task_args.agent_type.clone() == "codex" {
+                        // CLI variants: spawn the operator's installed
+                        // claude/codex CLI (see run_cli_subagent). No
+                        // loop provider context needed (the external
+                        // CLI carries its own auth), but the depth cap
+                        // applies unchanged and read-only sessions are
+                        // denied: the CLI's own tools inside the
+                        // workspace are not governed by this session's
+                        // read_only policy, so no honored read-only
+                        // mode exists for these drivers in v1.
+                        if policy.subagent_depth >= agent.SUBAGENT_MAX_DEPTH {
+                            tools.Outcome { text: "Error: maximum subagent depth (${agent.SUBAGENT_MAX_DEPTH}) exceeded: cannot spawn a subagent from depth ${policy.subagent_depth}", is_error: true }
+                        } else if policy.read_only {
+                            tools.Outcome { text: "Error: task with agent_type '${task_args.agent_type}' is not allowed in a read-only session: an external CLI agent could write files past the read-only boundary with its own tools, which this session cannot govern; use agent_type 'explore' for a read-only in-process subagent", is_error: true }
+                        } else {
+                            policy.subagent_counter = policy.subagent_counter + 1u64
+                            let (cli_outcome, cli_pol): (tools.Outcome, agent.ApprovalPolicy) = agent.run_cli_subagent(task_args.agent_type.clone(), root.clone(), task_args.prompt.clone(), policy.clone())
+                            // Thread parent consult state back exactly
+                            // like the acp/in-process merges.
+                            policy.next_request_id = cli_pol.next_request_id
+                            policy.stdin_buf = cli_pol.stdin_buf.clone()
+                            policy.cancelled = cli_pol.cancelled
+                            cli_outcome
                         }
                     } else if ctx.api_key.len() == 0u64 {
                         tools.Outcome { text: "Error: task tool requires loop context (no provider credentials threaded into dispatch)", is_error: true }
@@ -2136,7 +2616,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         },
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
         }
-        (o, pbash, terms, pws)
+        (o, pbash, terms, pws, mcp_clients)
     }
     // External PostToolUse hooks (phase 5): run AFTER the outcome
     // is computed and BEFORE the guard reminder below, so hook
@@ -2157,7 +2637,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
         let reminded: u64 = streak + 1u64
         outcome.text.push("\n[guard] You have called '${call.name}' with identical arguments ${reminded} times in a row. Stop repeating the same call; change approach or explain the blocker.")
     }
-    (outcome, policy, pbash_out, terms_out, pws_out)
+    (outcome, policy, pbash_out, terms_out, pws_out, mcp_out)
 }
 
 /// Legacy full dispatch (historic signature): delegates with an
@@ -2168,9 +2648,10 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
 /// finally close) the registry themselves; run_once_impl does
 /// exactly that.
 pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    let (outcome, policy2, pbash2, terms2, pws2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), call.clone(), policy.clone(), move pbash, Vec.new(), pwsh_persistent.Session {}, ctx.clone())
+    let (outcome, policy2, pbash2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), call.clone(), policy.clone(), move pbash, Vec.new(), pwsh_persistent.Session {}, Vec.new(), ctx.clone())
     terminal.close_all(move terms2)
     pwsh_persistent.close(move pws2)
+    mcp_client.close_all(move mcp2)
     (outcome, policy2, pbash2)
 }
 
@@ -2566,6 +3047,15 @@ priv fn agent.run_once_impl(
     // pbash/terms and closed once after the try/catch below on
     // BOTH paths (never-started placeholder closes as a no-op).
     let pws: pwsh_persistent.Session = pwsh_persistent.Session {}
+    // MCP client registry (v1, per-turn connections): threaded
+    // through every dispatch of this turn exactly like
+    // pbash/terms (mcp_* calls consume/replace their session in
+    // place, other tools return it untouched) and closed once
+    // after the try/catch below on BOTH paths. Discovery happens
+    // at turn start inside the try (see below); a server that
+    // fails to connect is skipped with a note in the system
+    // suffix, never a dead turn.
+    let mcp_clients: Vec<mcp_client.Session> = Vec.new()
     // Provider steps executed by this run (1-based step of the last
     // iteration entered, provider-error step included). Surfaced so
     // a spawning parent can report `turns=<n>` for its subagent
@@ -2584,7 +3074,48 @@ priv fn agent.run_once_impl(
     // the estimate is an internal counter only (inventing header
     // fields risks the v4 reader rejecting unknown keys), used by the
     // in-memory budget guard before each provider call.
+    // MCP discovery (v1 stdio, user-layer settings only): spawn,
+    // initialize and tools/list every configured server once at
+    // turn start. A broken user settings file degrades to a
+    // system-suffix note (no MCP tools this turn), a failing
+    // server is skipped with its own note; the turn continues
+    // without it. Dynamic specs are appended to tools.specs()
+    // for THIS turn only; name collisions (after sanitization)
+    // are skipped with notes. Notes ride the system prompt, so
+    // model-visible implies logged in system/message.
+    let mcp_notes: Vec<str> = Vec.new()
+    let loaded_mcp_servers: Vec<settings.McpServer> = try {
+        settings.load_user_mcp_servers(cwd.clone())?
+    } catch {
+        e => {
+            mcp_notes.push("MCP settings unavailable: ${settings.SettingsError.message(e)}")
+            Vec.new()
+        },
+    }
+    if loaded_mcp_servers.len() > 0u64 {
+        let (disc_clients, disc_notes): (Vec<mcp_client.Session>, Vec<str>) = mcp_client.discover(loaded_mcp_servers.clone(), cwd.clone())
+        mcp_client.close_all(move mcp_clients)
+        mcp_clients = disc_clients
+        for n in disc_notes.clone() {
+            mcp_notes.push(n.clone())
+        }
+    }
+    let (mcp_specs, mcp_spec_notes): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut mcp_clients)
+    for n in mcp_spec_notes.clone() {
+        mcp_notes.push(n.clone())
+    }
+    let turn_specs: Vec<wire.ToolSpec> = tools.specs()
+    for sp in mcp_specs.clone() {
+        turn_specs.push(sp.clone())
+    }
     let system_text: str = context.build_system_context(cwd.clone(), SYSTEM_PROMPT.clone())
+    if mcp_notes.len() > 0u64 {
+        system_text.push("\n\nMCP client notes (v1 stdio):")
+        for n in mcp_notes.clone() {
+            system_text.push("\n- ")
+            system_text.push(n.clone())
+        }
+    }
     let messages: Vec<wire.WireMessage> = Vec.new()
     messages.push(wire.WireMessage {
         role: "system",
@@ -2834,7 +3365,7 @@ priv fn agent.run_once_impl(
             api_key.clone(),
             cfg.clone(),
             messages.clone(),
-            tools.specs(),
+            turn_specs.clone(),
             deepseek.CancelToken { cancelled: policy.cancelled },
         )?
         final_text = done.text.clone()
@@ -2864,11 +3395,12 @@ priv fn agent.run_once_impl(
             // it, all other tools return it untouched.
             // dispatch_full receives this run's RunCtx so `task`
             // calls can spawn in-process subagents (phase 3).
-            let (outcome, pol2, pbash2, terms2, pws2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(cwd.clone(), call.clone(), policy.clone(), move pbash, move terms, move pws, run_ctx.clone())
+            let (outcome, pol2, pbash2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(cwd.clone(), call.clone(), policy.clone(), move pbash, move terms, move pws, move mcp_clients, run_ctx.clone())
             policy = pol2.clone()
             pbash = pbash2
             terms = terms2
             pws = pws2
+            mcp_clients = mcp2
             let cites: Vec<u64> = Vec.new()
             cites.push(call_seq)
             let result_seq: u64 = writer.seq
@@ -2897,6 +3429,7 @@ priv fn agent.run_once_impl(
     bash_persistent.close(move pbash)
     terminal.close_all(move terms)
     pwsh_persistent.close(move pws)
+    mcp_client.close_all(move mcp_clients)
     (result, policy.clone(), steps_used)
 }
 
@@ -3532,6 +4065,36 @@ test "gateway mailbox ids are sanitized and timestamped unique" {
     assert parsed_ok
 }
 
+test "gateway nonce event ids differ per consult and result check rejects stale bodies" {
+    let id1: str = agent.gateway_event_id_nonce("s-1", 1u64, 1000u64, "0123456789abcdef".clone())
+    let id2: str = agent.gateway_event_id_nonce("s-1", 1u64, 1000u64, "fedcba9876543210".clone())
+    assert id1 == "perm-s-1-1-1000-0123456789abcdef"
+    assert id2 == "perm-s-1-1-1000-fedcba9876543210"
+    assert id1 != id2
+    // A stale result from consult 1 (echoing its eventId/startedMs)
+    // must NOT answer consult 2, even at the same counter and ms.
+    let stale: str = "{\"eventId\":\"${id1}\",\"startedMs\":1000,\"outcome\":{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-once\"}}}"
+    let (ms, _as): (bool, bool) = agent.gateway_result_for(stale.clone(), id2.clone(), 1000u64)
+    assert !ms
+    // Matching eventId + startedMs answers and allows.
+    let ok_body: str = "{\"eventId\":\"${id2}\",\"startedMs\":1000,\"outcome\":{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-once\"}}}"
+    let (mo, ao): (bool, bool) = agent.gateway_result_for(ok_body.clone(), id2.clone(), 1000u64)
+    assert mo && ao
+    // Same eventId but a different startedMs: not matched.
+    let (mw, _aw): (bool, bool) = agent.gateway_result_for(ok_body.clone(), id2.clone(), 9999u64)
+    assert !mw
+    // Bare-outcome shape (no eventId/startedMs, as the gateway and
+    // the smoke writer produce) still parses via the file-name
+    // binding.
+    let (mb, ab): (bool, bool) = agent.gateway_result_for("{\"kind\":\"result\",\"value\":true}".clone(), id2.clone(), 1000u64)
+    assert mb && ab
+    // Request body carries startedMs for echo-back.
+    let call: wire.ToolCall = wire.ToolCall { id: "c9", name: "bash", arguments: "{\"command\":\"echo hi\",\"description\":\"d\"}" }
+    let body: str = agent.build_gateway_request_file_at(id1.clone(), "s-1".clone(), call.clone(), 1000u64)
+    assert body.contains("\"startedMs\":1000")
+    assert body.contains("\"eventId\":\"${id1}\"")
+}
+
 test "gateway consult times out and denies when no result arrives" {
     provide { std.sys.Host } {
         let mdir: str = "/tmp/dsh-blood-gw-consult-test"
@@ -3551,6 +4114,31 @@ test "gateway consult times out and denies when no result arrives" {
             assert a.reason.contains("timed out")
             assert p1.next_request_id == 2u64
             // Mailbox cleaned up after the decision.
+            let leftovers: Vec<std.sys.DirEntry> = std.sys.Fs.list(mdir.clone())?
+            assert leftovers.len() == 0u64
+        }
+    }
+}
+
+test "gateway consult creates a missing mailbox dir and times out denied" {
+    provide { std.sys.Host } {
+        let mdir: str = "/tmp/dsh-blood-gw-consult-create/sub/.approvals"
+        try {
+            std.sys.Fs.remove_tree("/tmp/dsh-blood-gw-consult-create".clone())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("DSH_BLOOD_PERMISSION_TIMEOUT_S", "1"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let pol: agent.ApprovalPolicy = agent.gateway_policy("s-create", mdir.clone())
+            let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo x\",\"description\":\"d\"}" }
+            let (a, _p): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(pol.clone(), call.clone())
+            assert !a.allowed
+            assert a.reason.contains("timed out")
+            // Dir was created by the consult and left empty.
+            assert std.sys.Fs.exists(mdir.clone())?
             let leftovers: Vec<std.sys.DirEntry> = std.sys.Fs.list(mdir.clone())?
             assert leftovers.len() == 0u64
         }
@@ -3908,7 +4496,7 @@ test "task arg parsing defaults, validates agent_type and caps max_turns" {
         .Ok(_) => assert false,
     }
     match agent.parse_task_args("{\"prompt\":\"x\",\"agent_type\":\"shell\"}".clone()) {
-        .Err(m) => assert m.contains("field 'agent_type' must be 'general', 'explore' or 'acp'"),
+        .Err(m) => assert m.contains("field 'agent_type' must be 'general', 'explore', 'acp', 'claude-code' or 'codex'"),
         .Ok(_) => assert false,
     }
     match agent.parse_task_args("{\"prompt\":\"x\",\"max_turns\":0}".clone()) {
@@ -4304,6 +4892,171 @@ test "dispatch task acp variant denies read-only and fails by name without a chi
     }
 }
 
+test "cli subagent templates parse substitute and default argv" {
+    // Defaults: claude-code is claude -p <prompt>; codex is
+    // codex exec -C <root> <prompt>.
+    let claude_t: Vec<str> = agent.cli_default_template("claude-code".clone())
+    assert claude_t.len() == 3u64
+    let claude_argv: Vec<str> = agent.substitute_cli_template(claude_t.clone(), "do thing".clone(), "/ws".clone())
+    assert claude_argv.get_cloned(0u64) == Option.Some { value: "claude".clone() }
+    assert claude_argv.get_cloned(1u64) == Option.Some { value: "-p".clone() }
+    assert claude_argv.get_cloned(2u64) == Option.Some { value: "do thing".clone() }
+    let codex_argv: Vec<str> = agent.substitute_cli_template(agent.cli_default_template("codex".clone()), "ship it".clone(), "/ws".clone())
+    assert codex_argv.len() == 5u64
+    assert codex_argv.get_cloned(0u64) == Option.Some { value: "codex".clone() }
+    assert codex_argv.get_cloned(1u64) == Option.Some { value: "exec".clone() }
+    assert codex_argv.get_cloned(2u64) == Option.Some { value: "-C".clone() }
+    assert codex_argv.get_cloned(3u64) == Option.Some { value: "/ws".clone() }
+    assert codex_argv.get_cloned(4u64) == Option.Some { value: "ship it".clone() }
+    // Placeholder embedded inside an argument, and several times.
+    let embedded: Vec<str> = ["cl".clone(), "--prompt={prompt} (root {root})".clone(), "{prompt}+{prompt}".clone()]
+    let subbed: Vec<str> = agent.substitute_cli_template(embedded.clone(), "do thing".clone(), "/ws".clone())
+    assert subbed.get_cloned(1u64) == Option.Some { value: "--prompt=do thing (root /ws)".clone() }
+    assert subbed.get_cloned(2u64) == Option.Some { value: "do thing+do thing".clone() }
+    // A template without {prompt} gets the prompt appended last.
+    let bare: Vec<str> = ["echo".clone(), "hi".clone()]
+    let appended: Vec<str> = agent.substitute_cli_template(bare.clone(), "do thing".clone(), "/ws".clone())
+    assert appended.len() == 3u64
+    assert appended.get_cloned(2u64) == Option.Some { value: "do thing".clone() }
+    // Env template parsing names the env var on every failure shape.
+    match agent.parse_cli_argv_json("[\"claude\",\"-p\",\"{prompt}\"]".clone(), "DSH_BLOOD_CLAUDE_CMD_JSON".clone()) {
+        .Ok(v) => assert v.len() == 3u64,
+        .Err(_) => assert false,
+    }
+    let bads: Vec<str> = ["".clone(), "not-json".clone(), "[]".clone(), "[\"x\",42]".clone()]
+    for bad in bads.clone() {
+        match agent.parse_cli_argv_json(bad.clone(), "DSH_BLOOD_CODEX_CMD_JSON".clone()) {
+            .Err(m) => assert m.contains("DSH_BLOOD_CODEX_CMD_JSON"),
+            .Ok(_) => assert false,
+        }
+    }
+    // Both variants parse as agent_type; the timeout table caps the
+    // CLI drivers at 600s.
+    match agent.parse_task_args("{\"prompt\":\"x\",\"agent_type\":\"claude-code\"}".clone()) {
+        .Ok(a) => assert a.agent_type == "claude-code",
+        .Err(_) => assert false,
+    }
+    match agent.parse_task_args("{\"prompt\":\"x\",\"agent_type\":\"codex\"}".clone()) {
+        .Ok(a) => assert a.agent_type == "codex",
+        .Err(_) => assert false,
+    }
+    assert agent.tool_timeout_ms("task", 0u64) == 600000u64
+    assert agent.CLI_TIMEOUT_MS == 600000u64
+    // Stderr tail helper keeps the last bytes, UTF-8 aligned.
+    assert agent.tail_subagent_text("abcdefgh".clone(), 3u64) == "fgh"
+    assert agent.tail_subagent_text("abc".clone(), 9u64) == "abc"
+    let utf8_tail: str = agent.tail_subagent_text("héllo".clone(), 4u64)
+    assert utf8_tail == "llo"
+}
+
+test "dispatch task cli variants deny read-only and depth and fail by name without the binary" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-taskcli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let claude_call: wire.ToolCall = wire.ToolCall { id: "c1", name: "task", arguments: "{\"prompt\":\"do it\",\"agent_type\":\"claude-code\"}" }
+        let codex_call: wire.ToolCall = wire.ToolCall { id: "c2", name: "task", arguments: "{\"prompt\":\"do it\",\"agent_type\":\"codex\"}" }
+        // Read-only sessions deny both CLI variants before any spawn
+        // (counter untouched): the external CLI's own tools are not
+        // governed by this session's read_only policy.
+        let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        ro_policy.read_only = true
+        let (o_ro1, p_ro1, pb_ro1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), claude_call.clone(), ro_policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb_ro1)
+        assert o_ro1.is_error
+        assert o_ro1.text.contains("claude-code")
+        assert o_ro1.text.contains("read-only")
+        assert p_ro1.subagent_counter == 0u64
+        let (o_ro2, p_ro2, pb_ro2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), codex_call.clone(), ro_policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb_ro2)
+        assert o_ro2.is_error
+        assert o_ro2.text.contains("codex")
+        assert o_ro2.text.contains("read-only")
+        assert p_ro2.subagent_counter == 0u64
+        // Depth cap applies to the CLI variants too.
+        let deep: agent.ApprovalPolicy = agent.allow_all_policy()
+        deep.subagent_depth = 2u64
+        let (o_deep, p_deep, pb_deep): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), codex_call.clone(), deep.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb_deep)
+        assert o_deep.is_error
+        assert o_deep.text.contains("maximum subagent depth")
+        assert p_deep.subagent_counter == 0u64
+        // Missing binary: empty PATH under Env.Fixed (lsp test
+        // pattern) makes the pre-spawn which lookup fail by name for
+        // both drivers, as a tool error and never a crash.
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", td.path()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let plain: agent.ApprovalPolicy = agent.allow_all_policy()
+            let (o1, _p1, pb1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), claude_call.clone(), plain.clone(), bash_persistent.Session {}, agent.RunCtx {})
+            bash_persistent.close(move pb1)
+            assert o1.is_error
+            assert o1.text.contains("claude")
+            assert o1.text.contains("not found on PATH")
+            let (o2, _p2, pb2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), codex_call.clone(), plain.clone(), bash_persistent.Session {}, agent.RunCtx {})
+            bash_persistent.close(move pb2)
+            assert o2.is_error
+            assert o2.text.contains("codex")
+            assert o2.text.contains("not found on PATH")
+        }
+    }
+}
+
+test "dispatch task cli variant runs env-template argv and reports exit code and stderr" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-taskclirun")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        // Fake claude-code: /bin/echo with an embedded {prompt}; the
+        // env template replaces the real binary, so no live CLI runs.
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("DSH_BLOOD_CLAUDE_CMD_JSON", "[\"/bin/echo\",\"hello-{prompt}\"]"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let call: wire.ToolCall = wire.ToolCall { id: "r1", name: "task", arguments: "{\"prompt\":\"do it\",\"agent_type\":\"claude-code\"}" }
+            let (o1, p1, pb1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), call.clone(), policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+            bash_persistent.close(move pb1)
+            assert !o1.is_error
+            assert o1.text.contains("hello-do it")
+            assert o1.text.contains("[claude-code session cli]")
+            assert p1.subagent_counter == 1u64
+        }
+        // Fake codex the same way, with the codex env var.
+        let env_map2: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("DSH_BLOOD_CODEX_CMD_JSON", "[\"/bin/echo\",\"codex-{prompt}\"]"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map2) } {
+            let call2: wire.ToolCall = wire.ToolCall { id: "r2", name: "task", arguments: "{\"prompt\":\"ship it\",\"agent_type\":\"codex\"}" }
+            let (o2, _p2, pb2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), call2.clone(), policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+            bash_persistent.close(move pb2)
+            assert !o2.is_error
+            assert o2.text.contains("codex-ship it")
+            assert o2.text.contains("[codex session cli]")
+        }
+        // Non-zero exit: error outcome with the exit code, the stdout
+        // kept, and the stderr tail appended.
+        let env_map3: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("DSH_BLOOD_CLAUDE_CMD_JSON", "[\"/bin/sh\",\"-c\",\"echo out-from-sh; echo err-from-sh >&2; exit 3\"]"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map3) } {
+            let call3: wire.ToolCall = wire.ToolCall { id: "r3", name: "task", arguments: "{\"prompt\":\"boom\",\"agent_type\":\"claude-code\"}" }
+            let (o3, _p3, pb3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), call3.clone(), policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+            bash_persistent.close(move pb3)
+            assert o3.is_error
+            assert o3.text.contains("exited with code 3")
+            assert o3.text.contains("out-from-sh")
+            assert o3.text.contains("err-from-sh")
+        }
+    }
+}
+
 test "dispatch_with_terminals threads one registry across calls and read-only denies create" {
     provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-terminal")?
@@ -4312,27 +5065,29 @@ test "dispatch_with_terminals threads one registry across calls and read-only de
         std.sys.Fs.make_dir_all(root.clone())?
         let policy: agent.ApprovalPolicy = agent.allow_all_policy()
         let create_call: wire.ToolCall = wire.ToolCall { id: "tm1", name: "terminal_create", arguments: "{}" }
-        let (o1, pol1, pb1, terms1, pws1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, agent.RunCtx {})
+        let (o1, pol1, pb1, terms1, pws1, mcp1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
         assert !o1.is_error
         assert o1.text.contains("term-1")
         let write_call: wire.ToolCall = wire.ToolCall { id: "tm2", name: "terminal_write", arguments: "{\"id\":\"term-1\",\"input\":\"echo via-dispatch-77\"}" }
-        let (o2, pol2, pb2, terms2, pws2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), write_call.clone(), pol1.clone(), move pb1, move terms1, move pws1, agent.RunCtx {})
+        let (o2, pol2, pb2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), write_call.clone(), pol1.clone(), move pb1, move terms1, move pws1, move mcp1, agent.RunCtx {})
         assert !o2.is_error
         assert o2.text.contains("via-dispatch-77")
         // A non-terminal tool threads the registry through untouched.
         let read_call: wire.ToolCall = wire.ToolCall { id: "tm3", name: "terminal_read", arguments: "{\"id\":\"term-1\"}" }
-        let (o3, pol3, pb3, terms3, pws3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), read_call.clone(), pol2.clone(), move pb2, move terms2, move pws2, agent.RunCtx {})
+        let (o3, pol3, pb3, terms3, pws3, mcp3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), read_call.clone(), pol2.clone(), move pb2, move terms2, move pws2, move mcp2, agent.RunCtx {})
         assert !o3.is_error
         bash_persistent.close(move pb3)
         terminal.close_all(move terms3)
         pwsh_persistent.close(move pws3)
+        mcp_client.close_all(move mcp3)
         // Read-only gate denies the mutating terminal tools.
         let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
         ro_policy.read_only = true
-        let (o_ro, _p_ro, pb_ro, terms_ro, pws_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), ro_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, agent.RunCtx {})
+        let (o_ro, _p_ro, pb_ro, terms_ro, pws_ro, mcp_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), ro_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
         bash_persistent.close(move pb_ro)
         terminal.close_all(move terms_ro)
         pwsh_persistent.close(move pws_ro)
+        mcp_client.close_all(move mcp_ro)
         assert o_ro.is_error
         assert o_ro.text.contains("read-only")
         assert o_ro.text.contains("terminal_create")
@@ -4530,36 +5285,75 @@ test "dispatch pwsh tools answer named error without binary and thread persisten
             assert o1.is_error
             assert o1.text.contains("pwsh not found on PATH (install PowerShell)")
             let pp_call: wire.ToolCall = wire.ToolCall { id: "pw2", name: "pwsh_persistent", arguments: "{\"command\":\"Write-Output hi\",\"description\":\"say hi\"}" }
-            let (po1, pol1, pb1x, t1x, pws1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, agent.RunCtx {})
+            let (po1, pol1, pb1x, t1x, pws1, mcp1x): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
             assert po1.is_error
             assert po1.text.contains("pwsh not found on PATH (install PowerShell)")
             assert pws1.id.len() == 0u64
-            let (po2, _pol2, pb2x, t2x, pws2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), pol1.clone(), bash_persistent.Session {}, Vec.new(), move pws1, agent.RunCtx {})
+            let (po2, _pol2, pb2x, t2x, pws2, mcp2x): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), pol1.clone(), bash_persistent.Session {}, Vec.new(), move pws1, Vec.new(), agent.RunCtx {})
             assert po2.is_error
             assert po2.text.contains("pwsh not found on PATH (install PowerShell)")
             assert pws2.id.len() == 0u64
             bash_persistent.close(move pb1x)
             terminal.close_all(move t1x)
+            mcp_client.close_all(move mcp1x)
             bash_persistent.close(move pb2x)
             terminal.close_all(move t2x)
             pwsh_persistent.close(move pws2)
+            mcp_client.close_all(move mcp2x)
         }
         // When a pwsh binary is available, dispatch_with_terminals
         // threads ONE persistent session across calls ($env persists).
         if pwsh.available() {
             let set_call: wire.ToolCall = wire.ToolCall { id: "pw3", name: "pwsh_persistent", arguments: "{\"command\":\"$$env:DSHB_PWVAR = threaded9\",\"description\":\"set marker\"}" }
-            let (s1_o, s1_pol, s1_pb, s1_t, s1_pws): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), set_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, agent.RunCtx {})
+            let (s1_o, s1_pol, s1_pb, s1_t, s1_pws, s1_mcp): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), set_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
             assert !s1_o.is_error
             assert s1_pws.id.len() > 0u64
             let get_call: wire.ToolCall = wire.ToolCall { id: "pw4", name: "pwsh_persistent", arguments: "{\"command\":\"Write-Output $$env:DSHB_PWVAR\",\"description\":\"read marker\"}" }
-            let (s2_o, _s2_pol, s2_pb, s2_t, s2_pws): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session) = agent.dispatch_with_terminals(root.clone(), get_call.clone(), s1_pol.clone(), bash_persistent.Session {}, Vec.new(), move s1_pws, agent.RunCtx {})
+            let (s2_o, _s2_pol, s2_pb, s2_t, s2_pws, s2_mcp): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), get_call.clone(), s1_pol.clone(), bash_persistent.Session {}, Vec.new(), move s1_pws, Vec.new(), agent.RunCtx {})
             assert !s2_o.is_error
             assert s2_o.text.contains("threaded9")
             bash_persistent.close(move s1_pb)
             terminal.close_all(move s1_t)
+            mcp_client.close_all(move s1_mcp)
             bash_persistent.close(move s2_pb)
             terminal.close_all(move s2_t)
             pwsh_persistent.close(move s2_pws)
+            mcp_client.close_all(move s2_mcp)
         }
+    }
+}
+
+test "mcp dispatch: legacy entrypoint names unavailable, plan mode denies mcp tools" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-mcp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        let mcp_call: wire.ToolCall = wire.ToolCall { id: "mcp1", name: "mcp_fake_echo", arguments: "{\"text\":\"hi\"}" }
+        // Legacy dispatch_full delegates with an empty registry:
+        // mcp_* is a known name (not "unknown tool") but answers
+        // the named not-available error.
+        let (o1, _p1, pb1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), mcp_call.clone(), policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb1)
+        assert o1.is_error
+        assert o1.text.contains("MCP not available in this entrypoint")
+        assert !o1.text.contains("unknown tool")
+        // Plan mode denies mcp_* by default (plan.allows
+        // default-deny), before approval/execution.
+        let plan_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        plan_policy.plan_state = plan.PlanState { mode: "plan".clone(), plan_text: "p".clone(), step: 1u64 }
+        let (o2, _p2, pb2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), mcp_call.clone(), plan_policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb2)
+        assert o2.is_error
+        assert o2.text.contains("not allowed in plan mode")
+        // Read-only (explore) sessions deny mcp_* tools too.
+        let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        ro_policy.read_only = true
+        let (o3, _p3, pb3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), mcp_call.clone(), ro_policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb3)
+        assert o3.is_error
+        assert o3.text.contains("read-only")
+        assert o3.text.contains("mcp_fake_echo")
     }
 }
