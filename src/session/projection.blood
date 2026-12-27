@@ -121,6 +121,10 @@ priv fn session.is_known_type(t: str) -> bool {
         "step/start" => true,
         "step/end" => true,
         "session/end-seed" => true,
+        // Official v4 title events (see title.blood header): known to
+        // this harness's fold even though only Blood writes them.
+        "session/title" => true,
+        "session/rename" => true,
         _ => false,
     }
 }
@@ -304,6 +308,15 @@ priv fn session.fold_one(v: std.json.Value) -> (session.Entry, bool, bool) {
                 },
             }
             e.is_error = session.pbool(message.clone(), "isError") || err_present
+        },
+        // Stored titles: official `session/title` (data.title) and the
+        // legacy gateway `session/rename` (data.title). Both fold to
+        // kind "title" with the title in `text`, so title derivation
+        // (title.blood) sees one shape; the LAST title event wins
+        // there, matching the official fold (findLast session/title).
+        "session/title" | "session/rename" => {
+            e.kind = "title"
+            e.text = session.pstr(data.clone(), "title")
         },
         _ => {
             e.kind = "other"

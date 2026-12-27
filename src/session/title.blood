@@ -1,12 +1,35 @@
-/// Heuristic session titles (phase 4 v1, no LLM call): the first user
-/// entry's text, reduced to its first line, whitespace-collapsed and
-/// capped at 80 chars on a word boundary. Pure functions over the
-/// shared projection fold ([[session.fold_lines]]); a session with no
-/// usable user text falls back to "Untitled session".
+/// Session titles: stored titles first, heuristic fallback second.
+///
+/// Stored titles (precedence in [[session.title_from_lines]] /
+/// [[session.derive_title]]): the LAST folded `title` entry wins,
+/// whether it came from the official v4 `session/title` event
+/// ({title, messageSeqs, source{kind:"provider",...}} written by the
+/// agent after turn 1, see agent.blood) or from a legacy gateway
+/// `session/rename` event ({title}). With no stored title, the
+/// heuristic applies: the first user entry's text, reduced to its
+/// first line, whitespace-collapsed and capped at 80 chars on a word
+/// boundary. Pure functions over the shared projection fold
+/// ([[session.fold_lines]]); a session with no usable user text falls
+/// back to "Untitled session".
+///
+/// Persistence probe (2026-12-27, benchmarks/verify_title_shape.mjs
+/// over the compat fixture with the installed official v4 reader):
+/// the gateway's original `session/rename` {title} event WITH
+/// surfaceOp "append" is REJECTED by the official reader ("event
+/// type session/rename unknown ... not marked ignorable"), while a
+/// `session/title` event with the shape above and NO surfaceOp is
+/// accepted and its title preserved ("session/title is not
+/// surface-eligible and cannot carry surfaceOp" confirms the
+/// no-surfaceOp requirement). Decision: persist LLM titles as
+/// `session/title` (appended with surface_append=false), never as
+/// `session/rename`; no sidecar file is needed.
 namespace session
 
 pub const session.TITLE_MAX_CHARS: u64 = 80u64;
 pub const session.TITLE_FALLBACK: str = "Untitled session";
+/// Snippet cap (chars) per side of the LLM title prompt: the user and
+/// assistant snippets together contribute at most 2000 chars.
+pub const session.TITLE_LLM_SNIPPET_MAX_CHARS: u64 = 1000u64;
 
 priv fn title_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
@@ -130,10 +153,26 @@ priv fn title_from_user_text(text: str) -> str {
 }
 
 /// Derives the session title from a folded history: the first `user`
-/// entry wins (later user entries, system/assistant text and tool
-/// traffic never title a session). No user entry, or a first user
-/// entry whose first line is blank, yields "Untitled session". Pure.
+/// entry wins among heuristics (later user entries, system/assistant
+/// text and tool traffic never title a session), but a stored title
+/// event outranks every heuristic: the LAST `title` entry with
+/// non-empty text (official `session/title` or legacy gateway
+/// `session/rename`, both folded to kind "title") wins, cleaned via
+/// [[session.clean_title]]. No user entry, or a first user entry
+/// whose first line is blank, yields "Untitled session". Pure.
 pub fn session.derive_title(folded: session.DerivedHistory) -> str {
+    let stored_title: str = ""
+    for e in folded.entries.clone() {
+        if e.kind == "title" && e.text.len() > 0u64 {
+            stored_title = e.text.clone()
+        }
+    }
+    if stored_title.len() > 0u64 {
+        let cleaned_stored: str = session.clean_title(stored_title.clone())
+        if cleaned_stored.len() > 0u64 {
+            return cleaned_stored
+        }
+    }
     for e in folded.entries.clone() {
         if e.kind == "user" {
             return session.title_from_user_text(e.text.clone())
@@ -143,9 +182,114 @@ pub fn session.derive_title(folded: session.DerivedHistory) -> str {
 }
 
 /// Convenience: derives the title from raw session lines (JSONL text,
-/// header first) via [[session.fold_lines]]. Pure.
+/// header first) via [[session.fold_lines]]: last stored title event
+/// wins, else the heuristic. Pure.
 pub fn session.title_from_lines(lines: Vec<str>) -> str {
     session.derive_title(session.fold_lines(lines.clone()))
+}
+
+/// Truncates `s` to at most `max_chars` chars (UTF-8 char boundary,
+/// no ellipsis: prompt snippets are inputs, not display text). Pure.
+priv fn title_snippet(s: str, max_chars: u64) -> str {
+    s[0u64..session.title_byte_end_of_chars(s.clone(), max_chars)].clone()
+}
+
+/// Builds the single user message sent to the provider for an LLM
+/// session title: one instruction (reply with one short title, at
+/// most 8 words, no surrounding quotes, no ending punctuation)
+/// followed by the first user text and the first assistant text,
+/// each capped at TITLE_LLM_SNIPPET_MAX_CHARS chars (2000 total).
+/// Pure.
+pub fn session.llm_title_prompt(first_user_text: str, first_assistant_text: str) -> str {
+    let u: str = session.title_snippet(first_user_text.clone(), session.TITLE_LLM_SNIPPET_MAX_CHARS)
+    let a: str = session.title_snippet(first_assistant_text.clone(), session.TITLE_LLM_SNIPPET_MAX_CHARS)
+    "Reply with one short title for this conversation: at most 8 words, no surrounding quotes, no ending punctuation, and nothing else.\n\nUser:\n${u}\n\nAssistant:\n${a}"
+}
+
+/// Strips ASCII quote characters (" and ') from both ends of `s`
+/// (already whitespace-collapsed, so no new spaces appear at the
+/// ends). Curly quotes are multi-byte and pass through untouched.
+/// Pure.
+priv fn title_strip_quotes(s: str) -> str {
+    let mut_start: u64 = 0u64
+    let mut_end: u64 = s.len()
+    while mut_start < mut_end && (s.byte(mut_start) == 34u8 || s.byte(mut_start) == 39u8) {
+        mut_start = mut_start + 1u64
+    }
+    while mut_end > mut_start && (s.byte(mut_end - 1u64) == 34u8 || s.byte(mut_end - 1u64) == 39u8) {
+        mut_end = mut_end - 1u64
+    }
+    s[mut_start..mut_end].clone()
+}
+
+/// True when the first six bytes of `s` are "title:" in any ASCII
+/// case (models often label their reply). Pure.
+priv fn title_has_title_label(s: str) -> bool {
+    if s.len() < 6u64 {
+        return false
+    }
+    let want: Vec<u8> = Vec.new()
+    want.push(116u8)
+    want.push(105u8)
+    want.push(116u8)
+    want.push(108u8)
+    want.push(101u8)
+    want.push(58u8)
+    for i in 0u64..6u64 {
+        let b: u8 = s.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != (want.get_cloned(i) ?? 0u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Cleans a raw LLM title reply into a stored title: first line
+/// only, whitespace collapsed, a leading "Title:" label dropped,
+/// surrounding ASCII quotes stripped, trailing sentence punctuation
+/// (., !, ?, comma, semicolon, colon) stripped, then capped at
+/// TITLE_MAX_CHARS on a word boundary like the heuristic. An empty
+/// result is "" (the caller keeps the heuristic title). Pure.
+pub fn session.clean_title(raw: str) -> str {
+    let mut_line: str = session.title_first_line(raw.clone())
+    if session.title_has_title_label(mut_line.clone()) {
+        mut_line = session.title_collapse_ws(mut_line[6u64..mut_line.len()].clone())
+    }
+    let unquoted: str = session.title_collapse_ws(session.title_strip_quotes(mut_line.clone()))
+    let mut_end: u64 = unquoted.len()
+    while mut_end > 0u64 {
+        let b: u8 = unquoted.byte(mut_end - 1u64)
+        if b == 46u8 || b == 33u8 || b == 63u8 || b == 44u8 || b == 59u8 || b == 58u8 {
+            mut_end = mut_end - 1u64
+        } else {
+            break
+        }
+    }
+    let trimmed: str = session.title_collapse_ws(unquoted[0u64..mut_end].clone())
+    if trimmed.len() == 0u64 {
+        "".clone()
+    } else {
+        session.title_cap(trimmed.clone())
+    }
+}
+
+/// The `data` JSON of an official v4 `session/title` event for an
+/// LLM-generated title: {title, messageSeqs:[user_seq],
+/// source:{kind:"provider",provider,model}}. Appended with
+/// surface_append=false (the probe showed surfaceOp is rejected on
+/// this event type). `user_seq` must name the earlier human
+/// user/message event the title derives from (the official reader
+/// validates the citation). Pure apart from JSON escaping.
+pub fn session.title_event_data(title: str, user_seq: u64, provider: str, model: str) -> str fails { std.Malformed } {
+    let out: str = "{\"title\":"
+    out.push(wire.json_string(title)?)
+    out.push(",\"messageSeqs\":[${user_seq}],\"source\":{\"kind\":\"provider\",\"provider\":")
+    out.push(wire.json_string(provider)?)
+    out.push(",\"model\":")
+    out.push(wire.json_string(model)?)
+    out.push("}}")
+    out
 }
 
 /// Test helper: a folded history holding one user entry with `text`.
@@ -206,4 +350,84 @@ test "derive_title falls back to Untitled session when no usable user text" {
     blank_first.push("{\"type\":\"user/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"id\":\"m\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"   \\nreal second line\"}],\"source\":{\"kind\":\"user\"}}}}")
     assert session.title_from_lines(blank_first.clone()) == "Untitled session"
     assert session.derive_title(session.title_test_folded("  \t ".clone())) == "Untitled session"
+}
+
+test "clean_title strips quotes, label and trailing punctuation, first line only" {
+    assert session.clean_title("\"Fix the login bug\"") == "Fix the login bug"
+    assert session.clean_title("'Fix the login bug'\nsecond line ignored") == "Fix the login bug"
+    assert session.clean_title("Fix the login bug.\n") == "Fix the login bug"
+    assert session.clean_title("Title: Fix the login bug!") == "Fix the login bug"
+    assert session.clean_title("  \"Fix   the\t login  bug\"  ") == "Fix the login bug"
+    assert session.clean_title("\"unterminated quote") == "unterminated quote"
+}
+
+test "clean_title empty or punctuation-only replies clean to empty (heuristic fallback)" {
+    assert session.clean_title("") == ""
+    assert session.clean_title("   \n  ") == ""
+    assert session.clean_title("\"\"") == ""
+    assert session.clean_title("...") == ""
+    assert session.clean_title("Title:") == ""
+}
+
+test "clean_title caps overlong replies at a word boundary like the heuristic" {
+    let raw: str = "\"aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee ffffffffff gggggggggg hhhhhhhhhh iiiiiiiiii jjjjjjjjjj\""
+    assert session.clean_title(raw.clone()) == "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee ffffffffff gggggggggg…"
+}
+
+test "llm_title_prompt carries the instruction and caps each snippet at 1000 chars" {
+    let p: str = session.llm_title_prompt("Fix the login bug".clone(), "Fixed the redirect".clone())
+    assert p.contains("at most 8 words")
+    assert p.contains("no surrounding quotes")
+    assert p.contains("no ending punctuation")
+    assert p.contains("User:\nFix the login bug\n\nAssistant:\nFixed the redirect")
+    let long_user: str = ""
+    let long_asst: str = ""
+    for i in 0u64..1500u64 {
+        long_user.push("a")
+        long_asst.push("b")
+    }
+    assert long_user.len() == 1500u64
+    let p2: str = session.llm_title_prompt(long_user.clone(), long_asst.clone())
+    // Instruction overhead is short; the two capped snippets add 2000.
+    assert p2.len() <= 2200u64
+    assert p2.contains("aaaa")
+    assert p2.contains("bbbb")
+}
+
+test "derive_title prefers the last stored title event over the heuristic" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"session\",\"version\":4,\"id\":\"s1\",\"createdAt\":1}")
+    lines.push("{\"type\":\"user/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"id\":\"m\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the login bug\"}],\"source\":{\"kind\":\"user\"}}}}")
+    lines.push("{\"type\":\"session/title\",\"seq\":1,\"time\":2,\"data\":{\"title\":\"Login Bug Fix\",\"messageSeqs\":[0],\"source\":{\"kind\":\"provider\",\"provider\":\"deepseek\",\"model\":\"deepseek-v4-flash\"}}}")
+    assert session.title_from_lines(lines.clone()) == "Login Bug Fix"
+    // A later stored title wins over an earlier one.
+    lines.push("{\"type\":\"session/title\",\"seq\":2,\"time\":3,\"data\":{\"title\":\"Auth Redirect Repair\",\"messageSeqs\":[0],\"source\":{\"kind\":\"provider\",\"provider\":\"deepseek\",\"model\":\"deepseek-v4-flash\"}}}")
+    assert session.title_from_lines(lines.clone()) == "Auth Redirect Repair"
+    // Legacy gateway rename folds to the same stored-title kind.
+    let legacy: Vec<str> = Vec.new()
+    legacy.push("{\"type\":\"user/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"id\":\"m\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the login bug\"}],\"source\":{\"kind\":\"user\"}}}}")
+    legacy.push("{\"type\":\"session/rename\",\"seq\":1,\"time\":2,\"data\":{\"title\":\"Renamed By User\"},\"surfaceOp\":\"append\"}")
+    assert session.title_from_lines(legacy.clone()) == "Renamed By User"
+}
+
+test "title_event_data emits the official session/title data shape" {
+    let data: str = session.title_event_data("Fix login bug", 3u64, "deepseek", "deepseek-v4-flash")?
+    assert data == "{\"title\":\"Fix login bug\",\"messageSeqs\":[3],\"source\":{\"kind\":\"provider\",\"provider\":\"deepseek\",\"model\":\"deepseek-v4-flash\"}}"
+}
+
+test "stored session/title written via Writer folds back through title_from_lines" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-title-writer")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let cwd: str = td.path()
+        {
+            let w: session.Writer = session.open(root.clone(), cwd.clone(), "title-writer-1", 1700000000000u64)?
+            defer w.close_quiet()
+            w.append("user/message", 1700000000001u64, "{\"message\":{\"id\":\"m-u\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the login bug please\"}],\"source\":{\"kind\":\"user\"}}}", true, Vec.new())?
+            w.append("session/title", 1700000000002u64, session.title_event_data("Login Bug Fix", 0u64, "deepseek", "deepseek-v4-flash")?, false, Vec.new())?
+        }
+        let lines: Vec<str> = session.read_lines(session.session_path(root.clone(), cwd.clone(), "title-writer-1"))?
+        assert session.title_from_lines(lines.clone()) == "Login Bug Fix"
+    }
 }

@@ -2,13 +2,18 @@
 /// module only, GAP-MOTOR 2.6; dispatch wiring in agent.blood and spec
 /// registration in tools.specs() are the CTO's step).
 ///
-/// Design v1, stateless per call: every tool call spawns a fresh
-/// language server process, runs the `initialize` handshake, opens the
-/// one file with `textDocument/didOpen`, issues the single request the
-/// tool needs (diagnostics are the exception: they are a server
-/// notification, collected by a read loop), then shuts the server down
-/// and kills the process group. No server is ever kept across calls, so
-/// there is no cross-call state to thread, expire, or leak.
+/// Design v2, persistent per turn: a registry of `lsp.Session`s is
+/// threaded through dispatch exactly like the terminal registry
+/// (`run_*_arguments_persistent`); a session is found by
+/// (resolved argv key, canonical workspace root), spawned and
+/// initialized once, and documents are opened once per uri (a later
+/// call with changed content sends a full-sync `didChange`,
+/// version++). A session found dead, or one that dies mid-run, is
+/// shut down, respawned once, and the request retried once; a second
+/// failure is a named error. The caller owns closing the registry
+/// once (`lsp.close_all` at turn end). The stateless
+/// `run_*_arguments` entries kept for existing callers/tests are
+/// thin wrappers: fresh registry per call, closed right after.
 ///
 /// Server resolution:
 /// - `DSH_BLOOD_LSP_ARGV_JSON` (a JSON array of strings) is the generic
@@ -97,13 +102,32 @@ pub struct lsp.PositionArgs {
     pub character: u64 = 0u64,
 }
 
+/// One document tracked as open on a persistent session: the uri,
+/// its current sync version (didOpen=1, each didChange bumps it),
+/// and a hash of the text last sent, so a later call can tell
+/// changed content (needs didChange) from unchanged (send nothing).
+pub struct lsp.OpenDoc {
+    pub uri: str = "",
+    pub version: u64 = 1u64,
+    pub text_hash: str = "",
+}
+
 /// Live language-server child. Linear: `child` must be consumed
 /// exactly once, by `shutdown_kill`. `buf` holds stdout text not yet
-/// split into a complete frame.
+/// split into a complete frame. `argv_key` (newline-joined resolved
+/// argv) plus `root` (canonical workspace root) identify the session
+/// in the registry; `initialized` is true once the initialize
+/// handshake completed on this child; `open_docs` tracks every
+/// document opened on it. Dead sessions have `dead = true` and stay
+/// in the registry only as placeholders until replaced or closed.
 pub struct lsp.Session {
     pub child: Option<std.sys.IoChild> = Option.None,
     pub buf: str = "",
     pub next_id: u64 = 1u64,
+    pub argv_key: str = "",
+    pub root: str = "",
+    pub initialized: bool = false,
+    pub open_docs: Vec<lsp.OpenDoc> = Vec.new(),
     pub dead: bool = true,
 }
 
@@ -382,6 +406,35 @@ priv fn lsp.render_argv(argv: Vec<str>) -> str {
     std.text.join(argv.clone(), " ".clone())
 }
 
+/// Registry identity of a resolved argv: elements joined with a
+/// newline so an argument containing a space (a `-c` script body,
+/// say) cannot alias a different argv split at that space.
+priv fn lsp.argv_key_of(argv: Vec<str>) -> str {
+    let out: str = ""
+    for item in argv.clone() {
+        if out.len() > 0u64 {
+            out.push("\n")
+        }
+        out.push(item.clone())
+    }
+    out
+}
+
+/// FNV-1a 32 over the text bytes, computed in u64 and masked each
+/// step (the product stays under 2^56, so no overflow trap; the
+/// session.fnv1a32 pattern), rendered decimal. Change detection
+/// only (didChange vs no-op); equality of the hash is the
+/// unchanged test, a collision would merely skip one didChange.
+priv fn lsp.text_hash(text: str) -> str {
+    let h: u64 = 2166136261u64
+    for b in std.bytes.of_str(text.clone()) {
+        h = ((h ^ b.to_u64()) * 16777619u64) & 4294967295u64
+    }
+    let out: str = ""
+    out.push_u64(h)
+    out
+}
+
 /// Parses `DSH_BLOOD_LSP_ARGV_JSON`: a JSON array of non-empty strings.
 /// Pure. Every failure names the env var.
 pub fn lsp.parse_argv_json(raw: str) -> Result<Vec<str>, str> {
@@ -518,8 +571,8 @@ priv fn lsp.uri_to_path(uri: str) -> str {
 
 // --- session plumbing ---------------------------------------------------
 
-priv fn lsp.rebuild(move child: Option<std.sys.IoChild>, move buf: str, next_id: u64, dead: bool) -> lsp.Session {
-    lsp.Session { child, buf, next_id, dead }
+priv fn lsp.rebuild(move child: Option<std.sys.IoChild>, move buf: str, next_id: u64, dead: bool, argv_key: str, root: str, initialized: bool, move open_docs: Vec<lsp.OpenDoc>) -> lsp.Session {
+    lsp.Session { child, buf, next_id, dead, argv_key: argv_key.clone(), root: root.clone(), initialized, open_docs }
 }
 
 priv fn lsp.spawn_session(argv: Vec<str>, root_canon: str) -> Result<lsp.Session, str> needs { std.sys.Env, std.sys.Process } {
@@ -541,6 +594,10 @@ priv fn lsp.spawn_session(argv: Vec<str>, root_canon: str) -> Result<lsp.Session
             child: Option.Some { value: ch },
             buf: "".clone(),
             next_id: 1u64,
+            argv_key: lsp.argv_key_of(argv.clone()),
+            root: root_canon.clone(),
+            initialized: false,
+            open_docs: Vec.new(),
             dead: false,
         }),
         .Err(_) => Result.Err("Error: lsp: cannot spawn language server (argv: ${lsp.render_argv(argv.clone())})"),
@@ -550,9 +607,9 @@ priv fn lsp.spawn_session(argv: Vec<str>, root_canon: str) -> Result<lsp.Session
 /// Frames and writes one body. A failed write marks the session dead
 /// but keeps the handle for `shutdown_kill`.
 priv fn lsp.send_body(move s: lsp.Session, body: str) -> (bool, lsp.Session) {
-    let lsp.Session { child, buf, next_id, dead: _dead } = move s
+    let lsp.Session { child, buf, next_id, dead: _dead, argv_key, root, initialized, open_docs } = move s
     match move child {
-        .None => (false, lsp.rebuild(Option.None, buf.clone(), next_id, true)),
+        .None => (false, lsp.rebuild(Option.None, buf.clone(), next_id, true, argv_key.clone(), root.clone(), initialized, open_docs.clone())),
         .Some(ch) => {
             let payload: str = lsp.encode_frame(body.clone())
             let ok: bool = try {
@@ -561,7 +618,7 @@ priv fn lsp.send_body(move s: lsp.Session, body: str) -> (bool, lsp.Session) {
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            (ok, lsp.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, !ok))
+            (ok, lsp.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, !ok, argv_key.clone(), root.clone(), initialized, open_docs.clone()))
         },
     }
 }
@@ -584,20 +641,20 @@ priv fn lsp.send_notification(move s: lsp.Session, method: str, params_json: str
 /// "timeout", "eof" (child exited with no complete frame buffered),
 /// or "infra" (pipe/protocol failure; the session is marked dead).
 priv fn lsp.next_message(move s: lsp.Session, timeout_ms: u64) -> (Option<lsp.Msg>, lsp.Session, str) needs { std.sys.Clock } {
-    let lsp.Session { child, buf, next_id, dead } = move s
+    let lsp.Session { child, buf, next_id, dead, argv_key, root, initialized, open_docs } = move s
     match move child {
-        .None => (Option.None, lsp.rebuild(Option.None, buf.clone(), next_id, true), "infra".clone()),
+        .None => (Option.None, lsp.rebuild(Option.None, buf.clone(), next_id, true, argv_key.clone(), root.clone(), initialized, open_docs.clone()), "infra".clone()),
         .Some(ch) => {
             let (first, rest0): (Option<str>, str) = lsp.try_take_frame(buf.clone())
             match first {
                 .Some(body) => {
                     let msg: lsp.Msg = lsp.parse_message(body.clone())
-                    return (Option.Some { value: msg }, lsp.rebuild(Option.Some { value: move ch }, rest0.clone(), next_id, dead), "ok".clone())
+                    return (Option.Some { value: msg }, lsp.rebuild(Option.Some { value: move ch }, rest0.clone(), next_id, dead, argv_key.clone(), root.clone(), initialized, open_docs.clone()), "ok".clone())
                 },
                 .None => (),
             }
             if lsp.parse_headers(buf.clone()).error {
-                return (Option.None, lsp.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, true), "infra".clone())
+                return (Option.None, lsp.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, true, argv_key.clone(), root.clone(), initialized, open_docs.clone()), "infra".clone())
             }
             let cur_buf: str = buf.clone()
             let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -633,7 +690,7 @@ priv fn lsp.next_message(move s: lsp.Session, timeout_ms: u64) -> (Option<lsp.Ms
                     match got {
                         .Some(body) => {
                             let msg: lsp.Msg = lsp.parse_message(body.clone())
-                            return (Option.Some { value: msg }, lsp.rebuild(Option.Some { value: move ch }, rest.clone(), next_id, dead), "ok".clone())
+                            return (Option.Some { value: msg }, lsp.rebuild(Option.Some { value: move ch }, rest.clone(), next_id, dead, argv_key.clone(), root.clone(), initialized, open_docs.clone()), "ok".clone())
                         },
                         .None => (),
                     }
@@ -666,7 +723,7 @@ priv fn lsp.next_message(move s: lsp.Session, timeout_ms: u64) -> (Option<lsp.Ms
                             match got2 {
                                 .Some(body2) => {
                                     let msg2: lsp.Msg = lsp.parse_message(body2.clone())
-                                    return (Option.Some { value: msg2 }, lsp.rebuild(Option.Some { value: move ch }, rest2.clone(), next_id, true), "ok".clone())
+                                    return (Option.Some { value: msg2 }, lsp.rebuild(Option.Some { value: move ch }, rest2.clone(), next_id, true, argv_key.clone(), root.clone(), initialized, open_docs.clone()), "ok".clone())
                                 },
                                 .None => (),
                             }
@@ -684,7 +741,11 @@ priv fn lsp.next_message(move s: lsp.Session, timeout_ms: u64) -> (Option<lsp.Ms
                 }
             }
             let st: str = if status.len() == 0u64 { "timeout".clone() } else { status.clone() }
-            (Option.None, lsp.rebuild(Option.Some { value: move ch }, cur_buf.clone(), next_id, true), st)
+            // A timeout is a quiet read, not a death: only eof/infra
+            // mark the session dead, so a persistent session stays
+            // reusable after a diagnostics grace window expires.
+            let still_dead: bool = if st.clone() == "timeout" { false } else { true }
+            (Option.None, lsp.rebuild(Option.Some { value: move ch }, cur_buf.clone(), next_id, still_dead, argv_key.clone(), root.clone(), initialized, open_docs.clone()), st)
         },
     }
 }
@@ -770,7 +831,7 @@ priv fn lsp.await_response(move s: lsp.Session, want: u64, timeout_ms: u64) -> (
 /// `IoChild.close`), then `IoChild.abort()` on the process group.
 /// Safe on dead sessions; a no-child session is a no-op.
 pub fn lsp.shutdown_kill(move s: lsp.Session) needs { std.sys.Process, std.sys.Clock } {
-    let lsp.Session { child, buf: _buf, next_id: _next_id, dead: _dead } = move s
+    let lsp.Session { child, buf: _buf, next_id: _next_id, dead: _dead, argv_key: _argv_key, root: _root, initialized: _initialized, open_docs: _open_docs } = move s
     match move child {
         .None => (),
         .Some(ch) => {
@@ -821,6 +882,15 @@ pub fn lsp.shutdown_kill(move s: lsp.Session) needs { std.sys.Process, std.sys.C
     }
 }
 
+/// Consumes the whole registry exactly once (turn end): every
+/// session goes through `shutdown_kill` (shutdown + exit, then
+/// process-group kill). Safe on an empty registry.
+pub fn lsp.close_all(move reg: Vec<lsp.Session>) needs { std.sys.Process, std.sys.Clock } {
+    for s in move reg {
+        lsp.shutdown_kill(move s)
+    }
+}
+
 // --- params builders ----------------------------------------------------
 
 priv fn lsp.init_params(root_canon: str) -> str {
@@ -838,6 +908,19 @@ priv fn lsp.didopen_params(uri: str, language_id: str, text: str) -> str {
     out.push(",\"version\":1,\"text\":")
     out.push(lsp.js(text.clone()))
     out.push("}}")
+    out
+}
+
+/// textDocument/didChange params, full sync: the whole new text is
+/// the single content change for `version`.
+priv fn lsp.didchange_params(uri: str, version: u64, text: str) -> str {
+    let out: str = "{\"textDocument\":{\"uri\":"
+    out.push(lsp.js(uri.clone()))
+    out.push(",\"version\":")
+    out.push_u64(version)
+    out.push("},\"contentChanges\":[{\"text\":")
+    out.push(lsp.js(text.clone()))
+    out.push("}]}")
     out
 }
 
@@ -1116,13 +1199,94 @@ priv fn lsp.collect_diagnostics(move s: lsp.Session, uri: str, display_path: str
     (tools.Outcome { text: rendered.clone(), is_error: false }, cur)
 }
 
-/// Runs one full stateless exchange on a spawned session: initialize,
-/// initialized, didOpen, then the op. Always returns the session so
-/// the caller can funnel it through shutdown_kill exactly once.
-priv fn lsp.exchange(
+// --- persistent exchange -----------------------------------------------
+
+/// Runs the initialize handshake on a fresh session and flips
+/// `initialized`. Already-initialized sessions pass through
+/// untouched (the reuse heart of the persistent registry). Third
+/// return is the named error message when the bool is false.
+priv fn lsp.init_session(move s: lsp.Session, display_path: str) -> (bool, lsp.Session, str) needs { std.sys.Clock } {
+    if s.initialized {
+        return (true, move s, "".clone())
+    }
+    let init_params: str = lsp.init_params(s.root.clone())
+    let (id_init, ok_init, s1): (u64, bool, lsp.Session) = lsp.send_request(move s, "initialize".clone(), init_params.clone())
+    if !ok_init {
+        return (false, s1, "Error: lsp: failed to write initialize request to language server for ${display_path}")
+    }
+    let (init_msg, s2, init_reason): (Option<lsp.Msg>, lsp.Session, str) = lsp.await_response(move s1, id_init, lsp.INIT_TIMEOUT_MS)
+    match init_msg.clone() {
+        .None => return (false, s2, "Error: lsp: initialize failed for ${display_path}: no response (${init_reason})"),
+        .Some(m) => {
+            if m.kind == "rpc_error" {
+                let detail: str = if m.error_message.len() > 0u64 { m.error_message.clone() } else { "language server returned an error".clone() }
+                return (false, s2, "Error: lsp: initialize failed for ${display_path}: ${detail}")
+            }
+        },
+    }
+    let (ok_inited, s3): (bool, lsp.Session) = lsp.send_notification(move s2, "initialized".clone(), "{}".clone())
+    if !ok_inited {
+        return (false, s3, "Error: lsp: failed to write initialized notification for ${display_path}")
+    }
+    s3.initialized = true
+    (true, s3, "".clone())
+}
+
+/// Brings `uri` open on the session at its current text: didOpen
+/// (version 1) the first time, a full-sync didChange (version++)
+/// when the text hash differs from what was last sent, and nothing
+/// when the content is unchanged. Third return names the method
+/// sent ("" when nothing was sent or the write failed after it).
+priv fn lsp.ensure_doc_open(move s: lsp.Session, uri: str, language_id: str, text: str) -> (bool, lsp.Session, str) {
+    let hash: str = lsp.text_hash(text.clone())
+    let found_version: u64 = 0u64
+    let found_hash: str = ""
+    let found: bool = false
+    for i in 0u64..s.open_docs.len() {
+        if s.open_docs[i].uri.clone() == uri.clone() {
+            found = true
+            found_version = s.open_docs[i].version
+            found_hash = s.open_docs[i].text_hash.clone()
+        }
+    }
+    if found && found_hash.clone() == hash.clone() {
+        return (true, move s, "".clone())
+    }
+    if found {
+        let new_version: u64 = found_version + 1u64
+        let params: str = lsp.didchange_params(uri.clone(), new_version, text.clone())
+        let (ok, s2): (bool, lsp.Session) = lsp.send_notification(move s, "textDocument/didChange".clone(), params.clone())
+        if !ok {
+            return (false, s2, "textDocument/didChange".clone())
+        }
+        let docs: Vec<lsp.OpenDoc> = Vec.new()
+        for d in s2.open_docs.clone() {
+            if d.uri.clone() != uri.clone() {
+                docs.push(d.clone())
+            }
+        }
+        docs.push(lsp.OpenDoc { uri: uri.clone(), version: new_version, text_hash: hash.clone() })
+        s2.open_docs = docs
+        return (true, s2, "textDocument/didChange".clone())
+    }
+    let params: str = lsp.didopen_params(uri.clone(), language_id.clone(), text.clone())
+    let (ok, s2): (bool, lsp.Session) = lsp.send_notification(move s, "textDocument/didOpen".clone(), params.clone())
+    if !ok {
+        return (false, s2, "textDocument/didOpen".clone())
+    }
+    s2.open_docs.push(lsp.OpenDoc { uri: uri.clone(), version: 1u64, text_hash: hash.clone() })
+    (true, s2, "textDocument/didOpen".clone())
+}
+
+/// One persistent exchange on a registry session: initialize when
+/// needed, open/sync the one document, then the op (diagnostics
+/// via the same collect loop, hover/definition direct
+/// request/response; server-to-client requests answered -32601
+/// along the way, as in the stateless design). Always returns the
+/// session so the caller can thread it back into the registry.
+priv fn lsp.exchange_persistent(
     move s: lsp.Session,
     op: str,
-    root_canon: str,
     display_path: str,
     uri: str,
     language_id: str,
@@ -1130,101 +1294,177 @@ priv fn lsp.exchange(
     line1: u64,
     character0: u64,
 ) -> (tools.Outcome, lsp.Session) needs { std.sys.Clock } {
-    let init_params: str = lsp.init_params(root_canon.clone())
-    let (id_init, ok_init, s1): (u64, bool, lsp.Session) = lsp.send_request(move s, "initialize".clone(), init_params.clone())
-    if !ok_init {
-        return (lsp.err_outcome("Error: lsp: failed to write initialize request to language server for ${display_path}"), s1)
+    let (init_ok, s1, init_err): (bool, lsp.Session, str) = lsp.init_session(move s, display_path.clone())
+    if !init_ok {
+        return (lsp.err_outcome(init_err.clone()), s1)
     }
-    let _ = id_init
-    let (init_msg, s2, init_reason): (Option<lsp.Msg>, lsp.Session, str) = lsp.await_response(move s1, 1u64, lsp.INIT_TIMEOUT_MS)
-    match init_msg.clone() {
-        .None => return (lsp.err_outcome("Error: lsp: initialize failed for ${display_path}: no response (${init_reason})"), s2),
-        .Some(m) => {
-            if m.kind == "rpc_error" {
-                let detail: str = if m.error_message.len() > 0u64 { m.error_message.clone() } else { "language server returned an error".clone() }
-                return (lsp.err_outcome("Error: lsp: initialize failed for ${display_path}: ${detail}"), s2)
-            }
-        },
-    }
-    let (ok_inited, s3): (bool, lsp.Session) = lsp.send_notification(move s2, "initialized".clone(), "{}".clone())
-    if !ok_inited {
-        return (lsp.err_outcome("Error: lsp: failed to write initialized notification for ${display_path}"), s3)
-    }
-    let didopen: str = lsp.didopen_params(uri.clone(), language_id.clone(), text.clone())
-    let (ok_open, s4): (bool, lsp.Session) = lsp.send_notification(move s3, "textDocument/didOpen".clone(), didopen.clone())
-    if !ok_open {
-        return (lsp.err_outcome("Error: lsp: failed to write textDocument/didOpen for ${display_path}"), s4)
+    let (open_ok, s2, sent): (bool, lsp.Session, str) = lsp.ensure_doc_open(move s1, uri.clone(), language_id.clone(), text.clone())
+    if !open_ok {
+        return (lsp.err_outcome("Error: lsp: failed to write ${sent} for ${display_path}"), s2)
     }
     if op == "diagnostics" {
-        return lsp.collect_diagnostics(move s4, uri.clone(), display_path.clone())
+        return lsp.collect_diagnostics(move s2, uri.clone(), display_path.clone())
     }
     let method: str = if op == "hover" { "textDocument/hover".clone() } else { "textDocument/definition".clone() }
     let line0: u64 = if line1 == 0u64 { 0u64 } else { line1 - 1u64 }
     let params: str = lsp.position_params(uri.clone(), line0, character0)
-    let (id_req, ok_req, s5): (u64, bool, lsp.Session) = lsp.send_request(move s4, method.clone(), params.clone())
+    let (id_req, ok_req, s3): (u64, bool, lsp.Session) = lsp.send_request(move s2, method.clone(), params.clone())
     if !ok_req {
-        return (lsp.err_outcome("Error: lsp: failed to write ${method} request for ${display_path}"), s5)
+        return (lsp.err_outcome("Error: lsp: failed to write ${method} request for ${display_path}"), s3)
     }
-    let (resp, s6, reason): (Option<lsp.Msg>, lsp.Session, str) = lsp.await_response(move s5, id_req, lsp.REQUEST_TIMEOUT_MS)
+    let (resp, s4, reason): (Option<lsp.Msg>, lsp.Session, str) = lsp.await_response(move s3, id_req, lsp.REQUEST_TIMEOUT_MS)
     match resp.clone() {
-        .None => (lsp.err_outcome("Error: lsp: ${method} failed for ${display_path}:${line1}:${character0}: no response (${reason})"), s6),
+        .None => (lsp.err_outcome("Error: lsp: ${method} failed for ${display_path}:${line1}:${character0}: no response (${reason})"), s4),
         .Some(m) => {
             if m.kind == "rpc_error" {
                 let detail: str = if m.error_message.len() > 0u64 { m.error_message.clone() } else { "language server returned an error".clone() }
-                (lsp.err_outcome("Error: lsp: ${method} failed for ${display_path}:${line1}:${character0}: ${detail}"), s6)
+                (lsp.err_outcome("Error: lsp: ${method} failed for ${display_path}:${line1}:${character0}: ${detail}"), s4)
             } else if op == "hover" {
                 let hover_text: str = lsp.render_hover(m.body.clone())
                 if hover_text.len() == 0u64 {
-                    (tools.Outcome { text: "No hover information at ${display_path}:${line1}:${character0}", is_error: false }, s6)
+                    (tools.Outcome { text: "No hover information at ${display_path}:${line1}:${character0}", is_error: false }, s4)
                 } else {
-                    (tools.Outcome { text: hover_text.clone(), is_error: false }, s6)
+                    (tools.Outcome { text: hover_text.clone(), is_error: false }, s4)
                 }
             } else {
                 let defs: str = lsp.render_definition(m.body.clone())
                 if defs.len() == 0u64 {
-                    (tools.Outcome { text: "No definition found at ${display_path}:${line1}:${character0}", is_error: false }, s6)
+                    (tools.Outcome { text: "No definition found at ${display_path}:${line1}:${character0}", is_error: false }, s4)
                 } else {
-                    (tools.Outcome { text: defs.clone(), is_error: false }, s6)
+                    (tools.Outcome { text: defs.clone(), is_error: false }, s4)
                 }
             }
         },
     }
 }
 
+// --- registry plumbing (the terminal take_at/put_back pattern) ----------
+
+/// Index of the session for (argv_key, canonical root), or None.
+/// Index reads borrow elements in place (no clone).
+priv fn lsp.find_session(reg: Vec<lsp.Session>, argv_key: str, root: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < reg.len() {
+        if reg[i].argv_key.clone() == argv_key.clone() && reg[i].root.clone() == root.clone() {
+            return Option.Some { value: i }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Identity-carrying dead placeholder with no child (registry slot
+/// filler while a session is taken out, or the resting state after
+/// a failed respawn). `shutdown_kill` on it is a no-op.
+priv fn lsp.dead_placeholder(argv_key: str, root: str) -> lsp.Session {
+    lsp.Session { child: Option.None, buf: "".clone(), next_id: 1u64, argv_key: argv_key.clone(), root: root.clone(), initialized: false, open_docs: Vec.new(), dead: true }
+}
+
+/// Extracts the session at `idx` (caller validated the index),
+/// leaving a dead placeholder in the slot, and returns the taken
+/// session. The registry place stays with the caller.
+priv fn lsp.take_at(mut reg: Vec<lsp.Session>, idx: u64) -> lsp.Session {
+    let placeholder: lsp.Session = lsp.dead_placeholder(reg[idx].argv_key.clone(), reg[idx].root.clone())
+    std.mem.replace(mut reg[idx], move placeholder)
+}
+
+/// Puts `s` back at `idx` (the extract placeholder sits there) and
+/// consumes the placeholder. The registry place stays with the
+/// caller (mutated in place).
+priv fn lsp.put_back(mut reg: Vec<lsp.Session>, idx: u64, move s: lsp.Session) needs { std.sys.Process, std.sys.Clock } {
+    let placeholder: lsp.Session = std.mem.replace(mut reg[idx], move s)
+    lsp.shutdown_kill(move placeholder)
+}
+
 /// Shared core behind every entry point. `override_argv` None selects
 /// env/default resolution; Some uses the argv verbatim (test seam and
-/// explicit-argv callers). Every post-spawn path ends in
-/// shutdown_kill exactly once.
-priv fn lsp.run_core(op: str, requested: str, line1: u64, character0: u64, root: str, override_argv: Option<Vec<str>>) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+/// explicit-argv callers). The registry is threaded in and out: the
+/// (argv_key, canonical root) session is reused when alive, a dead
+/// one is shut down and respawned, and a session that dies mid-run
+/// is restarted once with the request retried once (a second
+/// failure surfaces as that attempt's named error outcome).
+priv fn lsp.run_persistent_core(move reg: Vec<lsp.Session>, op: str, requested: str, line1: u64, character0: u64, root: str, override_argv: Option<Vec<str>>) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if op != "diagnostics" && op != "hover" && op != "definition" {
+        return (lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, or definition)"), reg)
+    }
     if root.trim().len() == 0u64 {
-        return lsp.err_outcome("Error: workspace root is required")
+        return (lsp.err_outcome("Error: workspace root is required"), reg)
     }
     if requested.trim().len() == 0u64 {
-        return lsp.err_outcome("Error: lsp: `path` is required")
+        return (lsp.err_outcome("Error: lsp: `path` is required"), reg)
     }
     let (lang, language_id): (str, str) = match lsp.language_for_path(requested.clone()) {
-        .Err(message) => return lsp.err_outcome(message),
+        .Err(message) => return (lsp.err_outcome(message), reg),
         .Ok(v) => v,
     }
     let argv: Vec<str> = match lsp.resolve_with_override(override_argv.clone(), lang.clone()) {
-        .Err(message) => return lsp.err_outcome(message),
+        .Err(message) => return (lsp.err_outcome(message), reg),
         .Ok(v) => v,
     }
     let (canon, text): (str, str) = match lsp.read_confined(root.clone(), requested.clone()) {
-        .Err(message) => return lsp.err_outcome(message),
+        .Err(message) => return (lsp.err_outcome(message), reg),
         .Ok(v) => v,
     }
     let root_canon: str = match try std.sys.Fs.resolve(root.clone()) {
         .Ok(p) => p,
         .Err(_) => root.clone(),
     }
-    let session: lsp.Session = match lsp.spawn_session(argv.clone(), root_canon.clone()) {
-        .Err(message) => return lsp.err_outcome(message),
-        .Ok(s) => s,
-    }
+    let argv_key: str = lsp.argv_key_of(argv.clone())
     let uri: str = lsp.file_uri(canon.clone())
-    let (outcome, s2): (tools.Outcome, lsp.Session) = lsp.exchange(move session, op.clone(), root_canon.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0)
-    lsp.shutdown_kill(move s2)
+    let found: Option<u64> = lsp.find_session(reg, argv_key.clone(), root_canon.clone())
+    let has_slot: bool = false
+    let slot: u64 = 0u64
+    let session: lsp.Session = match found.clone() {
+        .Some(idx) => {
+            has_slot = true
+            slot = idx
+            let taken: lsp.Session = lsp.take_at(mut reg, idx)
+            if taken.dead {
+                // Dead at lookup: reap it and respawn fresh (this
+                // counts as the one restart for this call).
+                lsp.shutdown_kill(move taken)
+                match lsp.spawn_session(argv.clone(), root_canon.clone()) {
+                    .Err(message) => return (lsp.err_outcome(message), reg),
+                    .Ok(fresh) => fresh,
+                }
+            } else {
+                taken
+            }
+        },
+        .None => match lsp.spawn_session(argv.clone(), root_canon.clone()) {
+            .Err(message) => return (lsp.err_outcome(message), reg),
+            .Ok(fresh) => fresh,
+        },
+    }
+    let (outcome, s2): (tools.Outcome, lsp.Session) = lsp.exchange_persistent(move session, op.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0)
+    let want_retry: bool = outcome.is_error && s2.dead
+    let (final_outcome, final_session): (tools.Outcome, lsp.Session) = if want_retry {
+        // Died mid-run: shut the corpse down, respawn once, retry
+        // the whole request once on the fresh session (which
+        // re-initializes and re-opens the document). A second
+        // failure is returned as-is; no further retry.
+        lsp.shutdown_kill(move s2)
+        match lsp.spawn_session(argv.clone(), root_canon.clone()) {
+            .Err(message) => (lsp.err_outcome(message), lsp.dead_placeholder(argv_key.clone(), root_canon.clone())),
+            .Ok(fresh) => lsp.exchange_persistent(move fresh, op.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0),
+        }
+    } else {
+        (outcome, s2)
+    }
+    if has_slot {
+        lsp.put_back(mut reg, slot, move final_session)
+    } else {
+        reg.push(move final_session)
+    }
+    (final_outcome, reg)
+}
+
+/// Stateless core kept for the historic entry points: a fresh
+/// registry per call, closed right after the exchange, so each
+/// call still gets exactly one spawn-initialize-shutdown cycle.
+priv fn lsp.run_core(op: str, requested: str, line1: u64, character0: u64, root: str, override_argv: Option<Vec<str>>) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let (outcome, reg): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_core(Vec.new(), op.clone(), requested.clone(), line1, character0, root.clone(), override_argv.clone())
+    lsp.close_all(move reg)
     outcome
 }
 
@@ -1368,6 +1608,57 @@ priv fn lsp.run_with_argv(argv: Vec<str>, op: str, args_json: str, root: str) ->
     }
 }
 
+// --- persistent dispatch entries ----------------------------------------
+// The registry is threaded in and out exactly like the terminal
+// registry in dispatch: `lsp_*` calls consume/replace the matching
+// session, every other outcome (parse errors included) returns the
+// registry untouched. The caller owns closing it once
+// (`lsp.close_all` at turn end).
+
+/// Persistent `lsp_diagnostics` (env/default server resolution):
+/// reuses the (argv, root) session when alive, respawns a dead one.
+pub fn lsp.run_diagnostics_arguments_persistent(move reg: Vec<lsp.Session>, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_diagnostics_arguments(args_json.clone()) {
+        .Err(message) => (lsp.err_outcome(message), reg),
+        .Ok(args) => lsp.run_persistent_core(move reg, "diagnostics".clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.None),
+    }
+}
+
+/// Persistent `lsp_hover` (env/default resolution).
+pub fn lsp.run_hover_arguments_persistent(move reg: Vec<lsp.Session>, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_position_arguments(args_json.clone(), "lsp_hover".clone()) {
+        .Err(message) => (lsp.err_outcome(message), reg),
+        .Ok(args) => lsp.run_persistent_core(move reg, "hover".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+    }
+}
+
+/// Persistent `lsp_definition` (env/default resolution).
+pub fn lsp.run_definition_arguments_persistent(move reg: Vec<lsp.Session>, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_position_arguments(args_json.clone(), "lsp_definition".clone()) {
+        .Err(message) => (lsp.err_outcome(message), reg),
+        .Ok(args) => lsp.run_persistent_core(move reg, "definition".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+    }
+}
+
+/// Explicit-argv persistent entry (test seam, mirroring
+/// `run_with_argv`): `argv` verbatim, registry threaded through.
+priv fn lsp.run_persistent_with_argv(move reg: Vec<lsp.Session>, argv: Vec<str>, op: str, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if op != "diagnostics" && op != "hover" && op != "definition" {
+        return (lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, or definition)"), reg)
+    }
+    if op == "diagnostics" {
+        match lsp.parse_diagnostics_arguments(args_json.clone()) {
+            .Err(message) => (lsp.err_outcome(message), reg),
+            .Ok(args) => lsp.run_persistent_core(move reg, op.clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.Some { value: argv.clone() }),
+        }
+    } else {
+        match lsp.parse_position_arguments(args_json.clone(), op.clone()) {
+            .Err(message) => (lsp.err_outcome(message), reg),
+            .Ok(args) => lsp.run_persistent_core(move reg, op.clone(), args.path.clone(), args.line, args.character, root.clone(), Option.Some { value: argv.clone() }),
+        }
+    }
+}
+
 // --- specs --------------------------------------------------------------
 
 /// Model-visible spec for `lsp_diagnostics`. NOT registered in
@@ -1375,7 +1666,7 @@ priv fn lsp.run_with_argv(argv: Vec<str>, op: str, args_json: str, root: str) ->
 pub fn lsp.diagnostics_spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "lsp_diagnostics",
-        description: "Ask the language server for diagnostics (compiler errors and warnings) for one file in the workspace. The server is spawned fresh for this call (per-language default binary, or DSH_BLOOD_LSP_ARGV_JSON argv). Returns path:line:col: severity: message lines, or a named error (unsupported extension, missing server binary, timeout).",
+        description: "Ask the language server for diagnostics (compiler errors and warnings) for one file in the workspace. The server is kept alive for the turn and reused across calls (per-language default binary, or DSH_BLOOD_LSP_ARGV_JSON argv). Returns path:line:col: severity: message lines, or a named error (unsupported extension, missing server binary, timeout).",
         parameters: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
     }
 }
@@ -1384,7 +1675,7 @@ pub fn lsp.diagnostics_spec() -> wire.ToolSpec {
 pub fn lsp.hover_spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "lsp_hover",
-        description: "Ask the language server for hover information at a 1-based line and 0-based character in one workspace file. The server is spawned fresh for this call. Returns the hover text, or a named error.",
+        description: "Ask the language server for hover information at a 1-based line and 0-based character in one workspace file. The server session is reused across calls within the turn. Returns the hover text, or a named error.",
         parameters: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"character\":{\"type\":\"integer\"}},\"required\":[\"path\",\"line\",\"character\"],\"additionalProperties\":false}",
     }
 }
@@ -1393,7 +1684,7 @@ pub fn lsp.hover_spec() -> wire.ToolSpec {
 pub fn lsp.definition_spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "lsp_definition",
-        description: "Ask the language server for the definition location(s) of the symbol at a 1-based line and 0-based character in one workspace file. The server is spawned fresh for this call. Returns one path:line:col per line, or a named error.",
+        description: "Ask the language server for the definition location(s) of the symbol at a 1-based line and 0-based character in one workspace file. The server session is reused across calls within the turn. Returns one path:line:col per line, or a named error.",
         parameters: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"character\":{\"type\":\"integer\"}},\"required\":[\"path\",\"line\",\"character\"],\"additionalProperties\":false}",
     }
 }
@@ -1678,11 +1969,22 @@ test "lsp argument errors and missing server name the field or binary" {
 }
 
 /// Fake language server script (python3): Content-Length framing,
-/// initialize/didOpen/hover/definition/shutdown/exit. Built line by
-/// line so the Blood literal stays readable.
+/// initialize/didOpen/didChange/hover/definition/shutdown/exit.
+/// Built line by line so the Blood literal stays readable.
+/// Optional argv: [counter_path, log_path] (after the `-c` script).
+/// Every initialize appends one "init" line to the counter file and
+/// every received method is appended to the log file, so persistent
+/// tests can count handshakes and inspect didOpen/didChange traffic.
+/// With env FAKE_LSP_DIE_AFTER_FIRST=1 the first instance in the
+/// process publishes diagnostics for its first didOpen and then
+/// exits (the dead-server respawn test); later instances run normal.
 priv fn lsp.fake_server_script() -> str {
     let s: str = ""
-    s.push("import sys, json\n")
+    s.push("import sys, json, os\n")
+    s.push("counter = sys.argv[1] if len(sys.argv) > 1 else ''\n")
+    s.push("logp = sys.argv[2] if len(sys.argv) > 2 else ''\n")
+    s.push("die_first = os.environ.get('FAKE_LSP_DIE_AFTER_FIRST') == '1'\n")
+    s.push("die_now = False\n")
     s.push("def rd():\n")
     s.push("    h = {}\n")
     s.push("    while True:\n")
@@ -1707,11 +2009,28 @@ priv fn lsp.fake_server_script() -> str {
     s.push("        break\n")
     s.push("    meth = m.get('method')\n")
     s.push("    mid = m.get('id')\n")
+    s.push("    if logp and meth:\n")
+    s.push("        open(logp, 'a').write(meth + '\\n')\n")
     s.push("    if meth == 'initialize':\n")
+    s.push("        prior = 0\n")
+    s.push("        if counter:\n")
+    s.push("            try:\n")
+    s.push("                prior = len(open(counter).read().splitlines())\n")
+    s.push("            except OSError:\n")
+    s.push("                prior = 0\n")
+    s.push("            open(counter, 'a').write('init\\n')\n")
+    s.push("        die_now = die_first and prior == 0\n")
     s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': {'capabilities': {'hoverProvider': True, 'definitionProvider': True}}})\n")
     s.push("    elif meth == 'textDocument/didOpen':\n")
     s.push("        uri = m['params']['textDocument']['uri']\n")
     s.push("        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri, 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'severity': 1, 'message': 'fake diagnostic error', 'source': 'fake'}]}})\n")
+    s.push("        if die_now:\n")
+    s.push("            break\n")
+    s.push("    elif meth == 'textDocument/didChange':\n")
+    s.push("        uri = m['params']['textDocument']['uri']\n")
+    s.push("        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri, 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'severity': 1, 'message': 'fake diagnostic error', 'source': 'fake'}]}})\n")
+    s.push("        if die_now:\n")
+    s.push("            break\n")
     s.push("    elif meth == 'textDocument/hover':\n")
     s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': {'contents': {'kind': 'markdown', 'value': 'fake hover'}}})\n")
     s.push("    elif meth == 'textDocument/definition':\n")
@@ -1774,6 +2093,134 @@ test "lsp tools talk to a fake python server over framing" {
             let diag2: tools.Outcome = lsp.run_diagnostics_arguments("{\"path\":\"fake.ts\"}".clone(), root.clone())
             assert !diag2.is_error
             assert diag2.text.contains("fake diagnostic error")
+        }
+    }
+}
+
+/// read_text as Option (both named failures collapse to None):
+/// tests use this while a linear registry is live, where a `?`
+/// early exit would strand the unconsumed sessions.
+priv fn lsp.read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read_opt: Option<str> = try {
+        Option.Some { value: std.sys.Fs.read_text(path.clone())? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    read_opt
+}
+
+/// write_text as a bool (false on either named failure), for the
+/// same live-registry test steps as `read_text_opt`.
+priv fn lsp.write_text_ok(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.write_text(path.clone(), text.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+test "lsp persistent registry reuses one initialize and syncs didChange" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-lsp-persist")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "fake.ts"), "const x = 1\n")?
+        let py: str = match std.sys.which("python3", std.sys.WhichMode.AllowScripts) {
+            .Some(p) => p,
+            .None => "python3".clone(),
+        }
+        let counter: str = std.path.join(td.path(), "init-count.txt")
+        let method_log: str = std.path.join(td.path(), "methods.log")
+        let argv: Vec<str> = Vec.new()
+        argv.push(py.clone())
+        argv.push("-c".clone())
+        argv.push(lsp.fake_server_script())
+        argv.push(counter.clone())
+        argv.push(method_log.clone())
+        // First diagnostics call spawns and initializes the server.
+        let (o1, reg1): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_with_argv(Vec.new(), argv.clone(), "diagnostics".clone(), "{\"path\":\"fake.ts\"}".clone(), root.clone())
+        assert !o1.is_error
+        assert o1.text.contains("fake diagnostic error")
+        // Modify the file on disk, then call again on the same
+        // registry: the server must be reused (still one initialize)
+        // and the change must arrive as a full-sync didChange.
+        assert lsp.write_text_ok(std.path.join(root.clone(), "fake.ts"), "const x = 2\n".clone())
+        let (o2, reg2): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_with_argv(move reg1, argv.clone(), "diagnostics".clone(), "{\"path\":\"fake.ts\"}".clone(), root.clone())
+        assert !o2.is_error
+        assert o2.text.contains("fake diagnostic error")
+        // A hover on the unchanged, already-open document reuses
+        // the same session too (no re-initialize, no re-open).
+        let (o3, reg3): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_with_argv(move reg2, argv.clone(), "hover".clone(), "{\"path\":\"fake.ts\",\"line\":1,\"character\":0}".clone(), root.clone())
+        assert !o3.is_error
+        assert o3.text.contains("fake hover")
+        // Exactly one initialize across all three calls.
+        let counts: str = match lsp.read_text_opt(counter.clone()) {
+            .Some(v) => v.clone(),
+            .None => "".clone(),
+        }
+        assert counts == "init\n"
+        // didOpen exactly once, and the changed second call sent
+        // a didChange.
+        let logged: str = match lsp.read_text_opt(method_log.clone()) {
+            .Some(v) => v.clone(),
+            .None => "".clone(),
+        }
+        assert logged.contains("textDocument/didChange")
+        let opens: u64 = 0u64
+        for line in logged.split("\n".clone()) {
+            if line.clone() == "textDocument/didOpen" {
+                opens = opens + 1u64
+            }
+        }
+        assert opens == 1u64
+        lsp.close_all(move reg3)
+    }
+}
+
+test "lsp persistent registry respawns a server that died after its first request" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-lsp-respawn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "fake.ts"), "const x = 1\n")?
+        let py: str = match std.sys.which("python3", std.sys.WhichMode.AllowScripts) {
+            .Some(p) => p,
+            .None => "python3".clone(),
+        }
+        let counter: str = std.path.join(td.path(), "init-count.txt")
+        let argv: Vec<str> = Vec.new()
+        argv.push(py.clone())
+        argv.push("-c".clone())
+        argv.push(lsp.fake_server_script())
+        argv.push(counter.clone())
+        argv.push(std.path.join(td.path(), "methods.log"))
+        // FAKE_LSP_DIE_AFTER_FIRST rides the scrubbed child env:
+        // the first server publishes its diagnostics and exits;
+        // the respawned instance (second initialize ever) is normal.
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("FAKE_LSP_DIE_AFTER_FIRST", "1"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let (o1, reg1): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_with_argv(Vec.new(), argv.clone(), "diagnostics".clone(), "{\"path\":\"fake.ts\"}".clone(), root.clone())
+            assert !o1.is_error
+            assert o1.text.contains("fake diagnostic error")
+            // Second call finds the dead session, respawns once,
+            // re-initializes and succeeds.
+            let (o2, reg2): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_with_argv(move reg1, argv.clone(), "diagnostics".clone(), "{\"path\":\"fake.ts\"}".clone(), root.clone())
+            assert !o2.is_error
+            assert o2.text.contains("fake diagnostic error")
+            let counts: str = match lsp.read_text_opt(counter.clone()) {
+                .Some(v) => v.clone(),
+                .None => "".clone(),
+            }
+            assert counts == "init\ninit\n"
+            lsp.close_all(move reg2)
         }
     }
 }

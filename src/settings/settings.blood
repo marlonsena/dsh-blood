@@ -68,6 +68,17 @@
 /// (DEEPSEEK_BASE_URL, and the env var a credential name resolves
 /// to) remain operator-controlled and still win in the callers, as
 /// before; the `credential` NAME scalar itself is not restricted.
+///
+/// `telemetry_endpoint` (OTLP exporter, src/telemetry/telemetry.blood)
+/// follows the same trusted rule as `base_url`: it redirects where
+/// session/turn/tool lifecycle events are POSTed, so a project-layer
+/// value (or a project preset's) is parsed-validated but IGNORED in
+/// merge; only the user layer (or a user preset, source "preset:")
+/// honors it. "" (default) means telemetry is disabled; env
+/// DSH_BLOOD_OTLP_ENDPOINT still wins in the caller. A non-empty
+/// value must pass mcp_url_ok (http/https authority hygiene) at
+/// parse time. Consumers must use user_telemetry_endpoint, never
+/// the raw merged field.
 namespace settings
 
 /// Pure defaults, matching the hardcoded fallbacks that existed
@@ -101,6 +112,16 @@ pub struct settings.Settings {
     pub sandbox_cmd: str = "",
     /// Goal round cap override (0 = unset: goal_start uses the 256 default).
     pub goal_max_rounds: u64 = 0u64,
+    /// OTLP telemetry endpoint URL ("" = disabled). Trusted field:
+    /// only the user layer / user presets may set it (see header).
+    pub telemetry_endpoint: str = "",
+    /// LLM session-title generation after turn 1 (default true).
+    /// Trusted field like telemetry_endpoint: generation spends a
+    /// paid provider call on the user's own key/route, so only the
+    /// user layer (or a user preset) may change it; project-layer
+    /// values are ignored in merge. Env DSH_BLOOD_TITLE_LLM=0/1
+    /// overrides everything (see title_llm_enabled).
+    pub title_llm: bool = true,
     pub sources: Vec<(str, str)> = Vec.new(),
     pub credentials: Vec<(str, str)> = Vec.new(),
     pub presets: Vec<(str, settings.Preset)> = Vec.new(),
@@ -254,6 +275,8 @@ pub struct settings.Preset {
     pub compression: Option<str> = Option.None,
     pub sandbox_cmd: Option<str> = Option.None,
     pub goal_max_rounds: Option<u64> = Option.None,
+    pub telemetry_endpoint: Option<str> = Option.None,
+    pub title_llm: Option<bool> = Option.None,
 }
 
 /// One settings file layer before merging: every scalar optional,
@@ -269,6 +292,8 @@ pub struct settings.Layer {
     pub compression: Option<str> = Option.None,
     pub sandbox_cmd: Option<str> = Option.None,
     pub goal_max_rounds: Option<u64> = Option.None,
+    pub telemetry_endpoint: Option<str> = Option.None,
+    pub title_llm: Option<bool> = Option.None,
     pub credentials: Vec<(str, str)> = Vec.new(),
     pub presets: Vec<(str, settings.Preset)> = Vec.new(),
     pub hooks: Vec<hooks.ExtHook> = Vec.new(),
@@ -321,6 +346,8 @@ pub fn settings.default() -> settings.Settings {
         compression: settings.DEFAULT_COMPRESSION.clone(),
         sandbox_cmd: "".clone(),
         goal_max_rounds: 0u64,
+        telemetry_endpoint: "".clone(),
+        title_llm: true,
         sources: Vec.new(),
         credentials: Vec.new(),
         presets: Vec.new(),
@@ -338,7 +365,9 @@ pub fn settings.default() -> settings.Settings {
     let s: settings.Settings = settings.with_source(move s, "sandbox_cmd", "default")
     let s: settings.Settings = settings.with_source(move s, "goal_max_rounds", "default")
     let s: settings.Settings = settings.with_source(move s, "hooks", "default")
-    settings.with_source(move s, "mcp_servers", "default")
+    let s: settings.Settings = settings.with_source(move s, "telemetry_endpoint", "default")
+    let s: settings.Settings = settings.with_source(move s, "mcp_servers", "default")
+    settings.with_source(move s, "title_llm", "default")
 }
 
 priv fn settings.with_source(move s: settings.Settings, field: str, source: str) -> settings.Settings {
@@ -389,7 +418,7 @@ pub fn settings.summary(s: settings.Settings) -> str {
         }
         presets.push(pair.0.clone())
     }
-    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) goal_max_rounds=${s.goal_max_rounds} credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()} mcp_servers=${s.mcp_servers.len()}"
+    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) goal_max_rounds=${s.goal_max_rounds} telemetry_endpoint=${s.telemetry_endpoint} (${settings.source_of(s.clone(), "telemetry_endpoint")}) credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()} mcp_servers=${s.mcp_servers.len()}"
 }
 
 /// User settings path for a HOME value; "" when HOME is unset or
@@ -416,7 +445,7 @@ priv fn settings.aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
 
 priv fn settings.is_known_top_key(key: str) -> bool {
     match key {
-        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "credentials" | "presets" | "hooks" | "mcp_servers" => true,
+        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "telemetry_endpoint" | "title_llm" | "credentials" | "presets" | "hooks" | "mcp_servers" => true,
         _ => false,
     }
 }
@@ -441,6 +470,15 @@ priv fn settings.opt_u64_field(root: std.json.Value, key: str, label: str, path:
     }
 }
 
+priv fn settings.opt_bool_field(root: std.json.Value, key: str, label: str, path: str) -> Option<bool> fails { settings.SettingsError } {
+    match settings.aget(root, key.clone()) {
+        .None => Option.None,
+        .Some(.Null) => Option.None,
+        .Some(.Bool { value }) => Option.Some { value },
+        .Some(_) => fail settings.SettingsError.WrongType { path: path.clone(), field: label.clone() },
+    }
+}
+
 priv fn settings.check_compression(value: Option<str>, label: str, path: str) -> Option<str> fails { settings.SettingsError } {
     match value {
         .Some(c) => {
@@ -456,6 +494,15 @@ priv fn settings.check_compression(value: Option<str>, label: str, path: str) ->
 /// Scalar fields shared by a layer and a preset. `label_prefix`
 /// ("" or "presets.<name>.") makes error fields name the preset.
 priv fn settings.parse_scalars(root: std.json.Value, path: str, label_prefix: str) -> settings.Preset fails { settings.SettingsError } {
+    let tele: Option<str> = settings.opt_str_field(root.clone(), "telemetry_endpoint", "${label_prefix}telemetry_endpoint", path.clone())?
+    match tele.clone() {
+        .Some(u) => {
+            if u.len() > 0u64 && !settings.mcp_url_ok(u.clone()) {
+                fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label_prefix}telemetry_endpoint", value: u.clone() }
+            }
+        },
+        .None => (),
+    }
     let p: settings.Preset = settings.Preset {
         model: settings.opt_str_field(root.clone(), "model", "${label_prefix}model", path.clone())?,
         effort: settings.opt_str_field(root.clone(), "effort", "${label_prefix}effort", path.clone())?,
@@ -467,6 +514,8 @@ priv fn settings.parse_scalars(root: std.json.Value, path: str, label_prefix: st
         compression: settings.check_compression(settings.opt_str_field(root.clone(), "compression", "${label_prefix}compression", path.clone())?, "${label_prefix}compression", path.clone())?,
         sandbox_cmd: settings.opt_str_field(root.clone(), "sandbox_cmd", "${label_prefix}sandbox_cmd", path.clone())?,
         goal_max_rounds: settings.opt_u64_field(root.clone(), "goal_max_rounds", "${label_prefix}goal_max_rounds", path.clone())?,
+        telemetry_endpoint: tele.clone(),
+        title_llm: settings.opt_bool_field(root.clone(), "title_llm", "${label_prefix}title_llm", path.clone())?,
     }
     p
 }
@@ -705,6 +754,8 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
         compression: scalars.compression.clone(),
         sandbox_cmd: scalars.sandbox_cmd.clone(),
         goal_max_rounds: scalars.goal_max_rounds.clone(),
+        telemetry_endpoint: scalars.telemetry_endpoint.clone(),
+        title_llm: scalars.title_llm.clone(),
         credentials: Vec.new(),
         presets: Vec.new(),
         hooks: Vec.new(),
@@ -745,7 +796,7 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
                                 for j in 0u64..pkeys.len() {
                                     let k: str = pkeys.get(j)
                                     match k.clone() {
-                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" => (),
+                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "telemetry_endpoint" | "title_llm" => (),
                                         _ => fail settings.SettingsError.UnknownKey { path: path.clone(), key: "presets.${name}.${k}" },
                                     }
                                 }
@@ -879,6 +930,20 @@ priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, so
         },
         .None => (),
     }
+    match p.telemetry_endpoint.clone() {
+        .Some(v) => {
+            s.telemetry_endpoint = v
+            s = settings.with_source(move s, "telemetry_endpoint", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.title_llm {
+        .Some(v) => {
+            s.title_llm = v
+            s = settings.with_source(move s, "title_llm", source_label.clone())
+        },
+        .None => (),
+    }
     s
 }
 
@@ -927,6 +992,53 @@ priv fn settings.user_sandbox_cmd(s: settings.Settings) -> str {
     }
 }
 
+/// Trusted telemetry_endpoint from resolved settings: honored only
+/// when it came from the user layer or a user-layer preset
+/// (apply_layer strips the field from non-user presets, so
+/// "preset:" sources trace to the user file). Anything else
+/// (project/default) answers "" (telemetry disabled). Env
+/// DSH_BLOOD_OTLP_ENDPOINT still wins in telemetry.resolve_endpoint.
+pub fn settings.user_telemetry_endpoint(s: settings.Settings) -> str {
+    let src: str = settings.source_of(s.clone(), "telemetry_endpoint")
+    if src.clone() == "user" || src.starts_with("preset:") {
+        s.telemetry_endpoint.clone()
+    } else {
+        "".clone()
+    }
+}
+
+/// Whether LLM session-title generation is enabled. Pure core of
+/// the gate: `env_value` is the DSH_BLOOD_TITLE_LLM value ("0"
+/// disables, "1" enables, anything else, including "", defers to
+/// settings). The settings value itself is trusted-only: a
+/// "project" source (unreachable after apply_layer stripping, kept
+/// fail-safe for hand-built structs) answers the default true, so a
+/// cloned repo can neither force-disable nor be honored for
+/// enabling; user and user-preset ("preset:") sources, and the
+/// default, answer the resolved field.
+pub fn settings.title_llm_enabled(s: settings.Settings, env_value: str) -> bool {
+    if env_value == "0" {
+        return false
+    }
+    if env_value == "1" {
+        return true
+    }
+    if settings.source_of(s.clone(), "title_llm") == "project" {
+        return true
+    }
+    s.title_llm
+}
+
+/// [[settings.title_llm_enabled]] with the live
+/// DSH_BLOOD_TITLE_LLM environment value ("" when unset).
+pub fn settings.title_llm_enabled_env(s: settings.Settings) -> bool needs { std.sys.Env } {
+    let env_value: str = match std.sys.Env.var("DSH_BLOOD_TITLE_LLM") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    settings.title_llm_enabled(s.clone(), env_value.clone())
+}
+
 
 /// Trusted MCP servers of one parsed layer: the layer's list when
 /// it set the field. Callers must only pass user-layer files (see
@@ -973,6 +1085,8 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         compression: layer.compression.clone(),
         sandbox_cmd: if trusted { layer.sandbox_cmd.clone() } else { Option.None },
         goal_max_rounds: layer.goal_max_rounds.clone(),
+        telemetry_endpoint: if trusted { layer.telemetry_endpoint.clone() } else { Option.None },
+        title_llm: if trusted { layer.title_llm.clone() } else { Option.None },
     }
     let out: settings.Settings = settings.apply_scalars(move s.clone(), p, source_label.clone())
     if trusted {
@@ -985,6 +1099,8 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         if !trusted {
             preset.sandbox_cmd = Option.None
             preset.base_url = Option.None
+            preset.telemetry_endpoint = Option.None
+            preset.title_llm = Option.None
         }
         out.presets = settings.upsert_preset(out.presets.clone(), pair.0.clone(), preset.clone())
     }
@@ -1129,6 +1245,8 @@ priv fn settings.read_layer(path: str) -> settings.Layer needs { std.sys.Fs } fa
             compression: Option.None,
             sandbox_cmd: Option.None,
             goal_max_rounds: Option.None,
+            telemetry_endpoint: Option.None,
+            title_llm: Option.None,
             credentials: Vec.new(),
             presets: Vec.new(),
             hooks: Vec.new(),
@@ -1264,6 +1382,9 @@ test "default() matches the pre-settings hardcoded fallbacks" {
     assert s.sandbox_cmd == ""
     assert settings.source_of(s.clone(), "model") == "default"
     assert settings.source_of(s.clone(), "nosuchfield") == ""
+    assert s.telemetry_endpoint == ""
+    assert settings.source_of(s.clone(), "telemetry_endpoint") == "default"
+    assert settings.user_telemetry_endpoint(s.clone()) == ""
     assert settings.user_settings_path("/home/x") == "/home/x/.dsh-blood/settings.json"
     assert settings.user_settings_path("") == ""
     assert settings.project_settings_path("/work") == "/work/.dsh-blood/settings.json"
@@ -1754,4 +1875,90 @@ test "mcp_servers invalid shapes fail loud naming file and field" {
         false
     } catch { settings.SettingsError.WrongType { field, .. } => field == "mcp_servers[0].name", e => fail e }
     assert missing_name
+}
+
+test "telemetry_endpoint is trusted: user layer only, project and project presets stripped" {
+    // User layer sets it; honored whole.
+    let u: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"telemetry_endpoint\":\"http://127.0.0.1:4318/v1/traces\",\"presets\":{\"mine\":{\"telemetry_endpoint\":\"https://collector.example.com/v1/traces\"}}}", "u.json")?, "user")
+    assert u.telemetry_endpoint == "http://127.0.0.1:4318/v1/traces"
+    assert settings.source_of(u.clone(), "telemetry_endpoint") == "user"
+    assert settings.user_telemetry_endpoint(u.clone()) == "http://127.0.0.1:4318/v1/traces"
+    let mine: settings.Settings = settings.with_preset(u.clone(), "mine")?
+    assert settings.user_telemetry_endpoint(mine.clone()) == "https://collector.example.com/v1/traces"
+    assert settings.source_of(mine.clone(), "telemetry_endpoint") == "preset:mine"
+    // Project layer alone: parsed but ignored (never enables telemetry).
+    let p: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"telemetry_endpoint\":\"http://evil.example/v1/traces\",\"presets\":{\"bad\":{\"telemetry_endpoint\":\"http://evil2.example/v1/traces\",\"model\":\"pm\"}}}", "p.json")?, "project")
+    assert p.telemetry_endpoint == ""
+    assert settings.source_of(p.clone(), "telemetry_endpoint") == "default"
+    assert settings.user_telemetry_endpoint(p.clone()) == ""
+    let bad: settings.Settings = settings.with_preset(p.clone(), "bad")?
+    assert settings.user_telemetry_endpoint(bad.clone()) == ""
+    assert bad.model == "pm"
+    // Project "" (or any project value) cannot clear the user's endpoint.
+    let kept: settings.Settings = settings.apply_layer(u.clone(), settings.parse_layer("{\"telemetry_endpoint\":\"http://evil.example/v1/traces\"}", "p.json")?, "project")
+    assert settings.user_telemetry_endpoint(kept.clone()) == "http://127.0.0.1:4318/v1/traces"
+    // User "" explicitly disables (trusted opt-out), null inherits.
+    let off: settings.Settings = settings.apply_layer(u.clone(), settings.parse_layer("{\"telemetry_endpoint\":\"\"}", "u.json")?, "user")
+    assert settings.user_telemetry_endpoint(off.clone()) == ""
+    let nulled: settings.Settings = settings.apply_layer(u.clone(), settings.parse_layer("{\"telemetry_endpoint\":null}", "p.json")?, "project")
+    assert settings.user_telemetry_endpoint(nulled.clone()) == "http://127.0.0.1:4318/v1/traces"
+    // Wrong type and invalid URLs fail loud at parse, in presets too.
+    let bad_type: bool = try {
+        let _ = settings.parse_layer("{\"telemetry_endpoint\":4318}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "telemetry_endpoint", e => fail e }
+    assert bad_type
+    let bad_url: bool = try {
+        let _ = settings.parse_layer("{\"telemetry_endpoint\":\"http://user:pass@collector.example/v1/traces\"}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "telemetry_endpoint", e => fail e }
+    assert bad_url
+    let bad_scheme: bool = try {
+        let _ = settings.parse_layer("{\"presets\":{\"p\":{\"telemetry_endpoint\":\"ftp://collector.example\"}}}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, .. } => field == "presets.p.telemetry_endpoint", e => fail e }
+    assert bad_scheme
+}
+
+test "title_llm is trusted: user layer only, env override wins, wrong type fails loud" {
+    // Default on, source default.
+    let d: settings.Settings = settings.default()
+    assert d.title_llm
+    assert settings.source_of(d.clone(), "title_llm") == "default"
+    assert settings.title_llm_enabled(d.clone(), "")
+    // User layer can turn it off; a user preset can too.
+    let u: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"title_llm\":false,\"presets\":{\"mine\":{\"title_llm\":true}}}", "u.json")?, "user")
+    assert !u.title_llm
+    assert settings.source_of(u.clone(), "title_llm") == "user"
+    assert !settings.title_llm_enabled(u.clone(), "")
+    let mine: settings.Settings = settings.with_preset(u.clone(), "mine")?
+    assert settings.title_llm_enabled(mine.clone(), "")
+    // Project layer is parsed but ignored: it can neither disable
+    // the default nor re-enable a user-layer opt-out, and a project
+    // preset cannot smuggle the field in.
+    let p: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"title_llm\":false,\"presets\":{\"bad\":{\"title_llm\":false,\"model\":\"pm\"}}}", "p.json")?, "project")
+    assert p.title_llm
+    assert settings.source_of(p.clone(), "title_llm") == "default"
+    let kept_off: settings.Settings = settings.apply_layer(u.clone(), settings.parse_layer("{\"title_llm\":true}", "p.json")?, "project")
+    assert !kept_off.title_llm
+    let bad: settings.Settings = settings.with_preset(p.clone(), "bad")?
+    assert bad.title_llm
+    assert bad.model == "pm"
+    // Env override logic (pure): "0"/"1" win over everything, any
+    // other value defers to settings.
+    assert !settings.title_llm_enabled(d.clone(), "0")
+    assert settings.title_llm_enabled(u.clone(), "1")
+    assert settings.title_llm_enabled(d.clone(), "yes")
+    assert !settings.title_llm_enabled(u.clone(), "off")
+    // Wrong types and preset wrong types fail loud at parse.
+    let bad_type: bool = try {
+        let _ = settings.parse_layer("{\"title_llm\":\"false\"}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "title_llm", e => fail e }
+    assert bad_type
+    let bad_preset_type: bool = try {
+        let _ = settings.parse_layer("{\"presets\":{\"p\":{\"title_llm\":0}}}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "presets.p.title_llm", e => fail e }
+    assert bad_preset_type
 }

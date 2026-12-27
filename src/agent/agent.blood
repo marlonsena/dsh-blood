@@ -5,6 +5,10 @@ namespace agent
 
 pub const agent.MAX_TURNS: u64 = 25u64;
 
+/// Output-token cap for the turn-1 LLM session-title call (a title is
+/// at most 8 words; 64 tokens leaves room for a verbose reply).
+pub const agent.TITLE_MAX_TOKENS: u64 = 64u64;
+
 pub struct agent.ParsedArgs {
     pub file_path: str = "",
     pub content: str = "",
@@ -669,6 +673,20 @@ pub struct agent.ApprovalPolicy {
     /// `explore` subagents (and inherited by their children) so a
     /// read-only delegation cannot be escalated by policy cloning.
     pub read_only: bool = false,
+    /// Telemetry queue (v1, GAP-MOTOR 2.16): span events accumulated
+    /// during the current turn (session/turn/tool lifecycle only, no
+    /// content/args/paths; see src/telemetry/telemetry.blood), appended
+    /// at the run_once_impl loop sites and flushed ONCE at turn end by
+    /// flush_telemetry. Events inherited from a parent policy stay at
+    /// the head of the list (the flush base_len prefix) so a subagent
+    /// child never re-exports its parent's queue. Empty whenever
+    /// telemetry is disabled.
+    pub telemetry_events: Vec<telemetry.Event> = Vec.new(),
+    /// Resolved OTLP endpoint for this turn ("" = disabled), set at
+    /// turn start from env DSH_BLOOD_OTLP_ENDPOINT or the trusted
+    /// user-layer settings endpoint. Rides along on policy clones
+    /// (children re-resolve at their own turn start).
+    pub telemetry_endpoint: str = "",
 }
 
 /// One internal hook rule. Matching is data-only: a hook matches a
@@ -2381,19 +2399,28 @@ priv fn agent.run_cli_subagent(agent_type: str, root: str, prompt_text: str, pol
 /// turn (v1 per-turn connections). `dispatch_full` delegates
 /// with an empty registry, so `mcp_*` calls there answer the
 /// named "MCP not available in this entrypoint" error.
-pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, move mcp_clients: Vec<mcp_client.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+///
+/// LSP registry (persistent sessions): threaded in and out exactly
+/// like `pbash`/`terms`; `lsp_*` calls consume/replace the matching
+/// session via the persistent runners in lsp.blood (spawn +
+/// initialize once per (argv, root), didOpen once per uri, didChange
+/// on content change, one respawn+retry when the server died), and
+/// every other tool returns the registry untouched. The caller
+/// owns closing it once (`lsp.close_all`); `dispatch_full` delegates
+/// with an empty registry and closes whatever it created.
+pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, move pws: pwsh_persistent.Session, move mcp_clients: Vec<mcp_client.Session>, move lsps: Vec<lsp.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy_in.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
     if call.id.len() == 0u64 {
-        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "terminal_resize" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "goal_pause" || call.name == "goal_resume" || call.name == "goal_clear" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name == "session_search" || call.name == "session_export" || call.name.starts_with("mcp_")
     if !known {
-        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     match agent.validate_args(call.name.clone(), call.arguments.clone()) {
-        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash, terms, pws, mcp_clients),
+        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps),
         .Ok(_) => (),
     }
     // Plan-mode gate (phase 1): in plan mode only read-only and
@@ -2401,7 +2428,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     // approval consult (no round-trip spent on a denied-by-plan call).
     // todo/plan tools validate their own arguments in their runners.
     if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     // Read-only gate (phase 3): an explore subagent (read_only,
     // inherited by descendants) may not run mutating tools, even
@@ -2415,19 +2442,19 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     // bash-equivalent mutating here; job_poll/job_list/job_kill
     // only observe/stop jobs the session already started.
     if policy.read_only && (call.name.clone() == "write" || call.name.clone() == "edit" || call.name.clone() == "bash" || call.name.clone() == "bash_persistent" || call.name.clone() == "job_start" || call.name.clone() == "terminal_create" || call.name.clone() == "terminal_write" || call.name.clone() == "terminal_resize" || call.name.clone() == "schedule_add" || call.name.clone() == "schedule_remove" || call.name.clone() == "pwsh" || call.name.clone() == "pwsh_persistent" || call.name.clone().starts_with("mcp_")) {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed: this session is read-only (subagent type 'explore' cannot use mutating tools: write, edit, bash, bash_persistent, job_start, terminal_create, terminal_write, terminal_resize, schedule_add, schedule_remove, pwsh, pwsh_persistent, mcp_*)", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed: this session is read-only (subagent type 'explore' cannot use mutating tools: write, edit, bash, bash_persistent, job_start, terminal_create, terminal_write, terminal_resize, schedule_add, schedule_remove, pwsh, pwsh_persistent, mcp_*)", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     // Approval hook (phase 4): consulted after validation, before any
     // execution. A reject (or a cancel consumed earlier) becomes a tool
     // error result so the model continues without the side effect.
     if policy.cancelled {
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     let (decision, pol2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(policy.clone(), call.clone())
     policy = pol2.clone()
     if !decision.allowed {
         let reason: str = if decision.reason.len() > 0u64 { decision.reason.clone() } else { "rejected by policy" }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     // Hook seam (phase 0, GAP-MOTOR 2.3): internal before_tool hooks
     // are consulted AFTER approval and BEFORE execution. A matching
@@ -2437,7 +2464,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     let (hook_matched, hook): (bool, agent.Hook) = agent.matching_hook(policy.before_tool.clone(), call.name.clone())
     if hook_matched && hook.action.clone() == "deny" {
         let reason: str = if hook.message.len() > 0u64 { hook.message.clone() } else { "denied by hook".clone() }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     // External PreToolUse hooks (phase 5, GAP-MOTOR 2.3): external
     // command hooks from settings, consulted AFTER the internal
@@ -2452,10 +2479,10 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         match hooks.run_pre_hooks(policy.ext_hooks.clone(), call.name.clone(), call.arguments.clone(), root.clone()) {
             .Ok(dec) => {
                 if !dec.allowed {
-                    return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook '${dec.command}': ${dec.reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients)
+                    return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook '${dec.command}': ${dec.reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
                 }
             },
-            .Err(reason) => return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook: ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients),
+            .Err(reason) => return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by external hook: ${reason}", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps),
         }
     }
     // Guard repeat detection (phase 0, GAP-MOTOR 2.13): streak is how
@@ -2471,21 +2498,21 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     // leaves it untouched and returns it as-is. The branches are the
     // two arms of one if, so the linear session is consumed exactly
     // once on either path.
-    let (outcome, pbash_out, terms_out, pws_out, mcp_out): (tools.Outcome, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = if call.name.clone() == "bash_persistent" {
+    let (outcome, pbash_out, terms_out, pws_out, mcp_out, lsps_out): (tools.Outcome, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = if call.name.clone() == "bash_persistent" {
         if pbash.id.len() == 0u64 {
             // Never started (the Session {} default: dead, empty id):
             // start fresh at the workspace root. A started session
             // always carries an id (bash_persistent.start stamps one),
             // so id-empty cannot be a killed-by-timeout session.
             match bash_persistent.start(root.clone()) {
-                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws, mcp_clients),
+                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws, mcp_clients, lsps),
                 .Ok(s) => {
                     // Consume the never-started placeholder (no child
                     // to reap) so the linear session is not dropped;
                     // the fresh session replaces it.
                     bash_persistent.close(move pbash)
                     let (o_out, s_out): (tools.Outcome, bash_persistent.Session) = bash_persistent.run_with_session(move s, call.arguments.clone(), root.clone())
-                    (o_out, s_out, terms, pws, mcp_clients)
+                    (o_out, s_out, terms, pws, mcp_clients, lsps)
                 },
             }
         } else {
@@ -2494,7 +2521,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
             // when dead, and the (possibly dead) replacement session
             // threads out either way.
             let (o_out, s_out): (tools.Outcome, bash_persistent.Session) = bash_persistent.run_with_session(move pbash, call.arguments.clone(), root.clone())
-            (o_out, s_out, terms, pws, mcp_clients)
+            (o_out, s_out, terms, pws, mcp_clients, lsps)
         }
     } else if call.name.clone() == "pwsh_persistent" {
         if pws.id.len() == 0u64 {
@@ -2502,18 +2529,18 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
             // mirroring bash_persistent above. Start failure answers
             // the named error and leaves the placeholder untouched.
             match pwsh_persistent.start(root.clone()) {
-                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws, mcp_clients),
+                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms, pws, mcp_clients, lsps),
                 .Ok(s) => {
                     pwsh_persistent.close(move pws)
                     let (o_out, s_out): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s, call.arguments.clone(), root.clone())
-                    (o_out, pbash, terms, s_out, mcp_clients)
+                    (o_out, pbash, terms, s_out, mcp_clients, lsps)
                 },
             }
         } else {
             // Started session (alive, or dead after timeout/kill):
             // run_with_session answers its own dead-session error.
             let (o_out, s_out): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move pws, call.arguments.clone(), root.clone())
-            (o_out, pbash, terms, s_out, mcp_clients)
+            (o_out, pbash, terms, s_out, mcp_clients, lsps)
         }
     } else if call.name.clone() == "terminal_create" || call.name.clone() == "terminal_write" || call.name.clone() == "terminal_read" || call.name.clone() == "terminal_kill" || call.name.clone() == "terminal_list" || call.name.clone() == "terminal_resize" {
         // Terminal registry (phase 4): plan mode already denied
@@ -2522,7 +2549,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         // are denied there too), and the read-only gate denied
         // create/write/resize. Approval/hook/guard already ran.
         let (o_out, terms2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(move terms, call.name.clone(), call.arguments.clone(), root.clone())
-        (o_out, pbash, terms2, pws, mcp_clients)
+        (o_out, pbash, terms2, pws, mcp_clients, lsps)
     } else if call.name.clone().starts_with("mcp_") {
         // MCP dispatch (v1): approval/hooks/guard already ran
         // above, exactly like every other tool. Routing and the
@@ -2531,7 +2558,20 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         // mcp_* names (plan.allows default-deny) and the
         // read-only gate denied them above.
         let (o_out, mcp_out2): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move mcp_clients, call.name.clone(), call.arguments.clone())
-        (o_out, pbash, terms, pws, mcp_out2)
+        (o_out, pbash, terms, pws, mcp_out2, lsps)
+    } else if call.name.clone() == "lsp_diagnostics" || call.name.clone() == "lsp_hover" || call.name.clone() == "lsp_definition" {
+        // LSP registry (persistent sessions): approval/hooks/guard
+        // already ran above. The (argv, root) session is reused
+        // across calls within the turn (respawned once when dead);
+        // plan mode allows these tools and read-only sessions too.
+        let (o_out, lsps2): (tools.Outcome, Vec<lsp.Session>) = if call.name.clone() == "lsp_diagnostics" {
+            lsp.run_diagnostics_arguments_persistent(move lsps, call.arguments.clone(), root.clone())
+        } else if call.name.clone() == "lsp_hover" {
+            lsp.run_hover_arguments_persistent(move lsps, call.arguments.clone(), root.clone())
+        } else {
+            lsp.run_definition_arguments_persistent(move lsps, call.arguments.clone(), root.clone())
+        }
+        (o_out, pbash, terms, pws, mcp_clients, lsps2)
     } else {
         let o: tools.Outcome = match call.name.clone() {
         "read" => tools.read_in_root(root.clone(), args.file_path.clone(), args.offset, args.limit),
@@ -2591,13 +2631,8 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         "job_poll" => jobs.run_poll_arguments(call.arguments.clone(), root.clone()),
         "job_list" => jobs.run_list_arguments(call.arguments.clone(), root.clone()),
         "job_kill" => jobs.run_kill_arguments(call.arguments.clone(), root.clone()),
-        // LSP (phase 4): read-only (root, args-JSON) runners in
-        // lsp.blood; they spawn a fresh server per call and answer
-        // named error Outcomes on every failure. Plan mode allows
-        // them (plan.allows); read-only sessions allow them too.
-        "lsp_diagnostics" => lsp.run_diagnostics_arguments(call.arguments.clone(), root.clone()),
-        "lsp_hover" => lsp.run_hover_arguments(call.arguments.clone(), root.clone()),
-        "lsp_definition" => lsp.run_definition_arguments(call.arguments.clone(), root.clone()),
+        // LSP tools are intercepted by the persistent-registry
+        // branch above and never reach this match.
         // Goal tools (phase 4): run_*_arguments return
         // (Outcome, next state); the returned state is assigned back
         // into policy.goal_state so it stays authoritative in memory
@@ -2654,7 +2689,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         "propose_plan" => {
             let text: str = match plan.parse_plan_text(call.arguments.clone()) {
                 .Ok(t) => t,
-                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy, pbash, terms, pws, mcp_clients),
+                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps),
             }
             let r: (tools.Outcome, plan.PlanState) = plan.run_propose(policy.plan_state.clone(), text)
             policy.plan_state = r.1.clone()
@@ -2877,7 +2912,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         },
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
         }
-        (o, pbash, terms, pws, mcp_clients)
+        (o, pbash, terms, pws, mcp_clients, lsps)
     }
     // External PostToolUse hooks (phase 5): run AFTER the outcome
     // is computed and BEFORE the guard reminder below, so hook
@@ -2898,21 +2933,22 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         let reminded: u64 = streak + 1u64
         outcome.text.push("\n[guard] You have called '${call.name}' with identical arguments ${reminded} times in a row. Stop repeating the same call; change approach or explain the blocker.")
     }
-    (outcome, policy, pbash_out, terms_out, pws_out, mcp_out)
+    (outcome, policy, pbash_out, terms_out, pws_out, mcp_out, lsps_out)
 }
 
 /// Legacy full dispatch (historic signature): delegates with an
-/// empty terminal registry and closes whatever sessions the
+/// empty terminal/LSP registries and closes whatever sessions the
 /// call created, so terminal state never carries across calls
 /// here. Callers that need a persistent registry across calls
 /// use `dispatch_with_terminals` directly and thread (and
 /// finally close) the registry themselves; run_once_impl does
 /// exactly that.
 pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    let (outcome, policy2, pbash2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), call.clone(), policy.clone(), move pbash, Vec.new(), pwsh_persistent.Session {}, Vec.new(), ctx.clone())
+    let (outcome, policy2, pbash2, terms2, pws2, mcp2, lsps2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), call.clone(), policy.clone(), move pbash, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), ctx.clone())
     terminal.close_all(move terms2)
     pwsh_persistent.close(move pws2)
     mcp_client.close_all(move mcp2)
+    lsp.close_all(move lsps2)
     (outcome, policy2, pbash2)
 }
 
@@ -3457,6 +3493,33 @@ priv fn agent.derive_appended_state(path: str, session_id: str, threaded_plan: p
     (derived_plan.clone(), derived_goal.clone(), end_offset)
 }
 
+/// Drains the telemetry events queued during one turn (everything at
+/// or after `base_len`; an inherited parent prefix before it stays
+/// queued) and exports them in ONE detached OTLP POST via
+/// telemetry.flush: fire-and-forget, never waits, never fails the
+/// turn. A blank endpoint queues nothing new but still drops this
+/// turn's slice so a later turn cannot re-export stale events.
+priv fn agent.flush_telemetry(policy_in: agent.ApprovalPolicy, base_len: u64) -> agent.ApprovalPolicy needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let policy: agent.ApprovalPolicy = policy_in.clone()
+    let all: Vec<telemetry.Event> = policy.telemetry_events.clone()
+    let keep_len: u64 = if base_len < all.len() { base_len } else { all.len() }
+    let kept: Vec<telemetry.Event> = Vec.new()
+    let fresh: Vec<telemetry.Event> = Vec.new()
+    for i in 0u64..all.len() {
+        let ev: telemetry.Event = all.get_cloned(i) ?? telemetry.Event {}
+        if i < keep_len {
+            kept.push(ev.clone())
+        } else {
+            fresh.push(ev.clone())
+        }
+    }
+    if fresh.len() > 0u64 && policy.telemetry_endpoint.len() > 0u64 {
+        let _sent: bool = telemetry.flush(policy.telemetry_endpoint.clone(), fresh.clone())
+    }
+    policy.telemetry_events = kept
+    policy
+}
+
 priv fn agent.run_once_impl(
     api_key: str,
     base_url: str,
@@ -3553,6 +3616,26 @@ priv fn agent.run_once_impl(
         }
         policy.hooks_loaded = true
     }
+    // Telemetry (v1, GAP-MOTOR 2.16): resolve the OTLP endpoint for
+    // this turn from the cached layered load above. Precedence:
+    // env DSH_BLOOD_OTLP_ENDPOINT > trusted user-layer settings
+    // `telemetry_endpoint` > disabled (see
+    // telemetry.resolve_endpoint; project-layer values never honored).
+    // Disabled queues no events all turn. `tele_base_len` marks the
+    // inherited prefix (parent queue on subagent children) that this
+    // turn's flush must leave untouched.
+    let tele_env: str = match std.sys.Env.var("DSH_BLOOD_OTLP_ENDPOINT") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let tele_settings: settings.Settings = match policy.user_settings_cache.clone() {
+        .Some(cached_s2) => cached_s2,
+        .None => settings.default(),
+    }
+    policy.telemetry_endpoint = telemetry.resolve_endpoint(tele_env.clone(), tele_settings.clone())
+    let tele_enabled: bool = policy.telemetry_endpoint.len() > 0u64
+    let tele_turn_start_ms: u64 = agent.now_ms()
+    let tele_base_len: u64 = policy.telemetry_events.len()
     let result: Result<str, agent.RunError> = Result.Ok("")
     // Persistent bash session (phase 2): threaded through every
     // dispatch in the step loop below so bash_persistent calls share
@@ -3586,11 +3669,22 @@ priv fn agent.run_once_impl(
     // fails to connect is skipped with a note in the system
     // suffix, never a dead turn.
     let mcp_clients: Vec<mcp_client.Session> = Vec.new()
+    // LSP registry (persistent sessions): threaded through every
+    // dispatch of this turn exactly like pbash/terms (lsp_* calls
+    // consume/replace their session, other tools return it
+    // untouched) and closed once after the try/catch below on BOTH
+    // paths. Subagent children get their own registry inside their
+    // own run_once_impl; parent servers never leak into a child.
+    let lsps: Vec<lsp.Session> = Vec.new()
     // Provider steps executed by this run (1-based step of the last
     // iteration entered, provider-error step included). Surfaced so
     // a spawning parent can report `turns=<n>` for its subagent
     // without re-reading the child session log.
     let steps_used: u64 = 0u64
+    // Telemetry counters/reason captured across the try so the
+    // post-catch flush can queue turn.ended on BOTH paths.
+    let tele_tool_count: u64 = 0u64
+    let tele_stop_reason: str = "".clone()
     try {
     // Context v1 (GAP-MOTOR 2.1): the wire system text is the static
     // base prompt plus every instruction file visible from cwd
@@ -3775,11 +3869,24 @@ priv fn agent.run_once_impl(
     // The header snapshot must mirror the cfg actually sent (review 3,
     // #29 partial): derive the recorded reasoningEffort from cfg.effort
     // itself instead of restating a literal that could drift from it.
-    let effort_str: str = match cfg.effort.clone() {
-        .Some(e) => e,
-        .None => "",
-    }
-    let final_text: str = ""
+        let effort_str: str = match cfg.effort.clone() {
+            .Some(e) => e,
+            .None => "",
+        }
+        // Telemetry turn open (v1): session.started only on a fresh
+        // session (turn_no 1; appended/resumed turns in a new process
+        // do not re-announce the session), turn.started every turn.
+        // Provider label is the flavor actually selected above.
+        if tele_enabled {
+            if turn_no == 1u64 {
+                policy.telemetry_events.push(telemetry.session_started(session_id.clone(), pcfg.name.clone(), model.clone(), agent.now_ms()))
+            }
+            policy.telemetry_events.push(telemetry.turn_started(agent.now_ms()))
+        }
+        let final_text: str = ""
+        // Seq of this turn's user/message event (set at step 0),
+        // cited as messageSeqs by the turn-1 LLM title event below.
+        let first_user_seq: u64 = 0u64
     let finished: bool = false
     // Compaction state (phase 2): at most one compaction per turn.
     // shadow_seqs collects this turn's surface-event seqs (user,
@@ -3869,6 +3976,7 @@ priv fn agent.run_once_impl(
                 writer.append("system/message", agent.now_ms(), agent.system_data(turn_no, "msg-system-${session_id}", system_text.clone())?, true, Vec.new())?
             }
             let user_seq: u64 = writer.seq
+            first_user_seq = user_seq
             writer.append("user/message", agent.now_ms(), agent.user_data_with_attachments("msg-user-${session_id}-t${turn_no}", user_text.clone(), turn_attachments.clone())?, true, Vec.new())?
             shadow_seqs.push(user_seq)
         }
@@ -3956,12 +4064,21 @@ priv fn agent.run_once_impl(
             // it, all other tools return it untouched.
             // dispatch_full receives this run's RunCtx so `task`
             // calls can spawn in-process subagents (phase 3).
-            let (outcome, pol2, pbash2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(cwd, call.clone(), policy.clone(), move pbash, move terms, move pws, move mcp_clients, run_ctx)
+            let tele_tool_start_ms: u64 = agent.now_ms()
+            if tele_enabled {
+                policy.telemetry_events.push(telemetry.tool_called(call.name.clone(), tele_tool_start_ms))
+            }
+            let (outcome, pol2, pbash2, terms2, pws2, mcp2, lsps2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(cwd, call.clone(), policy.clone(), move pbash, move terms, move pws, move mcp_clients, move lsps, run_ctx)
             policy = pol2.clone()
+            tele_tool_count = tele_tool_count + 1u64
+            if tele_enabled {
+                policy.telemetry_events.push(telemetry.tool_completed(call.name.clone(), tele_tool_start_ms, agent.now_ms(), outcome.is_error))
+            }
             pbash = pbash2
             terms = terms2
             pws = pws2
             mcp_clients = mcp2
+            lsps = lsps2
             let cites: Vec<u64> = Vec.new()
             cites.push(call_seq)
             let result_seq: u64 = writer.seq
@@ -3975,7 +4092,55 @@ priv fn agent.run_once_impl(
         }
         writer.append("step/end", agent.now_ms(), "{\"turn\":${turn_no},\"step\":${step1}}", false, Vec.new())?
     }
+    // LLM session title (turn 1 only): after a completed first turn,
+    // spend ONE small provider call (configured model, thinking and
+    // effort off, TITLE_MAX_TOKENS, no tools) to title the session
+    // from the first user/assistant exchange, and append the official
+    // v4 session/title event (surface_append=false: the probe showed
+    // surfaceOp is rejected on this type; see title.blood header)
+    // BEFORE turn/end while the writer is still open. Gated on
+    // settings title_llm (trusted user layer only, env
+    // DSH_BLOOD_TITLE_LLM=0/1 overrides; see
+    // settings.title_llm_enabled_env) and skipped for subagent
+    // children (subagent_depth > 0). Best-effort: any provider
+    // failure, an empty cleaned reply, or an append failure keeps
+    // the heuristic derivation silently and never fails the turn.
+    // Timeout note: the transport has no per-call deadline knob
+    // (curl --max-time 600s, 300s stream idle), so a 10s budget is
+    // not enforceable at this site; max_tokens bounds the reply and
+    // failures degrade as above (same limitation as compaction).
+    if turn_no == 1u64 && finished && policy.subagent_depth == 0u64 {
+        let title_settings: settings.Settings = match policy.user_settings_cache.clone() {
+            .Some(cached_title_s) => cached_title_s,
+            .None => settings.default(),
+        }
+        if settings.title_llm_enabled_env(title_settings.clone()) {
+            let title_cfg: deepseek.RequestConfig = cfg.clone()
+            title_cfg.max_tokens = Option.Some { value: agent.TITLE_MAX_TOKENS }
+            title_cfg.thinking = Option.None
+            title_cfg.effort = Option.None
+            let title_msgs: Vec<wire.WireMessage> = Vec.new()
+            title_msgs.push(wire.WireMessage { role: "user", content: session.llm_title_prompt(user_text.clone(), final_text.clone()) })
+            let raw_title: str = ""
+            try {
+                let tdone: wire.Assembled = deepseek.complete_cancellable(transport, api_key, title_cfg.clone(), title_msgs.clone(), Vec.new(), deepseek.CancelToken { cancelled: policy.cancelled, cancel_path: agent.cancel_path_of(policy.clone()) })?
+                raw_title = tdone.text.clone()
+            } catch {
+                deepseek.ProviderError { .. } => raw_title = "".clone(),
+            }
+            let cleaned_title: str = session.clean_title(raw_title.clone())
+            if cleaned_title.len() > 0u64 {
+                try {
+                    writer.append("session/title", agent.now_ms(), session.title_event_data(cleaned_title.clone(), first_user_seq, pcfg.name, model)?, false, Vec.new())?
+                } catch {
+                    std.sys.IoError { .. } => (),
+                    std.Malformed { .. } => (),
+                }
+            }
+        }
+    }
     let reason_kind: str = if policy.cancelled { "cancelled" } else if finished { "completed" } else { "blocked" }
+    tele_stop_reason = reason_kind.clone()
     writer.append("turn/end", agent.now_ms(), "{\"turn\":${turn_no},\"reason\":{\"kind\":\"${reason_kind}\"}}", false, Vec.new())?
     result = Result.Ok(final_text.clone())
     } catch {
@@ -3983,6 +4148,17 @@ priv fn agent.run_once_impl(
         std.sys.IoError { kind, path } => result = Result.Err(agent.RunError.Io { error: std.sys.IoError { kind, path } }),
         std.Malformed { at } => result = Result.Err(agent.RunError.Malformed { error: std.Malformed { at } }),
     }
+    // Telemetry turn close + flush (v1): turn.ended is queued HERE,
+    // after the try/catch, so the completed path (stop reason
+    // captured inside the try above) and the caught-error path
+    // ("error") both emit it exactly once; then everything this turn
+    // queued exports in ONE detached POST (never waits, never fails
+    // the turn). The inherited prefix (tele_base_len) is left queued.
+    if tele_enabled {
+        let tele_final_reason: str = if tele_stop_reason.len() > 0u64 { tele_stop_reason.clone() } else { "error".clone() }
+        policy.telemetry_events.push(telemetry.turn_ended(tele_turn_start_ms, agent.now_ms(), steps_used, tele_tool_count, tele_final_reason.clone()))
+    }
+    policy = agent.flush_telemetry(policy.clone(), tele_base_len)
     // Close the persistent bash session on BOTH paths (completed
     // turn and caught-error turn) before returning: after the
     // try/catch has assigned `result`, before the final return.
@@ -3991,6 +4167,7 @@ priv fn agent.run_once_impl(
     terminal.close_all(move terms)
     pwsh_persistent.close(move pws)
     mcp_client.close_all(move mcp_clients)
+    lsp.close_all(move lsps)
     (result, policy.clone(), steps_used)
 }
 
@@ -5926,50 +6103,53 @@ test "dispatch_with_terminals threads one registry across calls and read-only de
         std.sys.Fs.make_dir_all(root.clone())?
         let policy: agent.ApprovalPolicy = agent.allow_all_policy()
         let create_call: wire.ToolCall = wire.ToolCall { id: "tm1", name: "terminal_create", arguments: "{}" }
-        let (o1, pol1, pb1, terms1, pws1, mcp1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
+        let (o1, pol1, pb1, terms1, pws1, mcp1, lsp1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), agent.RunCtx {})
         assert !o1.is_error
         assert o1.text.contains("term-1")
         let write_call: wire.ToolCall = wire.ToolCall { id: "tm2", name: "terminal_write", arguments: "{\"id\":\"term-1\",\"input\":\"echo via-dispatch-77\"}" }
-        let (o2, pol2, pb2, terms2, pws2, mcp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), write_call.clone(), pol1.clone(), move pb1, move terms1, move pws1, move mcp1, agent.RunCtx {})
+        let (o2, pol2, pb2, terms2, pws2, mcp2, lsp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), write_call.clone(), pol1.clone(), move pb1, move terms1, move pws1, move mcp1, move lsp1, agent.RunCtx {})
         assert !o2.is_error
         assert o2.text.contains("via-dispatch-77")
         // A non-terminal tool threads the registry through untouched.
         let read_call: wire.ToolCall = wire.ToolCall { id: "tm3", name: "terminal_read", arguments: "{\"id\":\"term-1\"}" }
-        let (o3, pol3, pb3, terms3, pws3, mcp3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), read_call.clone(), pol2.clone(), move pb2, move terms2, move pws2, move mcp2, agent.RunCtx {})
+        let (o3, pol3, pb3, terms3, pws3, mcp3, lsp3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), read_call.clone(), pol2.clone(), move pb2, move terms2, move pws2, move mcp2, move lsp2, agent.RunCtx {})
         assert !o3.is_error
         // terminal_resize threads the same registry and applies
         // the size through the session shell.
         let resize_call: wire.ToolCall = wire.ToolCall { id: "tm5", name: "terminal_resize", arguments: "{\"id\":\"term-1\",\"cols\":100,\"rows\":40}" }
-        let (o_rz, _pol_rz, pb_rz, terms_rz, pws_rz, mcp_rz): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), resize_call.clone(), pol3.clone(), move pb3, move terms3, move pws3, move mcp3, agent.RunCtx {})
+        let (o_rz, _pol_rz, pb_rz, terms_rz, pws_rz, mcp_rz, lsp_rz): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), resize_call.clone(), pol3.clone(), move pb3, move terms3, move pws3, move mcp3, move lsp3, agent.RunCtx {})
         assert !o_rz.is_error
         assert o_rz.text == "terminal term-1 resized to 100x40"
         assert terms_rz[0].cols == 100u64
         assert terms_rz[0].rows == 40u64
         let size_call: wire.ToolCall = wire.ToolCall { id: "tm6", name: "terminal_write", arguments: "{\"id\":\"term-1\",\"input\":\"stty size\"}" }
-        let (o_sz, _pol_sz, pb_sz, terms_sz, pws_sz, mcp_sz): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), size_call.clone(), pol3.clone(), move pb_rz, move terms_rz, move pws_rz, move mcp_rz, agent.RunCtx {})
+        let (o_sz, _pol_sz, pb_sz, terms_sz, pws_sz, mcp_sz, lsp_sz): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), size_call.clone(), pol3.clone(), move pb_rz, move terms_rz, move pws_rz, move mcp_rz, move lsp_rz, agent.RunCtx {})
         assert !o_sz.is_error
         assert o_sz.text.contains("40 100")
         bash_persistent.close(move pb_sz)
         terminal.close_all(move terms_sz)
         pwsh_persistent.close(move pws_sz)
         mcp_client.close_all(move mcp_sz)
+        lsp.close_all(move lsp_sz)
         // Read-only gate denies the mutating terminal tools.
         let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
         ro_policy.read_only = true
-        let (o_ro, _p_ro, pb_ro, terms_ro, pws_ro, mcp_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), ro_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
+        let (o_ro, _p_ro, pb_ro, terms_ro, pws_ro, mcp_ro, lsp_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), ro_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), agent.RunCtx {})
         bash_persistent.close(move pb_ro)
         terminal.close_all(move terms_ro)
         pwsh_persistent.close(move pws_ro)
         mcp_client.close_all(move mcp_ro)
+        lsp.close_all(move lsp_ro)
         assert o_ro.is_error
         assert o_ro.text.contains("read-only")
         assert o_ro.text.contains("terminal_create")
         // Read-only also denies terminal_resize (mutating shell state).
-        let (o_rz_ro, _p_rz_ro, pb_rz_ro, terms_rz_ro, pws_rz_ro, mcp_rz_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), resize_call.clone(), ro_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
+        let (o_rz_ro, _p_rz_ro, pb_rz_ro, terms_rz_ro, pws_rz_ro, mcp_rz_ro, lsp_rz_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), resize_call.clone(), ro_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), agent.RunCtx {})
         bash_persistent.close(move pb_rz_ro)
         terminal.close_all(move terms_rz_ro)
         pwsh_persistent.close(move pws_rz_ro)
         mcp_client.close_all(move mcp_rz_ro)
+        lsp.close_all(move lsp_rz_ro)
         assert o_rz_ro.is_error
         assert o_rz_ro.text.contains("read-only")
         assert o_rz_ro.text.contains("terminal_resize")
@@ -5977,11 +6157,12 @@ test "dispatch_with_terminals threads one registry across calls and read-only de
         // plan.allows allowlist); registry untouched.
         let plan_policy: agent.ApprovalPolicy = agent.allow_all_policy()
         plan_policy.plan_state = plan.PlanState { mode: "plan".clone(), plan_text: "p".clone(), step: 1u64 }
-        let (o_plan, _p_plan, pb_plan, terms_plan, pws_plan, mcp_plan): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), resize_call.clone(), plan_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
+        let (o_plan, _p_plan, pb_plan, terms_plan, pws_plan, mcp_plan, lsp_plan): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), resize_call.clone(), plan_policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), agent.RunCtx {})
         bash_persistent.close(move pb_plan)
         terminal.close_all(move terms_plan)
         pwsh_persistent.close(move pws_plan)
         mcp_client.close_all(move mcp_plan)
+        lsp.close_all(move lsp_plan)
         assert o_plan.is_error
         assert o_plan.text.contains("terminal_resize")
         assert o_plan.text.contains("plan mode")
@@ -6240,40 +6421,44 @@ test "dispatch pwsh tools answer named error without binary and thread persisten
             assert o1.is_error
             assert o1.text.contains("pwsh not found on PATH (install PowerShell)")
             let pp_call: wire.ToolCall = wire.ToolCall { id: "pw2", name: "pwsh_persistent", arguments: "{\"command\":\"Write-Output hi\",\"description\":\"say hi\"}" }
-            let (po1, pol1, pb1x, t1x, pws1, mcp1x): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
+            let (po1, pol1, pb1x, t1x, pws1, mcp1x, lsp1x): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), agent.RunCtx {})
             assert po1.is_error
             assert po1.text.contains("pwsh not found on PATH (install PowerShell)")
             assert pws1.id.len() == 0u64
-            let (po2, _pol2, pb2x, t2x, pws2, mcp2x): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), pol1.clone(), bash_persistent.Session {}, Vec.new(), move pws1, Vec.new(), agent.RunCtx {})
+            let (po2, _pol2, pb2x, t2x, pws2, mcp2x, lsp2x): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), pp_call.clone(), pol1.clone(), bash_persistent.Session {}, Vec.new(), move pws1, Vec.new(), Vec.new(), agent.RunCtx {})
             assert po2.is_error
             assert po2.text.contains("pwsh not found on PATH (install PowerShell)")
             assert pws2.id.len() == 0u64
             bash_persistent.close(move pb1x)
             terminal.close_all(move t1x)
             mcp_client.close_all(move mcp1x)
+            lsp.close_all(move lsp1x)
             bash_persistent.close(move pb2x)
             terminal.close_all(move t2x)
             pwsh_persistent.close(move pws2)
             mcp_client.close_all(move mcp2x)
+            lsp.close_all(move lsp2x)
         }
         // When a pwsh binary is available, dispatch_with_terminals
         // threads ONE persistent session across calls ($env persists).
         if pwsh.available() {
             let set_call: wire.ToolCall = wire.ToolCall { id: "pw3", name: "pwsh_persistent", arguments: "{\"command\":\"$$env:DSHB_PWVAR = \\\"threaded9\\\"\",\"description\":\"set marker\"}" }
-            let (s1_o, s1_pol, s1_pb, s1_t, s1_pws, s1_mcp): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), set_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), agent.RunCtx {})
+            let (s1_o, s1_pol, s1_pb, s1_t, s1_pws, s1_mcp, s1_lsp): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), set_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), agent.RunCtx {})
             assert !s1_o.is_error
             assert s1_pws.id.len() > 0u64
             let get_call: wire.ToolCall = wire.ToolCall { id: "pw4", name: "pwsh_persistent", arguments: "{\"command\":\"Write-Output $$env:DSHB_PWVAR\",\"description\":\"read marker\"}" }
-            let (s2_o, _s2_pol, s2_pb, s2_t, s2_pws, s2_mcp): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>) = agent.dispatch_with_terminals(root.clone(), get_call.clone(), s1_pol.clone(), bash_persistent.Session {}, Vec.new(), move s1_pws, Vec.new(), agent.RunCtx {})
+            let (s2_o, _s2_pol, s2_pb, s2_t, s2_pws, s2_mcp, s2_lsp): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), get_call.clone(), s1_pol.clone(), bash_persistent.Session {}, Vec.new(), move s1_pws, Vec.new(), Vec.new(), agent.RunCtx {})
             assert !s2_o.is_error
             assert s2_o.text.contains("threaded9")
             bash_persistent.close(move s1_pb)
             terminal.close_all(move s1_t)
             mcp_client.close_all(move s1_mcp)
+            lsp.close_all(move s1_lsp)
             bash_persistent.close(move s2_pb)
             terminal.close_all(move s2_t)
             pwsh_persistent.close(move s2_pws)
             mcp_client.close_all(move s2_mcp)
+            lsp.close_all(move s2_lsp)
         }
     }
 }

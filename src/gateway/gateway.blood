@@ -1212,15 +1212,21 @@ pub fn gateway.dispatch_rpc(
                 .None => return gateway.err_reply(rpc_id.clone(), "gateway/internal", "session not found: ${sid}"),
             }
             let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
+            // Official v4 shape (probe 2026-12-27, verify_title_shape.mjs):
+            // a user rename is a `session/title` event with empty
+            // messageSeqs and source kind "user", appended WITHOUT
+            // surfaceOp. The previous `session/rename` {title} event
+            // with surfaceOp "append" is rejected by the installed
+            // official reader (unknown, not ignorable).
             let data: str = "{\"title\":"
             data.push(gateway.json_string(title.clone()))
-            data.push("}")
+            data.push(",\"messageSeqs\":[],\"source\":{\"kind\":\"user\"}}")
             let ok: bool = true
             let ts_ms: u64 = gateway.now_ms()
             try {
                 let w: session.Writer = session.open_append(cfg.session_root.clone(), cwd.clone(), sid.clone(), ts_ms)?
                 defer w.close_quiet()
-                w.append("session/rename", ts_ms, data.clone(), true, Vec.new())?
+                w.append("session/title", ts_ms, data.clone(), false, Vec.new())?
             } catch {
                 std.sys.IoError { .. } => ok = false,
                 std.Malformed { .. } => ok = false,

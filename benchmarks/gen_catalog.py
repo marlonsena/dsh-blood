@@ -1,44 +1,70 @@
 #!/usr/bin/env python3
-"""Generate src/ai/catalog.blood from https://models.dev/api.json.
+"""Generate src/ai/catalog.blood from https://models.dev/api.json (v2).
 
 Usage:
     python3 benchmarks/gen_catalog.py            # fetch fresh, write catalog
     python3 benchmarks/gen_catalog.py --file api.json
     python3 benchmarks/gen_catalog.py --file api.json --out out.blood
 
-Deterministic: providers in PROVIDER_ORDER (priority for ambiguous
-bare-model lookups), models sorted by id inside each provider. No
+Coverage: ALL providers in the models.dev payload. Deterministic:
+PROVIDER_ORDER providers first (priority for ambiguous bare-model
+lookups), then every remaining provider alphabetically, models sorted
+by id inside each provider, skip/flavor counts printed sorted. No
 timestamp is written into the generated file (put the date in the git
-commit message instead).
+commit message instead), so regenerating from unchanged data produces
+an empty diff.
 
 Flavor mapping (models.dev -> our four flavors deepseek/openai/
-anthropic/responses). The npm package is read from the model-level
-`provider.npm`, falling back to the provider-level `npm`; the endpoint
-URL is read the same way (`provider.api`, then provider `api`):
+anthropic/responses). The effective npm is the model-level
+`provider.npm`, falling back to the provider-level `npm`; the
+effective api URL likewise (`provider.api`, then provider `api`),
+with a top-level model `api` string also consulted for the anthropic
+path check. Rules are checked IN THIS ORDER (first match wins);
+`map_flavor` returns (flavor, None) or (None, skip_reason):
 
-    @ai-sdk/anthropic            -> anthropic
-    @ai-sdk/openai               -> responses
-    provider id "deepseek" with
-      @ai-sdk/openai-compatible  -> deepseek  (native DeepSeek endpoint only;
-                                               the same models via opencode
-                                               stay "openai", their reachable
-                                               Zen/Go completions flavor)
-    /anthropic in the api path   -> anthropic (when npm is absent)
-    anything else                -> openai    (includes @ai-sdk/google:
-                                               blood has no google flavor yet,
-                                               so google models reachable via
-                                               opencode fall back to openai
-                                               rather than claiming a flavor
-                                               blood cannot speak)
+    1. anthropic: npm == "@ai-sdk/anthropic", or npm ends with
+       "/anthropic" (e.g. "@ai-sdk/google-vertex/anthropic"), or
+       "/anthropic" appears in the effective api / model api.
+    2. bedrock UNSUPPORTED: "amazon-bedrock" in npm (including the
+       "/mantle" sub-package) -> skip, reason "unsupported-bedrock".
+       Blood has no AWS SigV4/Bedrock wire; even mantle models that
+       advertise an /openai path need AWS credentials, not a bearer
+       key, so guessing a flavor would be wrong.
+    3. azure: "azure" in npm -> "responses" if "openai" also appears
+       in npm (e.g. an azure-openai package), else skip with reason
+       "unsupported-azure". Plain "@ai-sdk/azure" carries no single
+       flavor in the data (its models.dev sub-models that do declare
+       anthropic/openai-compatible npm are caught by rules 1/6).
+    4. responses: npm == "@ai-sdk/openai".
+    5. native deepseek: provider id "deepseek" -> deepseek (ahead of
+       the generic compatible rule; the same models via opencode
+       stay "openai", their reachable Zen/Go completions flavor).
+    6. openai: npm == "@ai-sdk/openai-compatible".
+    7. google fallback: npm == "@ai-sdk/google" -> openai. Blood has
+       no google flavor yet, so google models fall back to openai
+       rather than claiming a flavor blood cannot speak.
+    8. anything else -> openai ONLY with endpoint evidence: the
+       effective api URL is non-empty. "/openai" in the api path is
+       the clearest such evidence, but any listed base URL counts
+       (gateway providers such as OpenRouter list their
+       OpenAI-compatible chat-completions base; npm-absent
+       providers with an api URL land here too). With no api URL
+       there is no evidence blood can speak to the endpoint, so the
+       model is skipped: reason "unsupported-npm-no-api" (npm
+       present) or "no-evidence" (npm and api both absent). The
+       catalog is only a fallback flavor hint (explicit env and the
+       base_url heuristic stay ahead of it), so a gateway row mapped
+       to openai can never override a configured endpoint.
 
-Scope: opencode + opencode-go in full (the maintainer's reachable
-endpoints) plus anthropic/openai/deepseek native entries, whose flavor
-is the trivial provider-level mapping above. Other models.dev
-providers are excluded on purpose: ~10k rows would bloat the const
-table for data blood cannot route to anyway.
+Non-flavor skips, counted the same way: models with
+`tool_call: false` ("no-tool-call"; blood is an agent loop, a model
+that cannot call tools is unusable) and malformed rows (non-dict
+model, empty id, "|" or newline in provider/model id, which would
+corrupt the TABLE encoding) under "invalid-model".
 """
 
 import argparse
+import collections
 import json
 import sys
 import urllib.request
@@ -47,35 +73,73 @@ SOURCE_URL = "https://models.dev/api.json"
 PROVIDER_ORDER = ("opencode", "opencode-go", "anthropic", "openai", "deepseek")
 
 
-def map_flavor(provider_id: str, provider: dict, model: dict) -> str:
+def map_flavor(provider_id: str, provider: dict, model: dict):
+    """Return (flavor, None) to keep the row, or (None, skip_reason)."""
     mprov = model.get("provider") if isinstance(model.get("provider"), dict) else {}
     npm = mprov.get("npm") or provider.get("npm") or ""
     api = mprov.get("api") or provider.get("api") or ""
     model_api = model.get("api") if isinstance(model.get("api"), str) else ""
-    if npm == "@ai-sdk/anthropic" or "/anthropic" in api or "/anthropic" in model_api:
-        return "anthropic"
+    # 1. anthropic (package, /anthropic-suffixed package, or api path)
+    if (
+        npm == "@ai-sdk/anthropic"
+        or npm.endswith("/anthropic")
+        or "/anthropic" in api
+        or "/anthropic" in model_api
+    ):
+        return "anthropic", None
+    # 2. bedrock: no AWS wire in blood, skip rather than guess
+    if "amazon-bedrock" in npm:
+        return None, "unsupported-bedrock"
+    # 3. azure: responses only when the package itself says openai
+    if "azure" in npm:
+        if "openai" in npm:
+            return "responses", None
+        return None, "unsupported-azure"
+    # 4. OpenAI Responses wire
     if npm == "@ai-sdk/openai":
-        return "responses"
-    if provider_id == "deepseek" and npm == "@ai-sdk/openai-compatible":
-        return "deepseek"
-    return "openai"
+        return "responses", None
+    # 5. native deepseek provider only (opencode-carried stay openai)
+    if provider_id == "deepseek":
+        return "deepseek", None
+    # 6. generic OpenAI-compatible completions
+    if npm == "@ai-sdk/openai-compatible":
+        return "openai", None
+    # 7. google: documented fallback, blood has no google flavor yet
+    if npm == "@ai-sdk/google":
+        return "openai", None
+    # 8. anything else: openai only with a listed endpoint URL
+    if api:
+        return "openai", None
+    if npm:
+        return None, "unsupported-npm-no-api"
+    return None, "no-evidence"
+
+
+def ordered_providers(data: dict):
+    rest = sorted(p for p in data if p not in PROVIDER_ORDER)
+    return list(PROVIDER_ORDER) + rest
 
 
 def collect(data: dict):
+    """Return (rows, skipped_counter_by_reason)."""
     rows = []
     seen = set()
-    for provider_id in PROVIDER_ORDER:
+    skipped = collections.Counter()
+    for provider_id in ordered_providers(data):
         provider = data.get(provider_id)
         if not isinstance(provider, dict):
             raise SystemExit(f"provider missing from models.dev payload: {provider_id}")
         models = provider.get("models") or {}
+        if not isinstance(models, dict):
+            skipped["invalid-model"] += 1
+            continue
         for model_id in sorted(models):
             model = models[model_id]
-            if not isinstance(model, dict) or not model_id:
-                continue
-            if "|" in model_id or "\n" in model_id or "|" in provider_id:
+            if not isinstance(model, dict) or not model_id or "|" in model_id or "\n" in model_id or "|" in provider_id:
+                skipped["invalid-model"] += 1
                 continue
             if "tool_call" in model and model.get("tool_call") is False:
+                skipped["no-tool-call"] += 1
                 continue
             key = (provider_id, model_id)
             if key in seen:
@@ -84,9 +148,12 @@ def collect(data: dict):
             limit = model.get("limit") if isinstance(model.get("limit"), dict) else {}
             ctx = limit.get("context")
             ctx = int(ctx) if isinstance(ctx, (int, float)) and ctx > 0 else 0
-            flavor = map_flavor(provider_id, provider, model)
+            flavor, skip_reason = map_flavor(provider_id, provider, model)
+            if flavor is None:
+                skipped[skip_reason] += 1
+                continue
             rows.append((provider_id, model_id, flavor, ctx))
-    return rows
+    return rows, skipped
 
 
 HEADER = '''/// GENERATED FILE. Do not edit by hand.
@@ -98,14 +165,21 @@ HEADER = '''/// GENERATED FILE. Do not edit by hand.
 ///
 /// Provider model catalog (docs/SPIKE-providers.md section 4): one
 /// "provider|model|flavor|context" row per line in TABLE below, parsed
-/// at runtime by catalog.all(). Rows are ordered by provider priority
-/// (opencode, opencode-go, anthropic, openai, deepseek) then model id;
-/// that order decides bare-model lookups when several providers carry
-/// the same model id with different flavors. Flavor mapping rules live
-/// in benchmarks/gen_catalog.py (`map_flavor`): model `provider.npm`
-/// (else provider `npm`) "@ai-sdk/anthropic" -> anthropic,
-/// "@ai-sdk/openai" -> responses, native deepseek provider ->
-/// deepseek, everything else -> openai. Context is models.dev
+/// at runtime by catalog.all(). Full models.dev coverage (generator
+/// v2): every provider in the payload, ordered by provider priority
+/// (opencode, opencode-go, anthropic, openai, deepseek), then the
+/// remaining providers alphabetically, models sorted by id inside
+/// each provider; that order decides bare-model lookups when several
+/// providers carry the same model id with different flavors. Flavor
+/// mapping rules live in benchmarks/gen_catalog.py (`map_flavor`,
+/// rules checked in order): anthropic npm / "/anthropic" in api ->
+/// anthropic; amazon-bedrock npm -> skipped (unsupported, no AWS
+/// wire); azure npm -> responses only if npm also says openai, else
+/// skipped; "@ai-sdk/openai" -> responses; native deepseek provider
+/// -> deepseek; "@ai-sdk/openai-compatible" -> openai; "@ai-sdk/google"
+/// -> openai (documented fallback, blood has no google flavor yet);
+/// anything else -> openai only with a listed api URL, else skipped.
+/// Models with tool_call=false are skipped. Context is models.dev
 /// `limit.context`, or 0 when absent.
 ///
 /// Precedence (REVIEW-tail F1): this catalog is a FALLBACK only.
@@ -264,15 +338,23 @@ priv fn contains_str(list: Vec<str>, needle: str) -> bool {
     false
 }
 
-test "catalog table parses: >200 entries, known providers present" {
+test "catalog table parses: >2000 entries (full models.dev coverage), known providers present, bedrock absent" {
     let all: Vec<catalog.Entry> = catalog.all()
-    assert all.len() > 200u64
+    assert all.len() > 2000u64
     let provs: Vec<str> = catalog.providers()
     assert catalog.contains_str(provs.clone(), "opencode")
     assert catalog.contains_str(provs.clone(), "opencode-go")
     assert catalog.contains_str(provs.clone(), "anthropic")
     assert catalog.contains_str(provs.clone(), "openai")
     assert catalog.contains_str(provs.clone(), "deepseek")
+    assert catalog.contains_str(provs.clone(), "google")
+    let has_bedrock: bool = false
+    for p in provs.clone() {
+        if p == "amazon-bedrock" {
+            has_bedrock = true
+        }
+    }
+    assert !has_bedrock
     let first: catalog.Entry = all.get_cloned(0u64) ?? catalog.Entry {}
     assert first.provider.len() > 0u64
     assert first.flavor.len() > 0u64
@@ -290,6 +372,20 @@ test "flavor_for_model: provider/model suffix match, unknown and empty are None"
     assert catalog.flavor_for_model("anything/claude-opus-4-8") == Option.Some { value: "anthropic" }
     assert catalog.flavor_for_model("no-such-model-xyz-123") is Option.None
     assert catalog.flavor_for_model("") is Option.None
+}
+
+test "full coverage spot checks: gemini google fallback openai, llama openai, bedrock model absent" {
+    // google/Gemini via the documented fallback (blood has no google
+    // flavor yet): the native google row maps to openai.
+    assert catalog.flavor_for_model("google/gemini-2.5-flash") == Option.Some { value: "openai" }
+    assert catalog.flavor_for_model("gemini-2.5-flash") == Option.Some { value: "openai" }
+    // llama from an openai-compatible provider -> openai.
+    assert catalog.flavor_for_model("llama-3.3-70b-instruct") == Option.Some { value: "openai" }
+    assert catalog.flavor_for_model("cortecs/llama-3.3-70b-instruct") == Option.Some { value: "openai" }
+    // bedrock is UNSUPPORTED (skipped by the generator): a
+    // bedrock-only model id resolves to None, bare or qualified.
+    assert catalog.flavor_for_model("meta.llama3-1-8b-instruct-v1:0") is Option.None
+    assert catalog.flavor_for_model("amazon-bedrock/meta.llama3-1-8b-instruct-v1:0") is Option.None
 }
 
 test "models_for_flavor filters the table and keeps flavors pure" {
@@ -371,7 +467,7 @@ def main() -> int:
         )
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.load(resp)
-    rows = collect(data)
+    rows, skipped = collect(data)
     counts = {}
     for _, _, flavor, _ in rows:
         counts[flavor] = counts.get(flavor, 0) + 1
@@ -381,11 +477,15 @@ def main() -> int:
     for p, _, _, _ in rows:
         provs[p] = provs.get(p, 0) + 1
     print(f"wrote {args.out}: {len(rows)} entries")
-    for p in PROVIDER_ORDER:
+    for p in ordered_providers(data):
         if p in provs:
             print(f"  provider {p}: {provs[p]}")
     for f in sorted(counts):
         print(f"  flavor {f}: {counts[f]}")
+    total_skipped = sum(skipped.values())
+    print(f"  skipped total: {total_skipped}")
+    for reason in sorted(skipped):
+        print(f"    skipped[{reason}]: {skipped[reason]}")
     return 0
 
 

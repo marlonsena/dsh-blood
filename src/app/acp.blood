@@ -2260,7 +2260,7 @@ test "ACP prompt via open_append recovers a torn-tail session file" {
     }
 }
 
-test "session/list enriches readable sessions with a heuristic title and omits it otherwise" {
+test "session/list enriches readable sessions with a stored title over the heuristic and omits it otherwise" {
     provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-acp-title")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -2282,11 +2282,14 @@ test "session/list enriches readable sessions with a heuristic title and omits i
             defer w.close_quiet()
             w.append("system/message", 1700000000001u64, "{\"message\":{\"id\":\"m-sys\",\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"SYS HEAD\"}]}}", true, Vec.new())?
             w.append("user/message", 1700000000002u64, "{\"message\":{\"id\":\"m-u\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the login bug\\nand add a regression test\"}],\"source\":{\"kind\":\"user\"}}}", true, Vec.new())?
+            // Stored LLM title (official session/title, user seq 1)
+            // outranks the heuristic derived from the prompt above.
+            w.append("session/title", 1700000000003u64, session.title_event_data("Login Bug Fix", 1u64, "deepseek", "deepseek-v4-flash")?, false, Vec.new())?
         }
         let listed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}")
         let listed_line: str = listed.get_cloned(0u64) ?? ""
         assert listed_line.contains("\"sessionId\":\"${sid}\"")
         assert listed_line.contains("\"cwd\":\"${cwd}\"")
-        assert listed_line.contains("\"title\":\"Fix the login bug\"")
+        assert listed_line.contains("\"title\":\"Login Bug Fix\"")
     }
 }

@@ -21,10 +21,12 @@
 /// and the marker protocol never completed there). Each run is a fresh
 /// `pwsh -Command` process that: Set-Location to the persisted cwd,
 /// restores persisted `$env:` pairs, runs the user command, then dumps
-/// cwd + full env + `$LASTEXITCODE` between random-token markers for
-/// the next call. The Session struct (threaded by the dispatch loop)
-/// carries cwd + env pairs; no state files. Limits (documented):
-/// background jobs, functions, aliases and variables do NOT persist;
+/// cwd + full env + function definitions + `$LASTEXITCODE` between
+/// random-token markers for the next call. The Session struct
+/// (threaded by the dispatch loop) carries cwd + env pairs + the
+/// persisted functions; no state files. Limits (documented):
+/// background jobs, aliases and variables do NOT persist (functions
+/// DO, see below);
 /// `exit` in a command ends the session; deleting a var that only
 /// exists in the inherited parent env reappears next run. The marker
 /// token is RANDOM per run (`std.sys.Random` 8 bytes hex, fallback
@@ -32,6 +34,23 @@
 /// from command output; parsing takes the LAST exact occurrence.
 /// Timeout/spawn/infra/no-snapshot kills the session (dead flag);
 /// later runs answer a named dead-session error.
+///
+/// Function snapshot (v1): after the user command the trailer dumps
+/// EVERY function (`Get-ChildItem Function:`) as
+/// `__DSH_PWSH_FN__:<name>:<base64>` lines, where the base64 decodes
+/// to the full reconstructed definition text `function <name>
+/// <definition>` (`FunctionInfo.Definition` is the scriptblock text
+/// including braces). On the FIRST run only, a baseline block is
+/// dumped BEFORE the user command (between random BASESTART/BASEEND
+/// markers) capturing the fresh-pwsh builtin set (`prompt` etc.).
+/// The pure diff then persists only functions that are new or
+/// changed vs that baseline; names present in baseline-or-previous
+/// but absent from the current dump become deletion tombstones,
+/// applied at seed time next run (`Remove-Item Function:<name>`)
+/// before restoring persisted functions via base64-decode +
+/// `Invoke-Expression`. Base64 (never here-strings) is the wire
+/// format, so definitions containing quotes/`@'` sequences cannot
+/// break the seed script. Aliases are deferred (not snapshotted).
 ///
 /// Real-session tests are gated on `pwsh.available()`: present ->
 /// full cd/env persistence assertions; absent -> the named
@@ -268,10 +287,22 @@ pub fn pwsh.spec() -> wire.ToolSpec {
 
 namespace pwsh_persistent
 
+/// One persisted function: `name` plus `b64def`, the base64 of the
+/// full reconstructed definition text `function <name> <definition>`
+/// (UTF-8). The seed script base64-decodes + `Invoke-Expression`s it.
+pub struct pwsh_persistent.PersistedFn {
+    pub name: str = "",
+    pub b64def: str = "",
+}
+
 /// Snapshot pwsh session: `cwd` + `env` ("NAME=value" pairs) carry
 /// the persisted state between fresh-process runs. `child` is always
 /// None under snapshot emulation (kept for shape compatibility with
 /// the old long-lived design; `close` still aborts it if present).
+/// `functions` is the persisted (non-baseline) function set,
+/// `baseline` the fresh-pwsh builtin set captured on the first run
+/// (`baseline_captured` gates that one-time dump), and `tombstones`
+/// the names deleted in the latest diff, removed at seed time.
 pub struct pwsh_persistent.Session {
     pub child: Option<std.sys.IoChild> = Option.None,
     pub cwd: str = "",
@@ -281,6 +312,10 @@ pub struct pwsh_persistent.Session {
     pub dead: bool = true,
     pub counter: u64 = 0u64,
     pub env: Vec<str> = Vec.new(),
+    pub functions: Vec<pwsh_persistent.PersistedFn> = Vec.new(),
+    pub baseline: Vec<pwsh_persistent.PersistedFn> = Vec.new(),
+    pub baseline_captured: bool = false,
+    pub tombstones: Vec<str> = Vec.new(),
 }
 
 /// Parsed `pwsh_persistent` arguments (same shape as the bash tool).
@@ -569,6 +604,320 @@ pub fn pwsh_persistent.strip_snapshot(text: str, start_marker: str, end_marker: 
     out
 }
 
+/// Baseline start marker for one run: `<marker>-BASESTART`. Pure.
+pub fn pwsh_persistent.baseline_start(marker: str) -> str {
+    "${marker}-BASESTART".clone()
+}
+
+/// Baseline end marker for one run: `<marker>-BASEEND`. Pure.
+pub fn pwsh_persistent.baseline_end(marker: str) -> str {
+    "${marker}-BASEEND".clone()
+}
+
+/// Wire prefix of one dumped function line:
+/// `__DSH_PWSH_FN__:<name>:<base64>`. Pure.
+pub fn pwsh_persistent.fn_line_prefix() -> str {
+    "__DSH_PWSH_FN__:".clone()
+}
+
+/// ASCII-lowercase copy (pwsh function names compare
+/// case-insensitively). Pure.
+priv fn pwsh_persistent.fn_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    match try out.to_str() {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+priv fn pwsh_persistent.fn_name_eq(a: str, b: str) -> bool {
+    pwsh_persistent.fn_lower(a.clone()) == pwsh_persistent.fn_lower(b.clone())
+}
+
+/// Safe function name for embedding in a seed script line: non-empty
+/// and only [A-Za-z0-9_-] (no quotes/colons can reach the script).
+/// Pure.
+pub fn pwsh_persistent.fn_name_safe(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// True when `b64` is non-empty canonical standard base64 (strict
+/// decode + re-encode equality). Pure.
+pub fn pwsh_persistent.fn_b64_valid(b64: str) -> bool {
+    if b64.len() == 0u64 {
+        return false
+    }
+    let raw: Vec<u8> = Vec.new()
+    let ok: bool = false
+    try {
+        raw = std.enc.base64_decode_vec_with(std.bytes.of_str(b64.clone()), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+        ok = true
+    } catch {
+        std.Malformed { .. } => ok = false,
+    }
+    if !ok || raw.len() == 0u64 {
+        return false
+    }
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard) == b64
+}
+
+/// Copy of `f` under `name` (dedupe-by-rebuild helper keeps the last
+/// dump of a name). Pure.
+priv fn pwsh_persistent.fn_without(list: Vec<pwsh_persistent.PersistedFn>, name: str) -> Vec<pwsh_persistent.PersistedFn> {
+    let out: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    for f in list.clone() {
+        if !pwsh_persistent.fn_name_eq(f.name.clone(), name.clone()) {
+            out.push(pwsh_persistent.PersistedFn { name: f.name.clone(), b64def: f.b64def.clone() })
+        }
+    }
+    out
+}
+
+/// First persisted function with `name` (case-insensitive), if any.
+/// Pure.
+pub fn pwsh_persistent.fn_find(list: Vec<pwsh_persistent.PersistedFn>, name: str) -> Option<pwsh_persistent.PersistedFn> {
+    for f in list.clone() {
+        if pwsh_persistent.fn_name_eq(f.name.clone(), name.clone()) {
+            return Option.Some { value: pwsh_persistent.PersistedFn { name: f.name.clone(), b64def: f.b64def.clone() } }
+        }
+    }
+    Option.None
+}
+
+/// Parses `__DSH_PWSH_FN__:<name>:<base64>` lines out of a dump
+/// region. Lines with a missing separator, an unsafe name or
+/// non-canonical base64 are skipped (spoof tolerance); a repeated
+/// name keeps its last dump. CR-tolerant. Pure.
+pub fn pwsh_persistent.parse_fn_lines(dump_region: str) -> Vec<pwsh_persistent.PersistedFn> {
+    let prefix: str = pwsh_persistent.fn_line_prefix()
+    let out: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    for raw_line in dump_region.lines().clone() {
+        let line: str = if raw_line.ends_with("\r") { raw_line[0u64..raw_line.len() - 1u64].clone() } else { raw_line.clone() }
+        if !line.starts_with(prefix.clone()) {
+            continue
+        }
+        let rest: str = line[prefix.len()..line.len()].clone()
+        let colon: i64 = -1i64
+        let i: u64 = 0u64
+        while i < rest.len() {
+            if rest.byte(i) == 58u8 {
+                colon = i.to_i64()
+                break
+            }
+            i = i + 1u64
+        }
+        if colon <= 0i64 {
+            continue
+        }
+        let name: str = rest[0u64..colon.to_u64()].clone()
+        let b64: str = rest[(colon.to_u64() + 1u64)..rest.len()].clone()
+        if !pwsh_persistent.fn_name_safe(name.clone()) {
+            continue
+        }
+        if !pwsh_persistent.fn_b64_valid(b64.clone()) {
+            continue
+        }
+        match pwsh_persistent.fn_find(out.clone(), name.clone()) {
+            .Some(_) => {
+                let rebuilt: Vec<pwsh_persistent.PersistedFn> = pwsh_persistent.fn_without(out.clone(), name.clone())
+                rebuilt.push(pwsh_persistent.PersistedFn { name: name.clone(), b64def: b64.clone() })
+                out = rebuilt
+            },
+            .None => out.push(pwsh_persistent.PersistedFn { name: name.clone(), b64def: b64.clone() }),
+        }
+    }
+    out
+}
+
+/// Function dump region of a snapshot trailer: the text from the
+/// LAST start marker to the end of stdout (user output before the
+/// trailer can never inject lines into it). Pure.
+pub fn pwsh_persistent.parse_functions_in_snapshot(text: str, start_marker: str) -> Vec<pwsh_persistent.PersistedFn> {
+    let start_idx: u64 = match pwsh_persistent.find_last(text.clone(), start_marker.clone()) {
+        .Some(i) => i,
+        .None => return Vec.new(),
+    }
+    pwsh_persistent.parse_fn_lines(text[start_idx..text.len()].clone())
+}
+
+/// Parses the first-run baseline block between the LAST base-start
+/// marker and the next base-end marker: answers (found, functions).
+/// Pure.
+pub fn pwsh_persistent.parse_baseline_block(text: str, base_start: str, base_end: str) -> (bool, Vec<pwsh_persistent.PersistedFn>) {
+    let start_idx: u64 = match pwsh_persistent.find_last(text.clone(), base_start.clone()) {
+        .Some(i) => i,
+        .None => return (false, Vec.new()),
+    }
+    let after: str = text[start_idx..text.len()].clone()
+    let end_rel: u64 = match try after.find(base_end.clone()) {
+        .Ok(i) => i,
+        .Err(_) => return (false, Vec.new()),
+    }
+    let dump_region: str = text[start_idx..(start_idx + end_rel)].clone()
+    (true, pwsh_persistent.parse_fn_lines(dump_region))
+}
+
+/// Removes the baseline block (base-start line through the base-end
+/// line) from rendered stdout. Pure.
+pub fn pwsh_persistent.strip_baseline_block(text: str, base_start: str, base_end: str) -> str {
+    let start_idx: u64 = match pwsh_persistent.find_last(text.clone(), base_start.clone()) {
+        .Some(i) => i,
+        .None => return text.clone(),
+    }
+    let after: str = text[start_idx..text.len()].clone()
+    let end_rel: u64 = match try after.find(base_end.clone()) {
+        .Ok(i) => i,
+        .Err(_) => return text.clone(),
+    }
+    let end_idx: u64 = start_idx + end_rel
+    let pos: u64 = end_idx + base_end.len()
+    while pos < text.len() {
+        if text.byte(pos) == 10u8 {
+            break
+        }
+        pos = pos + 1u64
+    }
+    let pos: u64 = if pos < text.len() { pos + 1u64 } else { pos }
+    let out: str = text[0u64..start_idx].clone()
+    out.push(text[pos..text.len()].clone())
+    out
+}
+
+priv fn pwsh_persistent.str_in_list(names: Vec<str>, name: str) -> bool {
+    for n in names.clone() {
+        if pwsh_persistent.fn_name_eq(n.clone(), name.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure baseline diff: answers (persisted, tombstones). Persisted =
+/// current functions that are new or changed vs `baseline` (same
+/// name AND same b64def as baseline means builtin-unchanged, drop).
+/// Tombstones = names in `baseline` or `previous` (the previously
+/// persisted set) absent from `current`, deduped case-insensitively:
+/// applied at seed time so a deleted baseline function (or a deleted
+/// override of one) stays deleted in fresh processes.
+pub fn pwsh_persistent.diff_functions(
+    baseline: Vec<pwsh_persistent.PersistedFn>,
+    previous: Vec<pwsh_persistent.PersistedFn>,
+    current: Vec<pwsh_persistent.PersistedFn>,
+) -> (Vec<pwsh_persistent.PersistedFn>, Vec<str>) {
+    let persisted: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    for f in current.clone() {
+        let same_as_base: bool = match pwsh_persistent.fn_find(baseline.clone(), f.name.clone()) {
+            .Some(b) => b.b64def == f.b64def,
+            .None => false,
+        }
+        if !same_as_base {
+            persisted.push(pwsh_persistent.PersistedFn { name: f.name.clone(), b64def: f.b64def.clone() })
+        }
+    }
+    let tombstones: Vec<str> = Vec.new()
+    for f in baseline.clone() {
+        match pwsh_persistent.fn_find(current.clone(), f.name.clone()) {
+            .Some(_) => (),
+            .None => {
+                if !pwsh_persistent.str_in_list(tombstones.clone(), f.name.clone()) {
+                    tombstones.push(f.name.clone())
+                }
+            },
+        }
+    }
+    for f in previous.clone() {
+        match pwsh_persistent.fn_find(current.clone(), f.name.clone()) {
+            .Some(_) => (),
+            .None => {
+                if !pwsh_persistent.str_in_list(tombstones.clone(), f.name.clone()) {
+                    tombstones.push(f.name.clone())
+                }
+            },
+        }
+    }
+    (persisted, tombstones)
+}
+
+/// Seed lines deleting tombstoned functions (unsafe names skipped).
+/// Pure.
+pub fn pwsh_persistent.tombstone_lines(names: Vec<str>) -> str {
+    let out: str = ""
+    for name in names.clone() {
+        if !pwsh_persistent.fn_name_safe(name.clone()) {
+            continue
+        }
+        out.push("Remove-Item -Path ")
+        out.push(pwsh_persistent.ps_quote("Function:${name}".clone()))
+        out.push(" -ErrorAction SilentlyContinue\n")
+    }
+    out
+}
+
+/// Seed block restoring persisted functions: one base64 string per
+/// function (single-quoted; base64 chars need no escaping, and
+/// ps_quote keeps it that way), decoded pwsh-side and
+/// `Invoke-Expression`d (each decoded string is the full
+/// `function <name> <definition>` text). Entries whose b64def is not
+/// canonical base64 are skipped; empty/all-invalid answers "". Pure.
+pub fn pwsh_persistent.fn_restore_lines(fns: Vec<pwsh_persistent.PersistedFn>) -> str {
+    let out: str = "$$__dsh_fn_b64 = @("
+    let first: bool = true
+    for f in fns.clone() {
+        if !pwsh_persistent.fn_b64_valid(f.b64def.clone()) {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(pwsh_persistent.ps_quote(f.b64def.clone()))
+    }
+    if first {
+        return "".clone()
+    }
+    out.push(")\n")
+    out.push("foreach ($$__dsh_b in $$__dsh_fn_b64) { try { Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($$__dsh_b))) } catch {} }\n")
+    out
+}
+
+/// Full function seed: tombstone removals first (a deleted override
+/// must not resurrect its baseline original), then restores. Pure.
+pub fn pwsh_persistent.fn_seed_lines(tombstones: Vec<str>, fns: Vec<pwsh_persistent.PersistedFn>) -> str {
+    let out: str = pwsh_persistent.tombstone_lines(tombstones.clone())
+    out.push(pwsh_persistent.fn_restore_lines(fns.clone()))
+    out
+}
+
+/// pwsh trailer line dumping every function as
+/// `__DSH_PWSH_FN__:<name>:<base64-of-"function <name> <definition>">`.
+/// A function whose Definition is unavailable is skipped (try/catch).
+/// Pure (builds the script text).
+pub fn pwsh_persistent.fn_dump_line() -> str {
+    "Get-ChildItem Function: | ForEach-Object { try { $$dsh_fn_full = \"function \" + $$_.Name + \" \" + $$_.Definition; $$dsh_fn_b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($$dsh_fn_full)); Write-Output \"__DSH_PWSH_FN__:$$($$_.Name):$$dsh_fn_b64\" } catch {} }\n".clone()
+}
+
 /// Starts a snapshot pwsh session rooted at `root` (the initial cwd;
 /// `root` must resolve, empty refused). No process is spawned: the
 /// binary is resolved BEFORE returning (missing pwsh/powershell
@@ -597,6 +946,10 @@ pub fn pwsh_persistent.start(root: str) -> Result<pwsh_persistent.Session, str> 
         dead: false,
         counter: 0u64,
         env: Vec.new(),
+        functions: Vec.new(),
+        baseline: Vec.new(),
+        baseline_captured: false,
+        tombstones: Vec.new(),
     })
 }
 
@@ -604,7 +957,7 @@ pub fn pwsh_persistent.start(root: str) -> Result<pwsh_persistent.Session, str> 
 /// no-op for them; a legacy child handle, when present, is aborted.
 /// Every session must be closed exactly once by its owner.
 pub fn pwsh_persistent.close(move s: pwsh_persistent.Session) needs { std.sys.Process } {
-    let pwsh_persistent.Session { child, cwd: _cwd, root: _root, id: _id, binary: _binary, dead: _dead, counter: _counter, env: _env } = move s
+    let pwsh_persistent.Session { child, cwd: _cwd, root: _root, id: _id, binary: _binary, dead: _dead, counter: _counter, env: _env, functions: _functions, baseline: _baseline, baseline_captured: _baseline_captured, tombstones: _tombstones } = move s
     match move child {
         .Some(c) => std.sys.IoChild.abort(move c),
         .None => (),
@@ -667,10 +1020,28 @@ pub fn pwsh_persistent.run_core(
     let marker: str = pwsh_persistent.marker_for(pwsh_persistent.random_marker_token(session.counter))
     let start_marker: str = pwsh_persistent.snapshot_start(marker.clone())
     let end_marker: str = pwsh_persistent.snapshot_end(marker.clone())
+    let base_start: str = pwsh_persistent.baseline_start(marker.clone())
+    let base_end: str = pwsh_persistent.baseline_end(marker.clone())
+    let old_functions: Vec<pwsh_persistent.PersistedFn> = session.functions.clone()
+    let old_baseline: Vec<pwsh_persistent.PersistedFn> = session.baseline.clone()
+    let old_tombstones: Vec<str> = session.tombstones.clone()
+    let old_captured: bool = session.baseline_captured
     let script: str = "Set-Location -LiteralPath "
     script.push(pwsh_persistent.ps_quote(start_cwd.clone()))
     script.push("\n")
     script.push(pwsh_persistent.env_restore_lines(session.env.clone()))
+    script.push(pwsh_persistent.fn_seed_lines(old_tombstones.clone(), old_functions.clone()))
+    if !old_captured {
+        // First run: capture the fresh-pwsh builtin baseline BEFORE
+        // the user command runs (restores above are empty here).
+        script.push("Write-Output \"")
+        script.push(base_start.clone())
+        script.push("\"\n")
+        script.push(pwsh_persistent.fn_dump_line())
+        script.push("Write-Output \"")
+        script.push(base_end.clone())
+        script.push("\"\n")
+    }
     script.push(command.clone())
     if !command.ends_with("\n") {
         script.push("\n")
@@ -681,33 +1052,35 @@ pub fn pwsh_persistent.run_core(
     script.push("\"\n")
     script.push("Write-Output \"CWD:$$((Get-Location).Path)\"\n")
     script.push("Get-ChildItem Env: | ForEach-Object { Write-Output \"ENV:$$($$_.Name)=$$($$_.Value)\" }\n")
+    script.push(pwsh_persistent.fn_dump_line())
     script.push("Write-Output \"")
     script.push(end_marker.clone())
     script.push(":$$__dshb_code\"\n")
     let next_counter: u64 = session.counter + 1u64
     let argv: Vec<str> = pwsh.argv_for(binary.clone(), script.clone())
     let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), start_cwd.clone(), limit_ms)
-    let pwsh_persistent.Session { child, cwd: _old_cwd, id, binary: _sess_binary, root: sess_root, dead: _dead, counter: _counter, env: _old_env } = move session
+    let pwsh_persistent.Session { child, cwd: _old_cwd, id, binary: _sess_binary, root: sess_root, dead: _dead, counter: _counter, env: _old_env, functions: _old_functions, baseline: _old_baseline, baseline_captured: _old_captured, tombstones: _old_tombstones } = move session
     match move child {
         .Some(c) => std.sys.IoChild.abort(move c),
         .None => (),
     }
     if r.error == "spawn" {
-        return (pwsh_persistent.err_outcome("Error: cannot spawn pwsh for command"), (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+        return (pwsh_persistent.err_outcome("Error: cannot spawn pwsh for command"), (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new(), functions: old_functions.clone(), baseline: old_baseline.clone(), baseline_captured: old_captured, tombstones: old_tombstones.clone() }))
     }
     if r.error == "infra" {
-        return (pwsh_persistent.err_outcome("Error: command execution failed"), (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+        return (pwsh_persistent.err_outcome("Error: command execution failed"), (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new(), functions: old_functions.clone(), baseline: old_baseline.clone(), baseline_captured: old_captured, tombstones: old_tombstones.clone() }))
     }
     let (found, code, snap_cwd, snap_env): (bool, i64, str, Vec<str>) = pwsh_persistent.parse_snapshot(r.stdout_render.clone(), start_marker.clone(), end_marker.clone())
+    let stdout_clean0: str = pwsh_persistent.strip_baseline_block(r.stdout_render.clone(), base_start.clone(), base_end.clone())
     let stdout_clean: str = if found {
-        pwsh_persistent.strip_snapshot(r.stdout_render.clone(), start_marker.clone(), end_marker.clone())
+        pwsh_persistent.strip_snapshot(stdout_clean0.clone(), start_marker.clone(), end_marker.clone())
     } else {
-        r.stdout_render.clone()
+        stdout_clean0.clone()
     }
     if r.timed_out {
         let text: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), r.exit_code, r.signal, "timeout", limit_ms)
         text.push("[pwsh session timed out and was killed; the session is dead]\n")
-        return (tools.Outcome { text, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+        return (tools.Outcome { text, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new(), functions: old_functions.clone(), baseline: old_baseline.clone(), baseline_captured: old_captured, tombstones: old_tombstones.clone() }))
     }
     if !found {
         // No snapshot trailer: the command exited the shell itself
@@ -717,8 +1090,17 @@ pub fn pwsh_persistent.run_core(
             text2.push("\n")
         }
         text2.push("[pwsh session ended: shell exited]\n")
-        return (tools.Outcome { text: text2, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+        return (tools.Outcome { text: text2, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new(), functions: old_functions.clone(), baseline: old_baseline.clone(), baseline_captured: old_captured, tombstones: old_tombstones.clone() }))
     }
+    let (base_found, base_fns): (bool, Vec<pwsh_persistent.PersistedFn>) = if old_captured {
+        (false, Vec.new())
+    } else {
+        pwsh_persistent.parse_baseline_block(r.stdout_render.clone(), base_start.clone(), base_end.clone())
+    }
+    let effective_baseline: Vec<pwsh_persistent.PersistedFn> = if base_found { base_fns.clone() } else { old_baseline.clone() }
+    let captured_now: bool = old_captured || base_found
+    let current_fns: Vec<pwsh_persistent.PersistedFn> = pwsh_persistent.parse_functions_in_snapshot(r.stdout_render.clone(), start_marker.clone())
+    let (new_functions, new_tombstones): (Vec<pwsh_persistent.PersistedFn>, Vec<str>) = pwsh_persistent.diff_functions(effective_baseline.clone(), old_functions.clone(), current_fns.clone())
     let text3: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), code, 0u64, "", limit_ms)
     let new_cwd: str = if snap_cwd.len() > 0u64 { snap_cwd.clone() } else { start_cwd.clone() }
     let truncated: bool = r.truncated
@@ -736,7 +1118,7 @@ pub fn pwsh_persistent.run_core(
             .None => (),
         }
     }
-    (tools.Outcome { text: outcome_text, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: new_cwd, root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: false, counter: next_counter, env: snap_env }))
+    (tools.Outcome { text: outcome_text, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: new_cwd, root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: false, counter: next_counter, env: snap_env, functions: new_functions, baseline: effective_baseline, baseline_captured: captured_now, tombstones: new_tombstones }))
 }
 
 
@@ -835,7 +1217,7 @@ priv fn pwsh_persistent.run_arguments_stateless(args_json: str, root: str) -> to
 pub fn pwsh_persistent.spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "pwsh_persistent",
-        description: "Run a PowerShell command in a persistent pwsh session: the working directory and $$env: variables from earlier calls carry over. Non-zero exit is reported, not an error. A timeout kills the session; start a new session afterwards. Prefer this over pwsh when later commands depend on this one's Set-Location or $$env: assignments.",
+        description: "Run a PowerShell command in a persistent pwsh session: the working directory, $$env: variables and function definitions from earlier calls carry over (aliases, variables and background jobs do not). Non-zero exit is reported, not an error. A timeout kills the session; start a new session afterwards. Prefer this over pwsh when later commands depend on this one's Set-Location, $$env: assignments or function definitions.",
         parameters: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"command\",\"description\"]}",
     }
 }
@@ -992,7 +1374,22 @@ test "pwsh persistent persists Set-Location and env when pwsh available, else na
             let (o4, s4): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s3, "{\"command\":\"(Get-Location).Path\",\"description\":\"show cwd\"}".clone(), root.clone())
             assert !o4.is_error
             assert o4.text.contains("sub")
-            pwsh_persistent.close(move s4)
+            // Function persistence: define in one run, call in the
+            // next (the function body reads the persisted $$env:FOO),
+            // delete in a third, and the fourth call must fail.
+            let (o5, s5): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s4, "{\"command\":\"function Get-Greeting { \\\"hi-$$env:FOO\\\" }\",\"description\":\"define Get-Greeting\"}".clone(), root.clone())
+            assert !o5.is_error
+            assert s5.baseline_captured
+            assert s5.functions.len() > 0u64
+            let (o6, s6): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s5, "{\"command\":\"Get-Greeting\",\"description\":\"call Get-Greeting\"}".clone(), root.clone())
+            assert !o6.is_error
+            assert o6.text.contains("hi-bar42")
+            let (o7, s7): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s6, "{\"command\":\"Remove-Item Function:Get-Greeting\",\"description\":\"delete Get-Greeting\"}".clone(), root.clone())
+            assert !o7.is_error
+            let (o8, s8): (tools.Outcome, pwsh_persistent.Session) = pwsh_persistent.run_with_session(move s7, "{\"command\":\"Get-Greeting\",\"description\":\"call deleted Get-Greeting\"}".clone(), root.clone())
+            assert !o8.text.contains("hi-bar42")
+            assert o8.text.contains("not recognized")
+            pwsh_persistent.close(move s8)
             // One-shot parity when available.
             let one: tools.Outcome = pwsh.run_in_root(root.clone(), "Write-Output pwsh-ok".clone(), "say ok".clone(), 30000u64, "".clone())
             assert !one.is_error
@@ -1009,4 +1406,126 @@ test "pwsh persistent persists Set-Location and env when pwsh available, else na
             assert named_ok
         }
     }
+}
+
+test "pwsh fn dump parse: name+b64 lines, bad lines skipped, CRLF tolerant" {
+    let b64a: str = std.enc.base64_str(std.bytes.of_str("function Get-Greeting { \"hi\" }".clone()).view_of(), std.enc.Base64.Standard)
+    let dump_region: str = "user noise\n__DSH_PWSH_FN__:Get-Greeting:${b64a}\n__DSH_PWSH_FN__:Bad-Name:!!not-b64!!\n__DSH_PWSH_FN__:NoColonHere\n__DSH_PWSH_FN__:CRLF-Fn:${b64a}\r\nplain line\n"
+    let fns: Vec<pwsh_persistent.PersistedFn> = pwsh_persistent.parse_fn_lines(dump_region.clone())
+    assert fns.len() == 2u64
+    match pwsh_persistent.fn_find(fns.clone(), "get-greeting") {
+        .Some(f) => assert f.b64def == b64a,
+        .None => assert false,
+    }
+    match pwsh_persistent.fn_find(fns.clone(), "CRLF-Fn") {
+        .Some(f) => assert f.b64def == b64a,
+        .None => assert false,
+    }
+    match pwsh_persistent.fn_find(fns.clone(), "Bad-Name") {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    assert pwsh_persistent.fn_b64_valid(b64a.clone())
+    assert !pwsh_persistent.fn_b64_valid("!!not-b64!!".clone())
+    assert !pwsh_persistent.fn_b64_valid("".clone())
+    // Dump line shape: Get-ChildItem Function:, base64 encode, prefix.
+    let dump_line: str = pwsh_persistent.fn_dump_line()
+    assert dump_line.contains("Get-ChildItem Function:")
+    assert dump_line.contains("__DSH_PWSH_FN__:")
+    assert dump_line.contains("ToBase64String")
+}
+
+test "pwsh fn baseline block parse and strip" {
+    let marker: str = pwsh_persistent.marker_for("tok123")
+    let bs: str = pwsh_persistent.baseline_start(marker.clone())
+    let be: str = pwsh_persistent.baseline_end(marker.clone())
+    let b64p: str = std.enc.base64_str(std.bytes.of_str("function prompt { 1 }".clone()).view_of(), std.enc.Base64.Standard)
+    let text: str = "${bs}\n__DSH_PWSH_FN__:prompt:${b64p}\n${be}\nuser-out\n"
+    let (found, fns): (bool, Vec<pwsh_persistent.PersistedFn>) = pwsh_persistent.parse_baseline_block(text.clone(), bs.clone(), be.clone())
+    assert found
+    assert fns.len() == 1u64
+    match pwsh_persistent.fn_find(fns.clone(), "prompt") {
+        .Some(f) => assert f.b64def == b64p,
+        .None => assert false,
+    }
+    let stripped: str = pwsh_persistent.strip_baseline_block(text.clone(), bs.clone(), be.clone())
+    assert stripped == "user-out\n"
+    let (found2, _f2): (bool, Vec<pwsh_persistent.PersistedFn>) = pwsh_persistent.parse_baseline_block("no block\n".clone(), bs.clone(), be.clone())
+    assert !found2
+    assert pwsh_persistent.strip_baseline_block("no block\n".clone(), bs.clone(), be.clone()) == "no block\n"
+}
+
+test "pwsh fn diff: baseline unchanged dropped, changed and new persisted, deletions tombstoned" {
+    let b_prompt: str = std.enc.base64_str(std.bytes.of_str("function prompt { 1 }".clone()).view_of(), std.enc.Base64.Standard)
+    let b_helper1: str = std.enc.base64_str(std.bytes.of_str("function helper { 2 }".clone()).view_of(), std.enc.Base64.Standard)
+    let b_helper2: str = std.enc.base64_str(std.bytes.of_str("function helper { 22 }".clone()).view_of(), std.enc.Base64.Standard)
+    let b_greet: str = std.enc.base64_str(std.bytes.of_str("function Get-Greeting { 3 }".clone()).view_of(), std.enc.Base64.Standard)
+    let b_gone: str = std.enc.base64_str(std.bytes.of_str("function Gone { 4 }".clone()).view_of(), std.enc.Base64.Standard)
+    let baseline: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    baseline.push(pwsh_persistent.PersistedFn { name: "prompt".clone(), b64def: b_prompt.clone() })
+    baseline.push(pwsh_persistent.PersistedFn { name: "helper".clone(), b64def: b_helper1.clone() })
+    let previous: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    previous.push(pwsh_persistent.PersistedFn { name: "Get-Greeting".clone(), b64def: b_greet.clone() })
+    previous.push(pwsh_persistent.PersistedFn { name: "Gone".clone(), b64def: b_gone.clone() })
+    let current: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    current.push(pwsh_persistent.PersistedFn { name: "prompt".clone(), b64def: b_prompt.clone() })
+    current.push(pwsh_persistent.PersistedFn { name: "helper".clone(), b64def: b_helper2.clone() })
+    current.push(pwsh_persistent.PersistedFn { name: "Get-Greeting".clone(), b64def: b_greet.clone() })
+    let (persisted, tombstones): (Vec<pwsh_persistent.PersistedFn>, Vec<str>) = pwsh_persistent.diff_functions(baseline.clone(), previous.clone(), current.clone())
+    // prompt unchanged vs baseline: not persisted. helper changed and
+    // Get-Greeting new: persisted. Gone deleted: tombstoned.
+    assert persisted.len() == 2u64
+    match pwsh_persistent.fn_find(persisted.clone(), "prompt") {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    match pwsh_persistent.fn_find(persisted.clone(), "HELPER") {
+        .Some(f) => assert f.b64def == b_helper2,
+        .None => assert false,
+    }
+    assert tombstones.len() == 1u64
+    assert tombstones.get_cloned(0u64) == Option.Some { value: "Gone".clone() }
+    // Deleting a baseline function tombstones it too.
+    let current2: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    current2.push(pwsh_persistent.PersistedFn { name: "prompt".clone(), b64def: b_prompt.clone() })
+    let (_p2, t2): (Vec<pwsh_persistent.PersistedFn>, Vec<str>) = pwsh_persistent.diff_functions(baseline.clone(), previous.clone(), current2.clone())
+    // Tombstone order: baseline deletions first, then previous-only.
+    assert t2.len() == 3u64
+    assert t2.get_cloned(0u64) == Option.Some { value: "helper".clone() }
+    assert t2.get_cloned(1u64) == Option.Some { value: "Get-Greeting".clone() }
+    assert t2.get_cloned(2u64) == Option.Some { value: "Gone".clone() }
+}
+
+test "pwsh fn seed lines: tombstones first, base64 restore quoted, unsafe names skipped" {
+    let b64a: str = std.enc.base64_str(std.bytes.of_str("function Get-Greeting { \"hi-$$x\" }".clone()).view_of(), std.enc.Base64.Standard)
+    let tombs: Vec<str> = Vec.new()
+    tombs.push("Old-Fn".clone())
+    tombs.push("bad'name".clone())
+    let fns: Vec<pwsh_persistent.PersistedFn> = Vec.new()
+    fns.push(pwsh_persistent.PersistedFn { name: "Get-Greeting".clone(), b64def: b64a.clone() })
+    fns.push(pwsh_persistent.PersistedFn { name: "Broken".clone(), b64def: "!!bad!!".clone() })
+    let seed: str = pwsh_persistent.fn_seed_lines(tombs.clone(), fns.clone())
+    assert seed.contains("Remove-Item -Path 'Function:Old-Fn' -ErrorAction SilentlyContinue")
+    assert !seed.contains("bad'name")
+    assert seed.contains("$$__dsh_fn_b64 = @('${b64a}')")
+    assert seed.contains("Invoke-Expression")
+    assert seed.contains("FromBase64String")
+    assert !seed.contains("Broken")
+    // Tombstones come before the restore block.
+    let t_idx: u64 = match try seed.find("Remove-Item".clone()) {
+        .Ok(i) => i,
+        .Err(_) => 999999u64,
+    }
+    let r_idx: u64 = match try seed.find("$$__dsh_fn_b64".clone()) {
+        .Ok(i) => i,
+        .Err(_) => 999999u64,
+    }
+    assert t_idx < r_idx
+    // Empty inputs answer empty script text.
+    assert pwsh_persistent.fn_seed_lines(Vec.new(), Vec.new()) == ""
+    assert pwsh_persistent.fn_restore_lines(Vec.new()) == ""
+    assert pwsh_persistent.tombstone_lines(Vec.new()) == ""
+    assert pwsh_persistent.fn_name_safe("Get-Greeting_2")
+    assert !pwsh_persistent.fn_name_safe("bad:name")
+    assert !pwsh_persistent.fn_name_safe("".clone())
 }

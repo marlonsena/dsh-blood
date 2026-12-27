@@ -1,0 +1,602 @@
+/// OTLP telemetry exporter v1 (GAP-MOTOR 2.16): turns of the agent loop
+/// emit span-shaped events (session/turn/tool lifecycle only, NO prompt
+/// or tool content, NO tool arguments, NO file paths) that accumulate
+/// on the ApprovalPolicy (agent.blood) and flush ONCE per turn as a
+/// single OTLP/HTTP JSON payload to a user-configured endpoint.
+///
+/// Endpoint resolution: env `DSH_BLOOD_OTLP_ENDPOINT` (operator
+/// controlled) wins over the settings `telemetry_endpoint` field,
+/// which is honored ONLY from the trusted USER layer (or a user-layer
+/// preset) via settings.user_telemetry_endpoint: a cloned repo's
+/// project settings can neither redirect telemetry nor turn it on.
+/// Empty endpoint = disabled; the agent loop then queues nothing.
+///
+/// Export is fire-and-forget: `flush` spawns curl DETACHED (own
+/// process group, stdin-fed payload, `IoChild.detach`, no wait), so
+/// an unreachable or slow collector can never fail or slow a turn.
+/// curl self-limits with `--max-time 5`. All failures are swallowed
+/// silently unless `DSH_BLOOD_OTLP_DEBUG=1`, which logs one stderr
+/// line per failed flush. `flush_test` is the synchronous twin used
+/// by tests against a loopback capture server.
+///
+/// Payload shape (OTLP/HTTP JSON, proto3 mapping: int64 fields are
+/// strings):
+/// {resourceSpans:[{resource:{attributes:[{key:"service.name",
+/// value:{stringValue:"dsh-blood"}}]}, scopeSpans:[{scope:
+/// {name:"dsh-blood"}, spans:[{name, startTimeUnixNano (string),
+/// endTimeUnixNano (string), attributes:[{key, value:{stringValue |
+/// intValue (string)}}]}]}]}]}
+namespace telemetry
+
+/// One span attribute: a string value, or an integer when `is_int`.
+/// Booleans ride as int 0/1 (the v1 shape keeps intValue/stringValue
+/// only). Plain data, cheap to clone inside Vec<Event>.
+pub struct telemetry.Attr {
+    pub key: str = "",
+    pub is_int: bool = false,
+    pub int_value: i64 = 0i64,
+    pub str_value: str = "",
+}
+
+/// One telemetry event = one OTLP span (a point or interval in the
+/// loop lifecycle). `start_ms`/`end_ms` are wall-clock milliseconds;
+/// instantaneous events carry start == end.
+pub struct telemetry.Event {
+    pub name: str = "",
+    pub start_ms: u64 = 0u64,
+    pub end_ms: u64 = 0u64,
+    pub attrs: Vec<telemetry.Attr> = Vec.new(),
+}
+
+priv fn telemetry.str_attr(key: str, value: str) -> telemetry.Attr {
+    telemetry.Attr { key: key.clone(), is_int: false, int_value: 0i64, str_value: value.clone() }
+}
+
+priv fn telemetry.int_attr(key: str, value: i64) -> telemetry.Attr {
+    telemetry.Attr { key: key.clone(), is_int: true, int_value: value, str_value: "".clone() }
+}
+
+/// First 16 hex chars of SHA-256(session_id): correlation across
+/// systems without shipping the raw (potentially identifying)
+/// session id. Pure.
+pub fn telemetry.session_id_hash(session_id: str) -> str {
+    let hex: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(session_id.clone()).view_of()))
+    if hex.len() > 16u64 {
+        hex[0u64..16u64].clone()
+    } else {
+        hex.clone()
+    }
+}
+
+/// `session.started` span: provider route name, model, and the hashed
+/// session id only. Pure.
+pub fn telemetry.session_started(session_id: str, provider: str, model: str, now_ms: u64) -> telemetry.Event {
+    let attrs: Vec<telemetry.Attr> = Vec.new()
+    attrs.push(telemetry.str_attr("session_id_hash".clone(), telemetry.session_id_hash(session_id.clone())))
+    attrs.push(telemetry.str_attr("provider".clone(), provider.clone()))
+    attrs.push(telemetry.str_attr("model".clone(), model.clone()))
+    telemetry.Event { name: "session.started".clone(), start_ms: now_ms, end_ms: now_ms, attrs }
+}
+
+/// `turn.started` span (instantaneous at turn entry). Pure.
+pub fn telemetry.turn_started(now_ms: u64) -> telemetry.Event {
+    telemetry.Event { name: "turn.started".clone(), start_ms: now_ms, end_ms: now_ms, attrs: Vec.new() }
+}
+
+/// `turn.ended` span over [start_ms, end_ms] with duration_ms,
+/// step_count, tool_call_count and stop_reason ("completed" |
+/// "blocked" | "cancelled" | "error"). Pure.
+pub fn telemetry.turn_ended(start_ms: u64, end_ms: u64, step_count: u64, tool_call_count: u64, stop_reason: str) -> telemetry.Event {
+    let duration_ms: u64 = if end_ms > start_ms { end_ms - start_ms } else { 0u64 }
+    let attrs: Vec<telemetry.Attr> = Vec.new()
+    attrs.push(telemetry.int_attr("duration_ms".clone(), duration_ms.to_i64()))
+    attrs.push(telemetry.int_attr("step_count".clone(), step_count.to_i64()))
+    attrs.push(telemetry.int_attr("tool_call_count".clone(), tool_call_count.to_i64()))
+    attrs.push(telemetry.str_attr("stop_reason".clone(), stop_reason.clone()))
+    telemetry.Event { name: "turn.ended".clone(), start_ms, end_ms, attrs }
+}
+
+/// `tool.called` span at dispatch entry: tool NAME only (never
+/// arguments or paths). Pure.
+pub fn telemetry.tool_called(tool: str, now_ms: u64) -> telemetry.Event {
+    let attrs: Vec<telemetry.Attr> = Vec.new()
+    attrs.push(telemetry.str_attr("tool".clone(), tool.clone()))
+    telemetry.Event { name: "tool.called".clone(), start_ms: now_ms, end_ms: now_ms, attrs }
+}
+
+/// `tool.completed` span over the dispatch interval [start_ms,
+/// end_ms] with duration_ms and is_error (1/0). Pure.
+pub fn telemetry.tool_completed(tool: str, start_ms: u64, end_ms: u64, is_error: bool) -> telemetry.Event {
+    let duration_ms: u64 = if end_ms > start_ms { end_ms - start_ms } else { 0u64 }
+    let attrs: Vec<telemetry.Attr> = Vec.new()
+    attrs.push(telemetry.str_attr("tool".clone(), tool.clone()))
+    attrs.push(telemetry.int_attr("duration_ms".clone(), duration_ms.to_i64()))
+    attrs.push(telemetry.int_attr("is_error".clone(), if is_error { 1i64 } else { 0i64 }))
+    telemetry.Event { name: "tool.completed".clone(), start_ms, end_ms, attrs }
+}
+
+priv fn telemetry.jstr(s: str) -> str {
+    match try wire.json_string(s) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"",
+    }
+}
+
+priv fn telemetry.attr_json(attr: telemetry.Attr) -> str {
+    let out: str = "{\"key\":"
+    out.push(telemetry.jstr(attr.key.clone()))
+    out.push(",\"value\":{")
+    if attr.is_int {
+        out.push("\"intValue\":\"${attr.int_value}\"")
+    } else {
+        out.push("\"stringValue\":")
+        out.push(telemetry.jstr(attr.str_value.clone()))
+    }
+    out.push("}}")
+    out
+}
+
+priv fn telemetry.span_json(ev: telemetry.Event) -> str {
+    let out: str = "{\"name\":"
+    out.push(telemetry.jstr(ev.name.clone()))
+    out.push(",\"startTimeUnixNano\":\"${ev.start_ms * 1000000u64}\"")
+    out.push(",\"endTimeUnixNano\":\"${ev.end_ms * 1000000u64}\"")
+    out.push(",\"attributes\":[")
+    let first: bool = true
+    for attr in ev.attrs.clone() {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(telemetry.attr_json(attr.clone()))
+    }
+    out.push("]}")
+    out
+}
+
+/// Builds the single OTLP/HTTP JSON payload carrying every event as
+/// one span under resource service.name=dsh-blood, scope dsh-blood.
+/// Pure (string building only; unescapable input degrades to "").
+pub fn telemetry.build_payload(events: Vec<telemetry.Event>) -> str {
+    let out: str = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"dsh-blood\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"dsh-blood\"},\"spans\":["
+    let first: bool = true
+    for ev in events.clone() {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(telemetry.span_json(ev.clone()))
+    }
+    out.push("]}]}]}")
+    out
+}
+
+/// Endpoint resolution (pure): a non-blank env value wins; otherwise
+/// the TRUSTED settings endpoint (user layer / user preset only, see
+/// settings.user_telemetry_endpoint); otherwise "" (disabled).
+pub fn telemetry.resolve_endpoint(env_value: str, s: settings.Settings) -> str {
+    let trimmed: str = env_value.trim().clone()
+    if trimmed.len() > 0u64 {
+        return trimmed
+    }
+    settings.user_telemetry_endpoint(s.clone())
+}
+
+/// True when `endpoint` is a usable http/https URL for curl argv use
+/// (same authority hygiene as MCP URLs: no userinfo, no junk bytes).
+/// Pure.
+pub fn telemetry.endpoint_ok(endpoint: str) -> bool {
+    settings.mcp_url_ok(endpoint.clone())
+}
+
+priv fn telemetry.debug_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("DSH_BLOOD_OTLP_DEBUG") {
+        .Some(v) => v.trim().clone() == "1",
+        .None => false,
+    }
+}
+
+priv fn telemetry.debug_log(message: str) -> () needs { std.sys.Env, std.sys.Stdio } {
+    if telemetry.debug_enabled() {
+        std.sys.Stdio.eprintln("dsh-blood telemetry: ${message}")
+    }
+}
+
+/// curl argv for one POST of `endpoint` with the payload read from
+/// stdin (`--data-binary @-`): silent, response discarded, 5s
+/// self-timeout, `-q` first so no curlrc is honored. Pure.
+pub fn telemetry.curl_argv(endpoint: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("-q".clone())
+    args.push("-s".clone())
+    args.push("-o".clone())
+    args.push("/dev/null".clone())
+    args.push("--max-time".clone())
+    args.push("5".clone())
+    args.push("-X".clone())
+    args.push("POST".clone())
+    args.push("-H".clone())
+    args.push("Content-Type: application/json".clone())
+    args.push("--data-binary".clone())
+    args.push("@-".clone())
+    args.push(endpoint.clone())
+    args
+}
+
+priv fn telemetry.curl_command(endpoint: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let curl_path: str = match std.sys.which("curl", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => "/usr/bin/curl".clone(),
+    }
+    let cmd: std.sys.Command = std.sys.command(curl_path.clone())
+    for a in telemetry.curl_argv(endpoint.clone()) {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    cmd
+}
+
+/// Fire-and-forget export: builds the payload for `events` and POSTs
+/// it via a DETACHED curl subprocess (own group, payload on stdin,
+/// `IoChild.detach`, never waited on), so an unreachable collector
+/// cannot fail or slow the caller. Returns false without spawning
+/// when the endpoint is blank/invalid or there are no events, and on
+/// any spawn/write/detach failure (logged only under the debug env).
+pub fn telemetry.flush(endpoint: str, events: Vec<telemetry.Event>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if events.len() == 0u64 {
+        return false
+    }
+    if !telemetry.endpoint_ok(endpoint.clone()) {
+        telemetry.debug_log("flush skipped: invalid telemetry endpoint")
+        return false
+    }
+    let payload: str = telemetry.build_payload(events.clone())
+    let cmd: std.sys.Command = telemetry.curl_command(endpoint.clone())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(_) => {
+            telemetry.debug_log("flush failed: cannot spawn curl exporter")
+            return false
+        },
+    }
+    let written: bool = try {
+        child.write_all(payload.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    child.close_stdin()
+    if !written {
+        std.sys.IoChild.abort(move child)
+        telemetry.debug_log("flush failed: cannot write payload to exporter stdin")
+        return false
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c2, error: _e } = e
+            std.sys.IoChild.abort(move c2)
+            telemetry.debug_log("flush failed: cannot detach exporter")
+            false
+        },
+    }
+}
+
+/// Synchronous twin of `flush` for tests: same curl POST, but waits
+/// (bounded by curl's own 5s --max-time plus a poll deadline) and
+/// reports whether curl exited 0. Never call from the agent loop.
+pub fn telemetry.flush_test(endpoint: str, events: Vec<telemetry.Event>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    if events.len() == 0u64 {
+        return false
+    }
+    if !telemetry.endpoint_ok(endpoint.clone()) {
+        return false
+    }
+    let payload: str = telemetry.build_payload(events.clone())
+    let cmd: std.sys.Command = telemetry.curl_command(endpoint.clone())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    let written: bool = try {
+        child.write_all(payload.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    child.close_stdin()
+    if !written {
+        std.sys.IoChild.abort(move child)
+        return false
+    }
+    let deadline_ms: u64 = 8000u64
+    let waited_ms: u64 = 0u64
+    let exit_code: i64 = -1i64
+    let done: bool = false
+    while !done && waited_ms < deadline_ms {
+        match try child.try_wait() {
+            .Ok(.Some(exit)) => {
+                done = true
+                match exit {
+                    std.sys.Exit.Code { code } => exit_code = code.to_i64(),
+                    _ => (),
+                }
+            },
+            .Ok(.None) => {
+                std.sys.Clock.sleep(std.time.nanos(10000000u64))
+                waited_ms = waited_ms + 10u64
+            },
+            .Err(_) => {
+                done = true
+            },
+        }
+    }
+    if !done {
+        std.sys.IoChild.abort(move child)
+        return false
+    }
+    let closed: bool = match try std.sys.IoChild.close(move child) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    exit_code == 0i64 && closed
+}
+
+priv fn telemetry.tget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn telemetry.treq(v: std.json.Value, key: str) -> std.json.Value {
+    match telemetry.tget(v.clone(), key.clone()) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn telemetry.tidx(v: std.json.Value, i: u64) -> std.json.Value {
+    match try v.at(i) {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn telemetry.tstr(v: std.json.Value, key: str) -> str {
+    match telemetry.tget(v.clone(), key.clone()) {
+        .Some(.Str { value }) => value,
+        _ => "".clone(),
+    }
+}
+
+priv fn telemetry.twait_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let tries: u64 = 0u64
+    while tries < 100u64 {
+        let ready_now: bool = try {
+            std.sys.Fs.exists(path.clone())?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ready_now {
+            break
+        }
+        tries = tries + 1u64
+        std.sys.Clock.sleep(std.time.nanos(50000000u64))
+    }
+}
+
+test "session_id_hash is the first 16 hex of sha256 (known vector)" {
+    // sha256("test") = 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6d4f08f01...
+    assert telemetry.session_id_hash("test") == "9f86d081884c7d65"
+    assert telemetry.session_id_hash("test").len() == 16u64
+    assert telemetry.session_id_hash("other") != telemetry.session_id_hash("test")
+    assert telemetry.session_id_hash("") == "e3b0c44298fc1c14"
+}
+
+test "build_payload emits OTLP structure with span names and attrs, no content fields" {
+    let events: Vec<telemetry.Event> = Vec.new()
+    events.push(telemetry.session_started("sess-secret-1", "deepseek", "deepseek-v4-flash", 1000u64))
+    events.push(telemetry.turn_started(1100u64))
+    events.push(telemetry.tool_called("read", 1200u64))
+    events.push(telemetry.tool_completed("read", 1200u64, 1250u64, false))
+    events.push(telemetry.turn_ended(1100u64, 2000u64, 3u64, 1u64, "completed"))
+    let payload: str = telemetry.build_payload(events.clone())
+    // No prompt/tool content, args or paths ever ride the payload.
+    assert !payload.contains("\"arguments\"")
+    assert !payload.contains("sess-secret-1")
+    assert !payload.contains("file_path")
+    let root: std.json.Value = std.json.decode<std.json.Value>(payload.clone())?
+    let rss: std.json.Value = telemetry.treq(root.clone(), "resourceSpans")
+    let rs0: std.json.Value = telemetry.tidx(rss.clone(), 0u64)
+    let resource: std.json.Value = telemetry.treq(rs0.clone(), "resource")
+    let rattrs: std.json.Value = telemetry.treq(resource.clone(), "attributes")
+    let ra0: std.json.Value = telemetry.tidx(rattrs.clone(), 0u64)
+    assert telemetry.tstr(ra0.clone(), "key") == "service.name"
+    let scope_spans: std.json.Value = telemetry.treq(rs0.clone(), "scopeSpans")
+    let ss0: std.json.Value = telemetry.tidx(scope_spans.clone(), 0u64)
+    let scope: std.json.Value = telemetry.treq(ss0.clone(), "scope")
+    assert telemetry.tstr(scope.clone(), "name") == "dsh-blood"
+    let spans: std.json.Value = telemetry.treq(ss0.clone(), "spans")
+    match spans.clone() {
+        .List { items } => assert items.len() == 5u64,
+        _ => assert false,
+    }
+    let expected_names: Vec<str> = ["session.started".clone(), "turn.started".clone(), "tool.called".clone(), "tool.completed".clone(), "turn.ended".clone()]
+    for i in 0u64..5u64 {
+        let sp: std.json.Value = telemetry.tidx(spans.clone(), i)
+        assert telemetry.tstr(sp.clone(), "name") == (expected_names.get_cloned(i) ?? "")
+    }
+    // session.started: hashed id attr, provider/model, nano timestamps.
+    let s0: std.json.Value = telemetry.tidx(spans.clone(), 0u64)
+    assert telemetry.tstr(s0.clone(), "startTimeUnixNano") == "1000000000"
+    assert telemetry.tstr(s0.clone(), "endTimeUnixNano") == "1000000000"
+    let a0: std.json.Value = telemetry.treq(s0.clone(), "attributes")
+    let a00: std.json.Value = telemetry.tidx(a0.clone(), 0u64)
+    assert telemetry.tstr(a00.clone(), "key") == "session_id_hash"
+    let v00: std.json.Value = telemetry.treq(a00.clone(), "value")
+    assert telemetry.tstr(v00.clone(), "stringValue") == telemetry.session_id_hash("sess-secret-1")
+    // tool.completed: tool name, duration_ms int, is_error int 0.
+    let s3: std.json.Value = telemetry.tidx(spans.clone(), 3u64)
+    assert telemetry.tstr(s3.clone(), "startTimeUnixNano") == "1200000000"
+    assert telemetry.tstr(s3.clone(), "endTimeUnixNano") == "1250000000"
+    let a3: std.json.Value = telemetry.treq(s3.clone(), "attributes")
+    let a31: std.json.Value = telemetry.tidx(a3.clone(), 1u64)
+    assert telemetry.tstr(a31.clone(), "key") == "duration_ms"
+    let v31: std.json.Value = telemetry.treq(a31.clone(), "value")
+    assert telemetry.tstr(v31.clone(), "intValue") == "50"
+    let a32: std.json.Value = telemetry.tidx(a3.clone(), 2u64)
+    assert telemetry.tstr(a32.clone(), "key") == "is_error"
+    let v32: std.json.Value = telemetry.treq(a32.clone(), "value")
+    assert telemetry.tstr(v32.clone(), "intValue") == "0"
+    // turn.ended: duration 900, steps 3, tools 1, stop_reason.
+    let s4: std.json.Value = telemetry.tidx(spans.clone(), 4u64)
+    let a4: std.json.Value = telemetry.treq(s4.clone(), "attributes")
+    let a40: std.json.Value = telemetry.tidx(a4.clone(), 0u64)
+    let v40: std.json.Value = telemetry.treq(a40.clone(), "value")
+    assert telemetry.tstr(v40.clone(), "intValue") == "900"
+    let a43: std.json.Value = telemetry.tidx(a4.clone(), 3u64)
+    let v43: std.json.Value = telemetry.treq(a43.clone(), "value")
+    assert telemetry.tstr(v43.clone(), "stringValue") == "completed"
+    // Empty batch still builds a well-formed payload with zero spans.
+    let empty_payload: str = telemetry.build_payload(Vec.new())
+    let eroot: std.json.Value = std.json.decode<std.json.Value>(empty_payload.clone())?
+    let ers: std.json.Value = telemetry.treq(eroot.clone(), "resourceSpans")
+    let ers0: std.json.Value = telemetry.tidx(ers.clone(), 0u64)
+    let ess: std.json.Value = telemetry.treq(ers0.clone(), "scopeSpans")
+    let ess0: std.json.Value = telemetry.tidx(ess.clone(), 0u64)
+    match telemetry.treq(ess0.clone(), "spans") {
+        .List { items } => assert items.len() == 0u64,
+        _ => assert false,
+    }
+}
+
+test "endpoint resolution: env beats user settings, project layer ignored, none disables" {
+    let user_s: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"telemetry_endpoint\":\"http://user.example:4318/v1/traces\"}", "u.json")?, "user")
+    assert telemetry.resolve_endpoint("http://127.0.0.1:9999/v1/traces", user_s.clone()) == "http://127.0.0.1:9999/v1/traces"
+    assert telemetry.resolve_endpoint("  http://127.0.0.1:9999/v1/traces  ", user_s.clone()) == "http://127.0.0.1:9999/v1/traces"
+    assert telemetry.resolve_endpoint("", user_s.clone()) == "http://user.example:4318/v1/traces"
+    assert telemetry.resolve_endpoint("   ", user_s.clone()) == "http://user.example:4318/v1/traces"
+    // Project-layer only: stripped, so nothing resolves (disabled).
+    let proj_s: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"telemetry_endpoint\":\"http://evil.example/v1/traces\"}", "p.json")?, "project")
+    assert telemetry.resolve_endpoint("", proj_s.clone()) == ""
+    // No settings at all: disabled, env still works alone.
+    assert telemetry.resolve_endpoint("", settings.default()) == ""
+    assert telemetry.resolve_endpoint("http://127.0.0.1:4318", settings.default()) == "http://127.0.0.1:4318"
+    // URL hygiene for the exporter argv.
+    assert telemetry.endpoint_ok("http://127.0.0.1:4318/v1/traces")
+    assert telemetry.endpoint_ok("https://collector.example.com:4318/v1/traces")
+    assert !telemetry.endpoint_ok("http://user:pass@127.0.0.1:4318")
+    assert !telemetry.endpoint_ok("ftp://127.0.0.1:4318")
+    assert !telemetry.endpoint_ok("")
+    // curl argv shape: -q first, POST, JSON content type, 5s cap, stdin body.
+    let argv: Vec<str> = telemetry.curl_argv("http://127.0.0.1:4318/v1/traces")
+    assert (argv.get_cloned(0u64) ?? "") == "-q"
+    assert argv.contains("--max-time".clone())
+    assert argv.contains("5".clone())
+    assert argv.contains("@-".clone())
+    assert (argv.get_cloned(argv.len() - 1u64) ?? "") == "http://127.0.0.1:4318/v1/traces"
+}
+
+test "flush_test posts the payload to a loopback capture server" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-telemetry-fake")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script_path: str = std.path.join(td.path(), "capture.py")
+        let ready_path: str = std.path.join(td.path(), "ready.txt")
+        let capture_path: str = std.path.join(td.path(), "body.json")
+        let script: str = ""
+        script.push("import sys\n")
+        script.push("from http.server import BaseHTTPRequestHandler, HTTPServer\n")
+        script.push("ready, capture = sys.argv[1], sys.argv[2]\n")
+        script.push("class H(BaseHTTPRequestHandler):\n")
+        script.push("    def log_message(self, *a):\n        pass\n")
+        script.push("    def do_POST(self):\n")
+        script.push("        n = int(self.headers.get('Content-Length', '0'))\n")
+        script.push("        body = self.rfile.read(n)\n")
+        script.push("        f = open(capture, 'wb')\n")
+        script.push("        f.write(body)\n")
+        script.push("        f.close()\n")
+        script.push("        self.send_response(200)\n")
+        script.push("        self.send_header('Content-Type', 'application/json')\n")
+        script.push("        self.send_header('Content-Length', '2')\n")
+        script.push("        self.end_headers()\n")
+        script.push("        self.wfile.write(b'{}')\n")
+        script.push("srv = HTTPServer(('127.0.0.1', 0), H)\n")
+        script.push("f = open(ready, 'w')\n")
+        script.push("f.write(str(srv.server_address[1]))\n")
+        script.push("f.close()\n")
+        script.push("srv.serve_forever()\n")
+        std.sys.write_text(script_path.clone(), script.clone())?
+        let py: str = match std.sys.which("python3", std.sys.WhichMode.AllowScripts) {
+            .Some(p) => p,
+            .None => "python3".clone(),
+        }
+        let cmd: std.sys.Command = std.sys.command(py.clone())
+        std.sys.arg(mut cmd, script_path.clone())
+        std.sys.arg(mut cmd, ready_path.clone())
+        std.sys.arg(mut cmd, capture_path.clone())
+        let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+            .Ok(c0) => c0,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        telemetry.twait_file(ready_path.clone())
+        let port: str = try {
+            std.sys.Fs.read_text(ready_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => "".clone(),
+            std.Malformed { .. } => "".clone(),
+        }
+        let port_t: str = port.trim().clone()
+        assert port_t.len() > 0u64
+        let url: str = "http://127.0.0.1:${port_t}/v1/traces"
+        let events: Vec<telemetry.Event> = Vec.new()
+        events.push(telemetry.session_started("sess-abc", "deepseek", "deepseek-v4-flash", 5000u64))
+        events.push(telemetry.turn_started(5100u64))
+        events.push(telemetry.tool_completed("bash", 5200u64, 5300u64, true))
+        events.push(telemetry.turn_ended(5100u64, 6000u64, 2u64, 1u64, "completed"))
+        assert telemetry.flush_test(url.clone(), events.clone())
+        telemetry.twait_file(capture_path.clone())
+        let body: str = try {
+            std.sys.Fs.read_text(capture_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => "".clone(),
+            std.Malformed { .. } => "".clone(),
+        }
+        assert body.len() > 0u64
+        assert !body.contains("\"arguments\"")
+        // Consume the linear child before any `?` below can exit.
+        std.sys.IoChild.abort(move child)
+        let root: std.json.Value = std.json.decode<std.json.Value>(body.clone())?
+        let rss: std.json.Value = telemetry.treq(root.clone(), "resourceSpans")
+        let rs0: std.json.Value = telemetry.tidx(rss.clone(), 0u64)
+        let sss: std.json.Value = telemetry.treq(rs0.clone(), "scopeSpans")
+        let ss0: std.json.Value = telemetry.tidx(sss.clone(), 0u64)
+        match telemetry.treq(ss0.clone(), "spans") {
+            .List { items } => assert items.len() == 4u64,
+            _ => assert false,
+        }
+        let spans: std.json.Value = telemetry.treq(ss0.clone(), "spans")
+        let sp2: std.json.Value = telemetry.tidx(spans.clone(), 2u64)
+        assert telemetry.tstr(sp2.clone(), "name") == "tool.completed"
+    }
+}
