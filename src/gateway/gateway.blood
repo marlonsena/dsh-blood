@@ -1125,6 +1125,23 @@ pub fn gateway.dispatch_rpc(
                 .None => args.clone(),
             }
             let mailbox_dir: str = gateway.approvals_dir(cfg.clone())
+            // Late/unknown answers must not litter the mailbox: the
+            // consult removes its .req.json when it decides (answer,
+            // timeout), so a result whose request file is gone can
+            // never be consumed. Presence of the request is the
+            // liveness signal (the GUI only answers a waterfall
+            // emitted from that request). Acknowledge idempotently
+            // without writing an orphan .res.json (exercise finding:
+            // a $$events/result queued in the backlog while a prompt
+            // parked was processed after the consult finished and
+            // left a stray result file behind).
+            let req_exists: bool = match try std.sys.Fs.exists(agent.gateway_req_path(mailbox_dir.clone(), event_id.clone())) {
+                .Ok(b) => b,
+                .Err(_) => false,
+            }
+            if !req_exists {
+                return gateway.ok_reply(rpc_id.clone(), "{}")
+            }
             let written: bool = true
             try {
                 std.sys.Fs.make_dir_all(mailbox_dir.clone())?
@@ -1942,12 +1959,35 @@ test "events/result routes the outcome into the per-request mailbox file" {
         }
         let cfg: gateway.Config = gateway.Config { session_root: root.clone() }
         let args: std.json.Value = std.json.Value.parse("{\"clientId\":\"c1\",\"eventId\":\"perm-s-1-2-3\",\"outcome\":{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-once\"}}}".clone())?
+        // The consult publishes its request file before parking; the
+        // result router only answers requests that are still live.
+        try {
+            std.sys.Fs.make_dir_all(gateway.approvals_dir(cfg.clone()))?
+            std.sys.write_text(agent.gateway_req_path(gateway.approvals_dir(cfg.clone()), "perm-s-1-2-3".clone()), "{\"eventId\":\"perm-s-1-2-3\"}".clone())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
         let reply: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "$$events/result", "r1", args.clone())
         assert reply.body.contains("\"ok\":true")
         let res_path: str = agent.gateway_res_path(gateway.approvals_dir(cfg.clone()), "perm-s-1-2-3".clone())
         let body: str = std.sys.Fs.read_text(res_path.clone())?
         assert body.contains("\"kind\":\"result\"")
         assert body.contains("allow-once")
+        // A late answer after the consult removed its request file is
+        // acked but must not recreate an orphan result file.
+        try {
+            std.sys.Fs.remove(agent.gateway_req_path(gateway.approvals_dir(cfg.clone()), "perm-s-1-2-3".clone()))?
+            std.sys.Fs.remove(res_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        let late: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "$$events/result", "r1b", args.clone())
+        assert late.body.contains("\"ok\":true")
+        let late_exists: bool = match try std.sys.Fs.exists(res_path.clone()) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        assert !late_exists
         let bad_args: std.json.Value = std.json.Value.parse("{\"clientId\":\"c1\"}".clone())?
         let bad: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "$$events/result", "r2", bad_args.clone())
         assert bad.body.contains("gateway/bad-request")

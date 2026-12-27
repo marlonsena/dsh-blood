@@ -1069,12 +1069,16 @@ pub fn web.search(query: str, max_results: u64) -> tools.Outcome needs { std.sys
     match web.curl_get(url.clone()) {
         .Err(reason) => web.err_outcome("Error: web_search failed for query '${q}': ${reason}"),
         .Ok((status, _final_url, body)) => {
-            if status != 200u64 {
+            // Any 2xx goes to the parser: DuckDuckGo answers some
+            // egress IPs with HTTP 202 plus a bot-challenge page
+            // (exercise scenario 4, curl-direct reproduced), and a
+            // 202 can also carry real results. Non-2xx names the status.
+            if status < 200u64 || status >= 300u64 {
                 return web.err_outcome("Error: web_search HTTP ${status} for query '${q}'")
             }
             let results: Vec<web.SearchResult> = web.parse_ddg_results(body.clone(), cap)
             if results.len() == 0u64 {
-                return web.err_outcome("Error: web_search found no results for '${q}' (raw response ${body.len()} chars; DuckDuckGo HTML shape may have changed or the query returned no hits)")
+                return web.err_outcome("Error: web_search found no results for '${q}' (HTTP ${status}, raw response ${body.len()} chars; DuckDuckGo HTML shape may have changed, the query returned no hits, or DDG served a bot challenge)")
             }
             let out: str = ""
             let idx: u64 = 0u64

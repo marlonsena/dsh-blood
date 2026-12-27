@@ -3150,6 +3150,43 @@ pub enum agent.RunError {
 /// in production wiring nothing flips the bash token mid-run yet:
 /// the token seam is ready, the concurrent setter is not (see the
 /// policy docs for the exact residual windows).
+/// Effective session compression for a turn: a non-empty
+/// `DSH_BLOOD_SESSION_COMPRESSION` env var wins; otherwise the
+/// layered settings for `cwd` (with `DSH_BLOOD_PRESET` applied, the
+/// same resolution the app layer reports in doctor) decide. A
+/// settings load/preset failure degrades to the zstd default for
+/// this turn instead of failing it (the app layer surfaces broken
+/// settings files on its own paths). Single resolution point, so
+/// the fresh (`open_with_mode`) and appended
+/// (`open_append_with_mode`) session paths agree.
+priv fn agent.session_compression_mode(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("DSH_BLOOD_SESSION_COMPRESSION") {
+        .Some(s) => {
+            if s.len() > 0u64 {
+                return session.mode_from_str(s)
+            }
+        },
+        .None => (),
+    }
+    let mode: str = "zstd"
+    try {
+        let s: settings.Settings = settings.load(cwd.clone())?
+        let preset: str = match std.sys.Env.var("DSH_BLOOD_PRESET") {
+            .Some(p) => p,
+            .None => "".clone(),
+        }
+        let resolved: settings.Settings = if preset.len() > 0u64 {
+            settings.with_preset(s.clone(), preset.clone())?
+        } else {
+            s.clone()
+        }
+        mode = session.mode_from_str(resolved.compression.clone())
+    } catch {
+        e => (),
+    }
+    mode
+}
+
 priv fn agent.run_once_impl(
     api_key: str,
     base_url: str,
@@ -3285,9 +3322,9 @@ priv fn agent.run_once_impl(
     })
     messages.push(wire.WireMessage { role: "user", content: user_prompt.clone() })
     let writer: session.Writer = if append {
-        session.open_append(session_root, cwd.clone(), session_id, agent.now_ms())?
+        session.open_append_with_mode(session_root, cwd.clone(), session_id, agent.now_ms(), agent.session_compression_mode(cwd.clone()))?
     } else {
-        session.open(session_root, cwd.clone(), session_id, agent.now_ms())?
+        session.open_with_mode(session_root, cwd.clone(), session_id, agent.now_ms(), agent.session_compression_mode(cwd.clone()))?
     }
     defer writer.close_quiet()
     // Plan-state derivation (phase 1): on appended turns, fold the

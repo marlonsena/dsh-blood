@@ -236,8 +236,12 @@ priv fn terminal.take_at(mut reg: Vec<terminal.Session>, idx: u64) -> terminal.S
         created_ms: reg[idx].created_ms,
         dead: true,
         buf: std.bytes.Bytes.new(),
-        base: reg[idx].base,
-        cursor: reg[idx].cursor,
+        // Empty buffer must pair with zero offsets: a copied
+        // base/cursor from the taken session leaves `from` past
+        // the (empty) buffer end, which trapped view_range on the
+        // kill-then-write dead path (exercise_tools_reach scenario 2).
+        base: 0u64,
+        cursor: 0u64,
     }
     std.mem.replace(mut reg[idx], move placeholder)
 }
@@ -386,6 +390,9 @@ priv fn terminal.render_unread(buf: std.bytes.Bytes, base: u64, cursor: u64) -> 
     let start_abs: u64 = if cursor < base { base } else { cursor }
     let unread_len: u64 = if total > start_abs { total - start_abs } else { 0u64 }
     let from: u64 = start_abs - base
+    if unread_len == 0u64 {
+        return ("".clone(), false, 0u64)
+    }
     if unread_len <= terminal.RENDER_CAP_BYTES {
         return (std.text.from_utf8_lossy(buf.view_range(from, buf.len())), false, unread_len)
     }
@@ -825,7 +832,11 @@ test "terminal kill ends the session and later writes name the dead terminal" {
         let root: str = std.path.join(td.path(), "ws")
         std.sys.Fs.make_dir_all(root.clone())?
         let (_c1, reg1): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_create", "{}".clone(), root.clone())
-        let (k1, reg2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg1, "terminal_kill", "{\"id\":\"term-1\"}".clone(), root.clone())
+        // Write before kill so cursor advances past base: the
+        // kill-then-write dead path trapped on the placeholder's
+        // copied offsets (exercise_tools_reach scenario 2 regression).
+        let (_w0, reg0): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg1, "terminal_write", "{\"id\":\"term-1\",\"input\":\"echo before-kill\"}".clone(), root.clone())
+        let (k1, reg2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg0, "terminal_kill", "{\"id\":\"term-1\"}".clone(), root.clone())
         assert !k1.is_error
         assert k1.text.contains("term-1")
         let (w1, reg3): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg2, "terminal_write", "{\"id\":\"term-1\",\"input\":\"echo nope\"}".clone(), root.clone())

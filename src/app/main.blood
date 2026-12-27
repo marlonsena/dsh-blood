@@ -10,10 +10,11 @@
 /// credential named in settings.credential (default/"": the
 /// DEEPSEEK_API_KEY fallback chain in credentials.blood: process
 /// env, then <cwd>/.dsh-blood/.env, then <cwd>/.env). It comes
-/// never from argv and is never printed. The session writer still
-/// keys session compression off DSH_BLOOD_SESSION_COMPRESSION inside
-/// session.open (agent.blood untouched); app.effective_compression
-/// resolves env > settings for reporting.
+/// never from argv and is never printed. Session compression is
+/// resolved env > settings+preset in agent.run_once_impl (the
+/// single writer-open point, both fresh and append paths);
+/// app.effective_compression resolves the same precedence for
+/// reporting.
 namespace app
 
 pub const app.VERSION: str = "0.1.0";
@@ -91,7 +92,7 @@ pub fn app.effective_session_root(s: settings.Settings) -> str needs { std.sys.E
 }
 
 /// Effective session compression (reporting; the session writer
-/// reads DSH_BLOOD_SESSION_COMPRESSION itself): env > settings >
+/// resolves the same precedence in agent.run_once_impl): env > settings >
 /// default "zstd", normalized through session.mode_from_str.
 pub fn app.effective_compression(s: settings.Settings) -> str needs { std.sys.Env } {
     let env_comp: str = app.env_value("DSH_BLOOD_SESSION_COMPRESSION")
@@ -241,9 +242,9 @@ priv fn print_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.s
     }
     let base_url: str = app.effective_base_url(s.clone())
     let model: str = app.effective_model(s.clone())
-    // Compression resolves env > settings > default here; the
-    // session writer inside agent.run_once keys off the env var
-    // itself (see header), so the resolved value is not passed on.
+    // Compression resolves env > settings+preset > default here for
+    // reporting; the session writer resolves the same precedence
+    // itself inside agent.run_once_impl (see header).
     let compression: str = app.effective_compression(s.clone())
     let _ = compression.clone()
     let root: str = app.effective_session_root(s.clone())
