@@ -2429,6 +2429,11 @@ priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, move conn: gateway.
         }
         let ev: str = event_id.clone()
         let agent_id: str = ""
+        // Ask consults (kind "ask" in the request body) surface as
+        // user-questions/request; approval consults keep the historic
+        // approval/request event name. Result routing by eventId below
+        // ($$events/result) is generic and needs no per-kind change.
+        let ev_name: str = "approval/request"
         match try std.json.Value.parse(body.clone()) {
             .Ok(v) => {
                 let from_body: str = gateway.vstr(v.clone(), "eventId")
@@ -2436,10 +2441,15 @@ priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, move conn: gateway.
                     ev = from_body
                 }
                 agent_id = gateway.vstr(v.clone(), "sessionId")
+                if gateway.vstr(v.clone(), "kind") == "ask" {
+                    ev_name = "user-questions/request"
+                }
             },
             .Err(_) => (),
         }
-        let value: str = "{\"type\":\"waterfall\",\"event\":\"approval/request\",\"eventId\":"
+        let value: str = "{\"type\":\"waterfall\",\"event\":"
+        value.push(gateway.json_string(ev_name.clone()))
+        value.push(",\"eventId\":")
         value.push(gateway.json_string(ev.clone()))
         value.push(",\"agentId\":")
         value.push(gateway.json_string(agent_id.clone()))

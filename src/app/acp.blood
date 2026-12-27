@@ -65,6 +65,18 @@
 ///   only the current prompt's events. Each prompt is still a fresh
 ///   agent run (no multi-turn history carryover yet);
 ///   MCP servers supplied to `session/new` are rejected, not mounted.
+/// - Cross-turn registries: terminal sessions, LSP servers, MCP
+///   connections and the persistent shells live in ONE
+///   `agent.RunState` owned by the server for its whole lifetime
+///   and threaded through every prompt turn
+///   (`agent.run_once_with_state`); they are closed only when the
+///   server loop exits (or by the explicit kill tools), proving
+///   the gateway-child shape too: each gateway session is its own
+///   acp child process, so the state naturally lives across that
+///   session's prompts. MCP discovery is cached in the state per
+///   settings state; a forced rediscovery needs a settings edit
+///   or a server restart. Print mode is unaffected (fresh state
+///   per invocation in the agent wrappers).
 /// - `session/list` covers sessions created on this connection only.
 ///
 /// Gateway-child mode (v2): when the process env carries
@@ -110,6 +122,12 @@ pub struct acp.Server {
     pub model: str,
     pub root: str,
     pub policy: agent.ApprovalPolicy,
+    /// Cross-turn registries owned for the server's whole
+    /// lifetime: terminal/LSP/MCP sessions and the persistent
+    /// shells survive across prompts (and across sessions of
+    /// this server, keyed by root/session inside each registry)
+    /// and close only at server exit. See the module header.
+    pub run_state: agent.RunState,
 }
 
 pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp.Server {
@@ -122,6 +140,7 @@ pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp
         model: model.clone(),
         root: root.clone(),
         policy: agent.client_policy(""),
+        run_state: agent.fresh_run_state(),
     }
 }
 
@@ -431,9 +450,9 @@ priv fn config_options_json(model: str) -> str {
     out
 }
 
-priv fn find_session(s: acp.Server, session_id: str) -> Option<acp.SessionRec> {
-    for i in 0u64..s.sessions.len() {
-        let rec: acp.SessionRec = s.sessions.get_cloned(i) ?? acp.SessionRec {}
+priv fn find_session(sessions: Vec<acp.SessionRec>, session_id: str) -> Option<acp.SessionRec> {
+    for i in 0u64..sessions.len() {
+        let rec: acp.SessionRec = sessions.get_cloned(i) ?? acp.SessionRec {}
         if rec.session_id == session_id {
             return Option.Some { value: rec }
         }
@@ -831,6 +850,25 @@ priv fn initialize_result() -> str {
     out
 }
 
+/// Consumes a whole server at scope exit: closes its cross-turn
+/// run state (only if still live entries remain; the fresh
+/// placeholder closes as a no-op) and discards the plain framing
+/// fields. Test scopes register this with `defer` right after
+/// `new_server`, and the run loop calls it once at exit.
+priv fn acp.consume_server(move s: acp.Server) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let acp.Server { sessions, counter, api_key, credential_error, base_url, model, root, policy, run_state } = move s
+    let _ = sessions
+    let _ = counter
+    let _ = api_key
+    let _ = credential_error
+    let _ = base_url
+    let _ = model
+    let _ = root
+    let _ = policy
+    agent.close_run_state(move run_state)
+}
+
+
 /// Handles one prompt request after validation: runs the agent loop under
 /// the server approval policy (client-mediated in ACP mode), replays
 /// committed updates, and appends the `session/prompt` result line.
@@ -839,7 +877,10 @@ priv fn initialize_result() -> str {
 /// returned by the loop is persisted on BOTH the Ok and the Err path
 /// (N2): a failed turn never rolls back to the pre-turn clone, so
 /// `perm-<n>` ids are never reused and already-consumed buffered lines
-/// are never re-dispatched. A transport `Cancelled` failure settles
+/// are never re-dispatched; the server run state likewise rides
+/// back on every path (untouched on the early validation returns,
+/// evolved by the turn on the run path) so terminal/LSP/MCP
+/// sessions survive across prompts. A transport `Cancelled` failure settles
 /// the prompt as stopReason `cancelled`, not an error. Session
 /// wiring: ONE file per ACP session — the session id itself is the
 /// session-file id; the first prompt creates
@@ -848,28 +889,35 @@ priv fn initialize_result() -> str {
 /// stamped as turn `prompt_count + 1`. `session/list` and
 /// `session/resume` therefore keep mapping one record to one file.
 priv fn run_prompt(
-    s: acp.Server,
+    mut s: acp.Server,
     id_token: str,
     rec: acp.SessionRec,
     params: std.json.Value,
 ) -> (Vec<str>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let out: Vec<str> = Vec.new()
+    let run_state: agent.RunState = std.mem.replace(mut s.run_state, agent.fresh_run_state())
     let pol: agent.ApprovalPolicy = s.policy.clone()
     pol.session_id = rec.session_id.clone()
     pol.cancelled = false
     if s.api_key.len() == 0u64 {
         let msg: str = if s.credential_error.len() > 0u64 { s.credential_error.clone() } else { "DEEPSEEK_API_KEY is not set".clone() }
         out.push(acp.error_line(id_token, acp.ERR_INTERNAL, msg))
+        let placeholder: agent.RunState = std.mem.replace(mut s.run_state, move run_state)
+        agent.close_run_state(move placeholder)
         return (out, pol)
     }
     let prompt: str = acp.prompt_text(params.clone())
     let (attachments, att_err): (Vec<wire.AttachmentRef>, str) = acp.prompt_attachments(params.clone())
     if att_err.len() > 0u64 {
         out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, att_err.clone()))
+        let placeholder: agent.RunState = std.mem.replace(mut s.run_state, move run_state)
+        agent.close_run_state(move placeholder)
         return (out, pol)
     }
     if prompt.len() == 0u64 && attachments.len() == 0u64 {
         out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "prompt has no text content"))
+        let placeholder: agent.RunState = std.mem.replace(mut s.run_state, move run_state)
+        agent.close_run_state(move placeholder)
         return (out, pol)
     }
     let internal_id: str = rec.session_id.clone()
@@ -880,7 +928,7 @@ priv fn run_prompt(
     // N2: the loop returns the advanced policy inside the same result
     // on Ok and Err alike; persist it unconditionally (no pre-turn
     // clone-restore on failure).
-    let (r, p2): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending_attachments(
+    let (r, p2, st2): (Result<str, agent.RunError>, agent.ApprovalPolicy, agent.RunState) = agent.run_once_with_state(
         s.api_key.clone(),
         s.base_url.clone(),
         rec.model.clone(),
@@ -890,7 +938,9 @@ priv fn run_prompt(
         prompt.clone(),
         attachments.clone(),
         pol.clone(),
+        true,
         rec.prompt_count + 1u64,
+        move run_state,
     )
     pol = p2.clone()
     match r {
@@ -909,10 +959,14 @@ priv fn run_prompt(
     }
     if cancelled_call {
         out.push(acp.result_line(id_token, "{\"stopReason\":\"cancelled\"}"))
+        let placeholder: agent.RunState = std.mem.replace(mut s.run_state, move st2)
+        agent.close_run_state(move placeholder)
         return (out, pol)
     }
     if err_msg.len() > 0u64 {
         out.push(acp.error_line(id_token, acp.ERR_INTERNAL, err_msg.clone()))
+        let placeholder: agent.RunState = std.mem.replace(mut s.run_state, move st2)
+        agent.close_run_state(move placeholder)
         return (out, pol)
     }
     let (updates, stop_reason): (Vec<str>, str) = acp.updates_from_log(
@@ -931,6 +985,8 @@ priv fn run_prompt(
     result.push(acp.js(stop_reason.clone()))
     result.push("}")
     out.push(acp.result_line(id_token, result))
+    let placeholder: agent.RunState = std.mem.replace(mut s.run_state, move st2)
+    agent.close_run_state(move placeholder)
     (out, pol)
 }
 
@@ -995,7 +1051,7 @@ pub fn acp.Server.handle_line(
                         // the gateway session file.
                         let supplied: str = acp.jstr(params.clone(), "sessionId")
                         let session_id: str = ""
-                        match acp.find_session(s.clone(), supplied.clone()) {
+                        match acp.find_session(s.sessions.clone(), supplied.clone()) {
                             .Some(_) => {
                                 if supplied.len() > 0u64 && acp.valid_supplied_session_id(supplied.clone()) {
                                     session_id = supplied.clone()
@@ -1015,7 +1071,7 @@ pub fn acp.Server.handle_line(
                                 std.os.Errno { .. } => session_id = "acp-${s.counter}",
                             }
                         }
-                        let already: bool = match acp.find_session(s.clone(), session_id.clone()) {
+                        let already: bool = match acp.find_session(s.sessions.clone(), session_id.clone()) {
                             .Some(_) => true,
                             .None => false,
                         }
@@ -1082,7 +1138,7 @@ pub fn acp.Server.handle_line(
                 },
                 "session/resume" => {
                     let session_id: str = acp.jstr(params.clone(), "sessionId")
-                    match acp.find_session(s.clone(), session_id.clone()) {
+                    match acp.find_session(s.sessions.clone(), session_id.clone()) {
                         .Some(rec) => {
                             let result: str = "{\"configOptions\":"
                             result.push(acp.config_options_json(rec.model.clone()))
@@ -1096,7 +1152,7 @@ pub fn acp.Server.handle_line(
                 },
                 "session/close" => {
                     let session_id: str = acp.jstr(params.clone(), "sessionId")
-                    match acp.find_session(s.clone(), session_id.clone()) {
+                    match acp.find_session(s.sessions.clone(), session_id.clone()) {
                         .Some(_) => {
                             s.sessions = acp.without_session(s.sessions.clone(), session_id.clone())
                             out.push(acp.result_line(id_token, "{}"))
@@ -1110,7 +1166,7 @@ pub fn acp.Server.handle_line(
                     let session_id: str = acp.jstr(params.clone(), "sessionId")
                     let config_id: str = acp.jstr(params.clone(), "configId")
                     let value: str = acp.jstr(params.clone(), "value")
-                    match acp.find_session(s.clone(), session_id.clone()) {
+                    match acp.find_session(s.sessions.clone(), session_id.clone()) {
                         .None => {
                             out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "unknown session: ${session_id}"))
                         },
@@ -1137,12 +1193,12 @@ pub fn acp.Server.handle_line(
                 },
                 "session/prompt" => {
                     let session_id: str = acp.jstr(params.clone(), "sessionId")
-                    match acp.find_session(s.clone(), session_id.clone()) {
+                    match acp.find_session(s.sessions.clone(), session_id.clone()) {
                         .None => {
                             out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "unknown session: ${session_id}"))
                         },
                         .Some(rec) => {
-                            let (lines, pol): (Vec<str>, agent.ApprovalPolicy) = acp.run_prompt(s.clone(), id_token.clone(), rec.clone(), params.clone())
+                            let (lines, pol): (Vec<str>, agent.ApprovalPolicy) = acp.run_prompt(mut s, id_token.clone(), rec.clone(), params.clone())
                             s.policy = pol.clone()
                             for l in lines {
                                 out.push(l.clone())
@@ -1659,6 +1715,13 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
             .Err(_) => (),
         }
     }
+    // Server exit: close the cross-turn registries exactly once
+    // (terminal sessions, LSP servers, MCP connections and the
+    // persistent shells threaded through every prompt of this
+    // server's lifetime). This is the ONLY close of the run
+    // state on the ACP path; explicit kill tools may close
+    // individual entries mid-run.
+    acp.consume_server(move srv)
     exit_code
 }
 
@@ -1724,9 +1787,36 @@ test "drain_lines splits complete lines and keeps the partial tail" {
     assert (lines2.get_cloned(0u64) ?? "") == "done"
 }
 
+test "server owns cross-prompt run state kept through error prompts" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let srv: acp.Server = acp.new_server("", "http://127.0.0.1:9", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
+        assert srv.run_state.terms.len() == 0u64
+        assert srv.run_state.lsps.len() == 0u64
+        assert srv.run_state.mcps.len() == 0u64
+        let out_new: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}")
+        assert out_new.len() == 1u64
+        let sid: str = acp.result_session_id(out_new.get_cloned(0u64) ?? "")
+        assert sid.len() > 0u64
+        let prompt_line: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}"
+        // Empty key: both prompts fail at validation, before any
+        // turn runs; the server-owned run state rides back
+        // untouched and stays usable across the two prompts.
+        let out1: Vec<str> = srv.handle_line(prompt_line.clone())
+        assert out1.len() == 1u64
+        assert (out1.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY")
+        let out2: Vec<str> = srv.handle_line(prompt_line.clone())
+        assert out2.len() == 1u64
+        assert (out2.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY")
+        assert srv.run_state.mcps.len() == 0u64
+        assert !srv.run_state.mcp_discovered
+    }
+}
+
 test "initialize answers protocol version 1 and echoes numeric and string ids" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         let out: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}")
         assert out.len() == 1u64
         let line: str = out.get_cloned(0u64) ?? ""
@@ -1795,6 +1885,7 @@ test "prompt image ingest rejects decoded bytes over the 5MiB cap" {
 test "session lifecycle: new, list, resume, set_config_option, close" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         let bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"relative/path\",\"mcpServers\":[]}}")
         assert (bad.get_cloned(0u64) ?? "").contains("\"code\":-32602")
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/proj\",\"mcpServers\":[]}}")
@@ -1828,6 +1919,7 @@ test "session lifecycle: new, list, resume, set_config_option, close" {
 test "session/new twice mints distinct s-<pid>-<ns>-<16hex> ids; list and resume keep working" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         let first: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/a\",\"mcpServers\":[]}}")
         let sid1: str = acp.result_session_id(first.get_cloned(0u64) ?? "")
         let second: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/b\",\"mcpServers\":[]}}")
@@ -1853,6 +1945,7 @@ test "session/new twice mints distinct s-<pid>-<ns>-<16hex> ids; list and resume
 test "prompt dispatch validates session and API key without network" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         let unknown: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"acp-9\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
         assert (unknown.get_cloned(0u64) ?? "").contains("\"code\":-32602")
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
@@ -1868,6 +1961,7 @@ test "prompt dispatch validates session and API key without network" {
 test "missing credential at start: initialize ok, prompt fails -32603 with typed error" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "settings-model", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         srv.credential_error = "credentials: credential 'default' resolves to env var DEEPSEEK_API_KEY, which is not set (checked process env, project .env, cwd .env)"
         let init: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}")
         assert init.len() == 1u64
@@ -1892,6 +1986,7 @@ test "missing credential at start: initialize ok, prompt fails -32603 with typed
 test "cancel is a silent notification; unknown methods and bad JSON answer errors" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
         assert acp.is_new_session_id_format(sid.clone())
@@ -2035,6 +2130,7 @@ test "approval_policy_for_env: mailbox selects gateway policy, others keep clien
 test "session/new with supplied sessionId uses it verbatim and idempotently" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "m", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"sessionId\":\"gw-sess-1\",\"mcpServers\":[]}}")
         assert (created.get_cloned(0u64) ?? "").contains("\"sessionId\":\"gw-sess-1\"")
         let again: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"sessionId\":\"gw-sess-1\",\"mcpServers\":[]}}")
@@ -2049,6 +2145,7 @@ test "session/new with supplied sessionId uses it verbatim and idempotently" {
 test "server defaults to client-mediated approval; cancel sets flag and next prompt clears it" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         assert srv.policy.mode == "client"
         assert !srv.policy.cancelled
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
@@ -2073,6 +2170,7 @@ test "failed prompt persists the advanced policy (no perm-id reuse, buffer kept)
         // turn (no network): the prompt settles as ERR_INTERNAL, and
         // the policy the turn carried back must be the persisted one.
         let srv: acp.Server = acp.new_server("sk-test", "http://127.0.0.1:9", "deepseek-v4-flash", "")
+        defer acp.consume_server(move srv)
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
         assert sid.len() > 0u64
@@ -2102,6 +2200,7 @@ test "failed prompt persists the advanced policy (no perm-id reuse, buffer kept)
 test "session/cancel for another session is ignored once the policy names one" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        defer acp.consume_server(move srv)
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
         assert sid.len() > 0u64
@@ -2154,6 +2253,7 @@ test "three ACP prompts append to exactly one session file with contiguous seq" 
         // of the turn are written: the prompts settle as internal
         // errors, but the file wiring under test is fully exercised.
         let srv: acp.Server = acp.new_server("sk-test", "bogus://x", "deepseek-v4-flash", root.clone())
+        defer acp.consume_server(move srv)
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${cwd}\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
         assert sid.len() > 0u64
@@ -2219,6 +2319,7 @@ test "ACP prompt via open_append recovers a torn-tail session file" {
         let root: str = td.path()
         let cwd: str = td.path()
         let srv: acp.Server = acp.new_server("sk-test", "bogus://x", "deepseek-v4-flash", root.clone())
+        defer acp.consume_server(move srv)
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${cwd}\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
         assert sid.len() > 0u64
@@ -2267,6 +2368,7 @@ test "session/list enriches readable sessions with a stored title over the heuri
         let root: str = td.path()
         let cwd: str = td.path()
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", root.clone())
+        defer acp.consume_server(move srv)
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${cwd}\",\"mcpServers\":[]}}")
         let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
         assert sid.len() > 0u64

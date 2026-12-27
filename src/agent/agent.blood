@@ -467,6 +467,17 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
     // workflow.blood's parsers (steps array shape/count/caps, mode,
     // ralph prompt/caps); a parse error here is a named tool error
     // before approval, exactly like the per-tool branches above.
+    if tool == "ask_user" {
+        // ask_user: question required non-blank; options optional
+        // (max 8, unique non-blank ids, label required; an option
+        // without id uses its label as id); allow_free_text optional
+        // bool (default true). parse_ask_args is the single parser
+        // the dispatch arm also uses, so validation cannot drift.
+        match agent.parse_ask_args(arguments.clone()) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    }
     if tool == "workflow" {
         match workflow.parse_args(arguments.clone()) {
             .Err(e) => return Result.Err(e),
@@ -1867,6 +1878,669 @@ pub fn agent.consult_approval(policy_in: agent.ApprovalPolicy, call: wire.ToolCa
     }
 }
 
+/// --- ask_user consult (interaction) -------------------------------------
+///
+/// Upstream evidence (packages/interaction/tool-ask-user + user-questions
+/// in deepseek-harness): the model-facing tool there is named
+/// `ask_user_question` with `questions: [{id, question, header?,
+/// options?: [{label, description?}], multi_select?}]` and the answer
+/// is `{answers: [{id, selected: [labels], custom?}]}` rendered as JSON
+/// text. The upstream ACP bridge (packages/acp) registers NO
+/// user-questions answerer: its only agent-to-client request channel is
+/// `session/request_permission` (approval). So blood's single-question
+/// `ask_user` reuses that real ACP channel with a `kind: "ask"`
+/// discriminator inside `toolCall.rawInput`: the question rides in
+/// `toolCall.title`, the offered options become the request options
+/// (`optionId` = option id, `name` = label), and the standard
+/// `selected` outcome answers. Free text over ACP cannot ride the
+/// standard outcome, so the parser additionally accepts extended
+/// `custom`/`answer`/`text` fields when a client sends them; official
+/// clients that only send `optionId` still work for choice questions.
+/// Gateway mode publishes a mailbox request file with `kind: "ask"`
+/// (the gateway forwards it as a `user-questions/request` waterfall
+/// event; `$events/result` routing by eventId is generic) and the
+/// answer value may be an option id/label, a `{selected, custom}`
+/// object (upstream answer-item shape), or free text. Print mode
+/// (`allow_all`) reads one stdin line as free text (options ignored).
+/// `reject_all` never prompts. Answers are never cached. An empty
+/// return string means "user did not answer" (cancel, reject,
+/// timeout, EOF, or no transport configured).
+/// One offered choice for `ask_user`: stable `id` echoed by transports
+/// that speak ids (ACP `optionId`, gateway values), human `label`
+/// returned to the model as the answer text.
+pub struct agent.AskOption {
+    pub id: str = "",
+    pub label: str = "",
+}
+
+/// Parsed `ask_user` arguments (single parser shared by validate_args
+/// and the dispatch arm).
+pub struct agent.AskArgs {
+    pub question: str = "",
+    pub options: Vec<agent.AskOption> = Vec.new(),
+    pub allow_free_text: bool = true,
+}
+
+/// Parses raw `ask_user` arguments JSON `{"question": "...",
+/// "options": [{"id": "...", "label": "..."}], "allow_free_text":
+/// true}`. `question` is required non-blank; `options` is optional,
+/// capped at 8, each entry needs a non-blank `label` (`id` optional:
+/// defaults to the label, bridging the upstream label-only option
+/// shape) with unique non-blank ids (`reject-once` is reserved for
+/// the ACP cancel option); `allow_free_text` defaults to true.
+pub fn agent.parse_ask_args(arguments: str) -> Result<agent.AskArgs, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for ask_user must be a JSON object"),
+    }
+    let question: str = match agent.req_string_arg(root.clone(), "question", true) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let allow_free_text: bool = match agent.opt_bool_arg(root.clone(), "allow_free_text", true) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let options: Vec<agent.AskOption> = Vec.new()
+    match agent.aget(root.clone(), "options") {
+        .Some(.List { items }) => {
+            if items.len() > 8u64 {
+                return Result.Err("Error: tool arguments: field 'options' must have at most 8 options")
+            }
+            let list_val: std.json.Value = .List { items: items.clone() }
+            for i in 0u64..items.len() {
+                let item: std.json.Value = match try list_val.at(i) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                match item {
+                    .Object { .. } => {
+                        let label: str = agent.astr(item.clone(), "label")
+                        if label.trim().len() == 0u64 {
+                            return Result.Err("Error: tool arguments: field 'options[${i}]' needs a non-blank 'label'")
+                        }
+                        let mut_id: str = agent.astr(item.clone(), "id")
+                        if mut_id.trim().len() == 0u64 {
+                            mut_id = label.clone()
+                        }
+                        if mut_id == "reject-once" {
+                            return Result.Err("Error: tool arguments: field 'options[${i}]' id 'reject-once' is reserved for cancel")
+                        }
+                        for seen in options.clone() {
+                            if seen.id == mut_id {
+                                return Result.Err("Error: tool arguments: field 'options' has duplicate id '${mut_id}'")
+                            }
+                        }
+                        options.push(agent.AskOption { id: mut_id.clone(), label: label.clone() })
+                    },
+                    _ => return Result.Err("Error: tool arguments: field 'options[${i}]' must be an object with id and label"),
+                }
+            }
+        },
+        .Some(_) => return Result.Err("Error: tool arguments: field 'options' must be an array"),
+        .None => (),
+    }
+    Result.Ok(agent.AskArgs { question, options, allow_free_text })
+}
+
+/// Answer text for one selected token: the label when the token names
+/// an offered option id or label, else the token itself (a client may
+/// answer with the label verbatim). Pure.
+pub fn agent.ask_option_label(options: Vec<agent.AskOption>, token: str) -> str {
+    for opt in options.clone() {
+        if opt.id == token || opt.label == token {
+            return opt.label.clone()
+        }
+    }
+    token.clone()
+}
+
+/// Extracts answer text from one answer value in any transport shape:
+/// a bare string (option id, label, or free text); an object with
+/// `optionId` (ACP/gateway selection; legacy allow tokens mean no
+/// textual answer), `selected` (string or string list; upstream
+/// answer-item shape, also under `answers[0]`), `custom`, `answer`,
+/// `text`, or `value` (recursive). Selected labels and custom text
+/// are joined with ", " in that order. Booleans/null yield "".
+/// Pure.
+pub fn agent.ask_value_answer(v: std.json.Value, options: Vec<agent.AskOption>) -> str {
+    match v.clone() {
+        .Str { value } => agent.ask_option_label(options.clone(), value.clone()),
+        .List { items } => {
+            let list_val: std.json.Value = .List { items: items.clone() }
+            let out: str = ""
+            let first: bool = true
+            for i in 0u64..items.len() {
+                let item: std.json.Value = match try list_val.at(i) {
+                    .Ok(x) => x.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                let piece: str = agent.ask_value_answer(item.clone(), options.clone())
+                if piece.len() > 0u64 {
+                    if !first {
+                        out.push(", ")
+                    }
+                    out.push(piece.clone())
+                    first = false
+                }
+            }
+            out
+        },
+        .Object { .. } => {
+            let opt_id: str = agent.astr(v.clone(), "optionId")
+            if opt_id == "allow-once" || opt_id == "allow-always" {
+                return ""
+            }
+            if opt_id.len() > 0u64 && opt_id != "reject-once" {
+                return agent.ask_option_label(options.clone(), opt_id.clone())
+            }
+            let out: str = ""
+            let first: bool = true
+            match agent.aget(v.clone(), "selected") {
+                .Some(sel) => {
+                    let piece: str = agent.ask_value_answer(sel.clone(), options.clone())
+                    if piece.len() > 0u64 {
+                        out.push(piece.clone())
+                        first = false
+                    }
+                },
+                .None => (),
+            }
+            match agent.aget(v.clone(), "answers") {
+                .Some(.List { items }) => {
+                    if items.len() > 0u64 {
+                        let list_val: std.json.Value = .List { items: items.clone() }
+                        let head: std.json.Value = match try list_val.at(0u64) {
+                            .Ok(x) => x.clone(),
+                            .Err(_) => std.json.Value.Null,
+                        }
+                        let piece: str = agent.ask_value_answer(head.clone(), options.clone())
+                        if piece.len() > 0u64 {
+                            if !first {
+                                out.push(", ")
+                            }
+                            out.push(piece.clone())
+                            first = false
+                        }
+                    }
+                },
+                .Some(other) => {
+                    let piece: str = agent.ask_value_answer(other.clone(), options.clone())
+                    if piece.len() > 0u64 {
+                        if !first {
+                            out.push(", ")
+                        }
+                        out.push(piece.clone())
+                        first = false
+                    }
+                },
+                .None => (),
+            }
+            for key in ["custom", "answer", "text"] {
+                let piece: str = agent.astr(v.clone(), key)
+                if piece.len() > 0u64 {
+                    if !first {
+                        out.push(", ")
+                    }
+                    out.push(piece.clone())
+                    first = false
+                }
+            }
+            if out.len() == 0u64 {
+                match agent.aget(v.clone(), "value") {
+                    .Some(inner) => return agent.ask_value_answer(inner.clone(), options.clone()),
+                    .None => (),
+                }
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+/// Parses a candidate client (ACP) ask response against the pending
+/// request id. Returns (matched, answer): matched=false means "not
+/// the answer to this request, keep waiting" (the caller preserves
+/// the line); matched=true with answer "" is a definitive no-answer
+/// (reject-once, cancelled outcome, error reply, or an unrecognizable
+/// outcome). Standard shape: `result.outcome` `{outcome: "selected",
+/// optionId}`; extended free text rides `result.custom`/`answer`/
+/// `text` or a bare string `result`. Pure.
+pub fn agent.parse_ask_response(line: str, expected_id: str, options: Vec<agent.AskOption>) -> (bool, str) {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .None => (false, "".clone()),
+        .Some(v) => {
+            let id_ok: bool = match agent.aget(v.clone(), "id") {
+                .Some(.Str { value }) => value == expected_id,
+                .Some(.Number { value }) => value.text.clone() == expected_id,
+                _ => false,
+            }
+            if !id_ok {
+                return (false, "".clone())
+            }
+            if agent.aget(v.clone(), "error").clone() is Option.Some { .. } {
+                return (true, "".clone())
+            }
+            match agent.aget(v.clone(), "result") {
+                .Some(result) => {
+                    match agent.aget(result.clone(), "outcome") {
+                        .Some(outcome) => {
+                            let kind: str = agent.astr(outcome.clone(), "outcome")
+                            if kind == "selected" {
+                                let opt: str = agent.astr(outcome, "optionId")
+                                if opt == "reject-once" {
+                                    return (true, "".clone())
+                                }
+                                (true, agent.ask_option_label(options.clone(), opt.clone()))
+                            } else {
+                                (true, "".clone())
+                            }
+                        },
+                        .None => (true, agent.ask_value_answer(result.clone(), options.clone())),
+                    }
+                },
+                .None => (true, "".clone()),
+            }
+        },
+    }
+}
+
+/// Builds the agent-to-client `session/request_permission` request
+/// for one ask (`kind: "ask"` discriminator in rawInput; question in
+/// title; offered options as the request options plus a reject-once
+/// cancel option). Pure.
+pub fn agent.build_ask_permission_request(id_token: str, session_id: str, question: str, options: Vec<agent.AskOption>) -> str {
+    let raw: str = "{\"kind\":\"ask\",\"question\":"
+    raw.push(agent.pjs(question.clone()))
+    raw.push(",\"allowFreeText\":true,\"options\":[")
+    let first: bool = true
+    for opt in options.clone() {
+        if !first {
+            raw.push(",")
+        }
+        raw.push("{\"id\":")
+        raw.push(agent.pjs(opt.id.clone()))
+        raw.push(",\"label\":")
+        raw.push(agent.pjs(opt.label.clone()))
+        raw.push("}")
+        first = false
+    }
+    raw.push("]}")
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(agent.pjs(id_token.clone()))
+    out.push(",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":")
+    out.push(agent.pjs(session_id.clone()))
+    out.push(",\"toolCall\":{\"toolCallId\":")
+    out.push(agent.pjs(id_token.clone()))
+    out.push(",\"title\":")
+    out.push(agent.pjs(question.clone()))
+    out.push(",\"rawInput\":")
+    out.push(raw.clone())
+    out.push("},\"options\":[")
+    let first2: bool = true
+    for opt in options.clone() {
+        if !first2 {
+            out.push(",")
+        }
+        out.push("{\"optionId\":")
+        out.push(agent.pjs(opt.id.clone()))
+        out.push(",\"name\":")
+        out.push(agent.pjs(opt.label.clone()))
+        out.push(",\"kind\":\"allow_once\"}")
+        first2 = false
+    }
+    if !first2 {
+        out.push(",")
+    }
+    out.push("{\"optionId\":\"reject-once\",\"name\":\"Cancel\",\"kind\":\"reject_once\"}")
+    out.push("]}}")
+    out
+}
+
+/// Event id with nonce for one gateway ask consult:
+/// `ask-<session>-<n>-<started_ms>-<nonce>`. Pure.
+pub fn agent.ask_event_id_nonce(session_id: str, n: u64, started_ms: u64, nonce: str) -> str {
+    "ask-${agent.sanitize_mailbox_id(session_id.clone())}-${n}-${started_ms}-${agent.sanitize_mailbox_id(nonce.clone())}"
+}
+
+/// Builds the mailbox request file body for one gateway ask consult:
+/// the gateway forwards this verbatim as the `user-questions/request`
+/// waterfall `request` (it keys the event name off `kind: "ask"`).
+/// Pure.
+pub fn agent.build_gateway_ask_request_file_at(event_id: str, session_id: str, question: str, options: Vec<agent.AskOption>, started_ms: u64) -> str {
+    let out: str = "{\"eventId\":"
+    out.push(agent.pjs(event_id.clone()))
+    out.push(",\"sessionId\":")
+    out.push(agent.pjs(session_id.clone()))
+    if started_ms > 0u64 {
+        out.push(",\"startedMs\":${started_ms}")
+    }
+    out.push(",\"kind\":\"ask\"")
+    out.push(",\"tool\":\"ask_user\"")
+    out.push(",\"title\":")
+    out.push(agent.pjs(question.clone()))
+    out.push(",\"question\":")
+    out.push(agent.pjs(question.clone()))
+    out.push(",\"allowFreeText\":true")
+    out.push(",\"options\":[")
+    let first: bool = true
+    for opt in options.clone() {
+        if !first {
+            out.push(",")
+        }
+        out.push("{\"id\":")
+        out.push(agent.pjs(opt.id.clone()))
+        out.push(",\"label\":")
+        out.push(agent.pjs(opt.label.clone()))
+        out.push("}")
+        first = false
+    }
+    out.push("]}")
+    out
+}
+
+/// Parses a gateway ask result-file body for ONE specific consult:
+/// `eventId`/`startedMs` cross-checks mirror `gateway_result_for3`
+/// (when present they must match exactly); the answer value goes
+/// through `ask_value_answer`. Returns (matched, answer): shapeless
+/// bodies keep polling (matched=false, a torn write may be
+/// mid-flight); `next`/`rejected` kinds are a definitive no-answer.
+/// Pure.
+pub fn agent.parse_gateway_ask_result(text: str, expected_event_id: str, started_ms: u64, options: Vec<agent.AskOption>) -> (bool, str) {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(text.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .Some(v) => {
+            match agent.aget(v.clone(), "eventId") {
+                .Some(.Str { value }) => {
+                    if value != expected_event_id.clone() {
+                        return (false, "".clone())
+                    }
+                },
+                .Some(_) => return (false, "".clone()),
+                .None => (),
+            }
+            match agent.aget(v.clone(), "startedMs") {
+                .Some(.Number { value }) => {
+                    let got: u64 = try {
+                        std.num.parse_u64(value.text.clone())?
+                    } catch {
+                        std.Malformed { .. } => return (false, "".clone()),
+                        std.Overflow { .. } => return (false, "".clone()),
+                    }
+                    if got != started_ms {
+                        return (false, "".clone())
+                    }
+                },
+                .Some(_) => return (false, "".clone()),
+                .None => (),
+            }
+            let outcome: std.json.Value = match agent.aget(v.clone(), "outcome") {
+                .Some(o) => o,
+                .None => v.clone(),
+            }
+            let kind: str = agent.astr(outcome.clone(), "kind")
+            if kind == "result" {
+                match agent.aget(outcome.clone(), "value") {
+                    .Some(value) => (true, agent.ask_value_answer(value.clone(), options.clone())),
+                    .None => (true, "".clone()),
+                }
+            } else if kind == "next" || kind == "rejected" {
+                (true, "".clone())
+            } else if kind.len() == 0u64 {
+                let ans: str = agent.ask_value_answer(outcome.clone(), options.clone())
+                if ans.len() > 0u64 {
+                    (true, ans.clone())
+                } else {
+                    (false, "".clone())
+                }
+            } else {
+                (true, "".clone())
+            }
+        },
+        .None => (false, "".clone()),
+    }
+}
+
+/// Consults the policy for one `ask_user` question and returns the
+/// answer text plus the evolved policy (request-id counter, stdin
+/// buffer, cancel flag), exactly like `consult_approval`. Empty
+/// answer = user did not answer (see the section docs). Modes:
+/// `allow_all` (print) reads one stdin line as free text (options
+/// ignored; buffered lines in `stdin_buf` are consumed first, EOF
+/// with a partial buffered line answers with that partial text);
+/// `client` emits the ACP permission-channel request and waits like
+/// the approval consult (unrelated lines preserved, cancel consumed,
+/// permission-timeout env deadline); `gateway` parks on the mailbox
+/// like the approval consult; `reject_all`/unknown never prompt.
+/// Answers are never read from the allow-always cache and never
+/// recorded into it: asking twice always prompts twice.
+pub fn agent.consult_ask_user(policy_in: agent.ApprovalPolicy, question: str, options: Vec<agent.AskOption>) -> (str, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let policy: agent.ApprovalPolicy = policy_in.clone()
+    if agent.policy_cancel_seen(policy.clone()) {
+        policy.cancelled = true
+        return ("".clone(), policy)
+    }
+    match policy.mode.clone() {
+        "allow_all" => {
+            // Print mode: one free-text line from the operator
+            // terminal (stdin need not be a tty; a pipe works too).
+            let timeout_s: u64 = match std.sys.Env.var("DSH_BLOOD_PERMISSION_TIMEOUT_S") {
+                .Some(v) => agent.permission_timeout_s(v),
+                .None => agent.DEFAULT_PERMISSION_TIMEOUT_S,
+            }
+            let started_ms: u64 = agent.now_ms()
+            loop {
+                let (first, rest): (Option<str>, std.bytes.Bytes) = agent.first_buffered_line(policy.stdin_buf.clone())
+                match first {
+                    .Some(line) => {
+                        policy.stdin_buf = rest.clone()
+                        return (line.clone(), policy)
+                    },
+                    .None => {
+                        if agent.permission_timed_out(started_ms, agent.now_ms(), timeout_s) {
+                            return ("".clone(), policy)
+                        }
+                        if policy.line_dir.len() > 0u64 {
+                            let (pol2, kind): (agent.ApprovalPolicy, u64) = agent.lineq_poll(policy.clone())
+                            policy = pol2
+                            if kind == 3u64 {
+                                return ("".clone(), policy)
+                            }
+                            if kind == 2u64 {
+                                // Reader EOF: a partial trailing chunk in
+                                // the buffer is the operator's line.
+                                if policy.stdin_buf.len() > 0u64 {
+                                    let partial: str = std.text.from_utf8_lossy(policy.stdin_buf.view_of())
+                                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                                    policy.stdin_buf = empty
+                                    return (partial.trim().clone(), policy)
+                                }
+                                return ("".clone(), policy)
+                            }
+                            if kind == 0u64 {
+                                std.time.sleep(std.time.millis(10i64))
+                            }
+                        } else {
+                            let buf: std.bytes.Bytes = policy.stdin_buf.clone()
+                            let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
+                                .Ok(v) => v,
+                                .Err(_) => {
+                                    policy.stdin_buf = buf.clone()
+                                    return ("".clone(), policy)
+                                },
+                            }
+                            policy.stdin_buf = buf.clone()
+                            if n == 0u64 {
+                                if policy.stdin_buf.len() > 0u64 {
+                                    let partial: str = std.text.from_utf8_lossy(policy.stdin_buf.view_of())
+                                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                                    policy.stdin_buf = empty
+                                    return (partial.trim().clone(), policy)
+                                }
+                                return ("".clone(), policy)
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        "reject_all" => ("".clone(), policy),
+        "gateway" => {
+            if policy.mailbox_dir.len() == 0u64 {
+                return ("".clone(), policy)
+            }
+            let started_ms: u64 = agent.now_ms()
+            let nonce: str = agent.mailbox_nonce(policy.session_id.clone(), policy.next_request_id, started_ms)
+            let event_id: str = agent.ask_event_id_nonce(policy.session_id.clone(), policy.next_request_id, started_ms, nonce.clone())
+            policy.next_request_id = policy.next_request_id + 1u64
+            let timeout_s: u64 = match std.sys.Env.var("DSH_BLOOD_PERMISSION_TIMEOUT_S") {
+                .Some(v) => agent.permission_timeout_s(v),
+                .None => agent.DEFAULT_PERMISSION_TIMEOUT_S,
+            }
+            try {
+                agent.ensure_mailbox_dir(policy.mailbox_dir.clone())?
+            } catch {
+                std.sys.IoError { .. } => return ("".clone(), policy),
+            }
+            let req_path: str = agent.gateway_req_path(policy.mailbox_dir.clone(), event_id.clone())
+            let res_path: str = agent.gateway_res_path(policy.mailbox_dir.clone(), event_id.clone())
+            match try std.sys.Fs.remove(res_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
+            }
+            match try std.sys.Fs.remove(req_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
+            }
+            let body: str = agent.build_gateway_ask_request_file_at(event_id.clone(), policy.session_id.clone(), question.clone(), options.clone(), started_ms)
+            try {
+                agent.write_mailbox_request(req_path.clone(), body.clone())?
+            } catch {
+                std.sys.IoError { .. } => return ("".clone(), policy),
+            }
+            let answer: str = ""
+            loop {
+                let exists: bool = match try std.sys.Fs.exists(res_path) {
+                    .Ok(b) => b,
+                    .Err(_) => false,
+                }
+                if exists {
+                    let text: str = ""
+                    try {
+                        text = std.sys.Fs.read_text(res_path)?
+                    } catch {
+                        std.sys.IoError { .. } => text = "".clone(),
+                        std.Malformed { .. } => text = "".clone(),
+                    }
+                    if text.len() > 0u64 {
+                        let (matched, ans): (bool, str) = agent.parse_gateway_ask_result(text.clone(), event_id.clone(), started_ms, options.clone())
+                        if matched {
+                            answer = ans.clone()
+                            break
+                        }
+                    }
+                }
+                if agent.permission_timed_out(started_ms, agent.now_ms(), timeout_s) {
+                    break
+                }
+                std.time.sleep(std.time.millis(50i64))
+            }
+            match try std.sys.Fs.remove(req_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
+            }
+            match try std.sys.Fs.remove(res_path.clone()) {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { .. }) => (),
+            }
+            (answer.clone(), policy)
+        },
+        "client" => {
+            let expected: str = "ask-${policy.next_request_id}"
+            policy.next_request_id = policy.next_request_id + 1u64
+            let timeout_s: u64 = match std.sys.Env.var("DSH_BLOOD_PERMISSION_TIMEOUT_S") {
+                .Some(v) => agent.permission_timeout_s(v),
+                .None => agent.DEFAULT_PERMISSION_TIMEOUT_S,
+            }
+            let started_ms: u64 = agent.now_ms()
+            let req: str = agent.build_ask_permission_request(expected.clone(), policy.session_id.clone(), question.clone(), options.clone())
+            let wire_line: str = req
+            wire_line.push("\n")
+            match try std.sys.Stdio.write_out(wire_line.clone()) {
+                .Ok(_) => (),
+                .Err(_) => return ("".clone(), policy),
+            }
+            let preserved: Vec<str> = Vec.new()
+            loop {
+                let (first, rest): (Option<str>, std.bytes.Bytes) = agent.first_buffered_line(policy.stdin_buf.clone())
+                match first {
+                    .Some(line) => {
+                        policy.stdin_buf = rest.clone()
+                        if agent.is_session_cancel(line.clone(), policy.session_id.clone()) {
+                            policy.cancelled = true
+                            policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                            return ("".clone(), policy)
+                        }
+                        let (matched, ans): (bool, str) = agent.parse_ask_response(line.clone(), expected.clone(), options.clone())
+                        if matched {
+                            policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                            return (ans.clone(), policy)
+                        }
+                        preserved.push(line.clone())
+                    },
+                    .None => {
+                        if agent.permission_timed_out(started_ms, agent.now_ms(), timeout_s) {
+                            policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                            return ("".clone(), policy)
+                        }
+                        if policy.line_dir.len() > 0u64 {
+                            let (pol2, kind): (agent.ApprovalPolicy, u64) = agent.lineq_poll(policy.clone())
+                            policy = pol2
+                            if kind == 3u64 {
+                                policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                                return ("".clone(), policy)
+                            }
+                            if kind == 2u64 {
+                                policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                                return ("".clone(), policy)
+                            }
+                            if kind == 0u64 {
+                                std.time.sleep(std.time.millis(10i64))
+                            }
+                        } else {
+                            let buf: std.bytes.Bytes = policy.stdin_buf.clone()
+                            let n: u64 = match try std.sys.Stdio.read_in(mut buf) {
+                                .Ok(v) => v,
+                                .Err(_) => {
+                                    policy.stdin_buf = buf.clone()
+                                    policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                                    return ("".clone(), policy)
+                                },
+                            }
+                            policy.stdin_buf = buf.clone()
+                            if n == 0u64 {
+                                policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
+                                return ("".clone(), policy)
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        _other => ("".clone(), policy),
+    }
+}
+
 /// Dispatches one tool call confined to `root` (the session workspace)
 /// and gated by `policy`: read/write/edit resolve inside it, bash runs
 /// with its cwd inside it, and the approval hook is consulted after
@@ -2674,7 +3348,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     if call.id.len() == 0u64 {
         return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "terminal_resize" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "lsp_references" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "goal_pause" || call.name == "goal_resume" || call.name == "goal_clear" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name == "session_search" || call.name == "session_export" || call.name.starts_with("mcp_")
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "ask_user" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "terminal_resize" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "lsp_references" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "goal_pause" || call.name == "goal_resume" || call.name == "goal_clear" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name == "session_search" || call.name == "session_export" || call.name.starts_with("mcp_")
     if !known {
         return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
@@ -2687,7 +3361,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     // approval consult (no round-trip spent on a denied-by-plan call).
     // todo/plan tools validate their own arguments in their runners.
     if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition, lsp_references. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, ask_user, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition, lsp_references. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     // Read-only gate (phase 3): an explore subagent (read_only,
     // inherited by descendants) may not run mutating tools, even
@@ -2708,6 +3382,30 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     // error result so the model continues without the side effect.
     if policy.cancelled {
         return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
+    }
+    // ask_user: interaction only, handled by its own consult BEFORE
+    // the generic approval consult (asking IS the round-trip; a
+    // permission prompt on top would double-prompt in client/gateway
+    // mode and double-read stdin in print mode). Plan gate and the
+    // read-only gate above already passed (ask_user is allowed in
+    // both); guard repeat detection applies as for every tool.
+    // Answers are NEVER cached: the same question asked twice gets
+    // two fresh prompts, because answers may differ. An empty answer
+    // (cancel/reject/timeout/EOF/no provider) is a tool error naming
+    // "user did not answer", so the model continues informed.
+    if call.name.clone() == "ask_user" {
+        let ask_args: agent.AskArgs = match agent.parse_ask_args(call.arguments.clone()) {
+            .Ok(a) => a,
+            .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps),
+        }
+        let ask_key: str = "${call.name}\n${call.arguments}"
+        policy.recent_calls = agent.push_recent_call(policy.recent_calls.clone(), ask_key.clone())
+        let (answer, pol2): (str, agent.ApprovalPolicy) = agent.consult_ask_user(policy.clone(), ask_args.question.clone(), ask_args.options.clone())
+        policy = pol2.clone()
+        if answer.trim().len() == 0u64 {
+            return (tools.Outcome { text: "Error: user did not answer ask_user question (cancelled, rejected, timed out, or no answer available in this mode)", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
+        }
+        return (tools.Outcome { text: answer.clone(), is_error: false }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     let (decision, pol2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(policy.clone(), call.clone())
     policy = pol2.clone()
@@ -3713,6 +4411,60 @@ priv fn system_data(turn_no: u64, msg_id: str, text: str) -> str fails { std.Mal
     out
 }
 
+/// Cross-turn registries owned by a long-lived caller (the ACP
+/// server): the persistent bash/pwsh shells, the terminal
+/// registry, the LSP server registry and the MCP client registry
+/// live here instead of being created and closed per turn, so
+/// terminal sessions, LSP servers and MCP connections SURVIVE
+/// across prompts of a session (and across sessions of the same
+/// server process, whose entries key by root/session inside each
+/// registry). The owner closes the state exactly once, at server
+/// exit ([[agent.close_run_state]]); per-turn wrappers create a
+/// fresh state, run one turn and close it, preserving the historic
+/// single-turn semantics. MCP discovery is cached in the state
+/// per settings state: `mcp_discovered_key` holds the
+/// `settings.layer_cache_key(cwd)` of the turn that discovered
+/// (cwd plus both layer paths with mtime+size), so a cwd switch
+/// or a settings edit rediscovers on the next turn while repeated
+/// prompts on an unchanged settings state skip the
+/// spawn+initialize+tools/list round trips (and the
+/// resources/prompts enrichment), replaying the cached discovery
+/// notes. `mcp_cached_notes` holds those discovery/enrichment
+/// notes (spec-building notes are regenerated per turn).
+pub struct agent.RunState {
+    pub pbash: bash_persistent.Session = bash_persistent.Session {},
+    pub pws: pwsh_persistent.Session = pwsh_persistent.Session {},
+    pub terms: Vec<terminal.Session> = Vec.new(),
+    pub lsps: Vec<lsp.Session> = Vec.new(),
+    pub mcps: Vec<mcp_client.Session> = Vec.new(),
+    pub mcp_discovered_key: str = "",
+    pub mcp_discovered: bool = false,
+    pub mcp_cached_notes: Vec<str> = Vec.new(),
+}
+
+/// A fresh, empty cross-turn registry set: never-started shell
+/// placeholders and empty terminal/LSP/MCP registries, so closing
+/// it is always a safe no-op. Pure.
+pub fn agent.fresh_run_state() -> agent.RunState {
+    agent.RunState {}
+}
+
+/// Closes every registry in a run state exactly once, in the
+/// historic turn-end order (pbash, terms, pws, mcps, lsps). Safe
+/// on never-started placeholders and dead sessions; the owner
+/// (ACP server) calls this once at process exit, never per turn.
+pub fn agent.close_run_state(move state: agent.RunState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let agent.RunState { pbash, pws, terms, lsps, mcps, mcp_discovered_key, mcp_discovered, mcp_cached_notes } = move state
+    let _ = mcp_discovered_key
+    let _ = mcp_discovered
+    let _ = mcp_cached_notes
+    bash_persistent.close(move pbash)
+    terminal.close_all(move terms)
+    pwsh_persistent.close(move pws)
+    mcp_client.close_all(move mcps)
+    lsp.close_all(move lsps)
+}
+
 /// Failure of one `run_once_with_policy` turn, carried in the `Err` arm
 /// of its result so the evolved `ApprovalPolicy` can travel back to the
 /// caller on BOTH paths (N2): a failed turn must never roll the policy
@@ -3886,7 +4638,7 @@ priv fn agent.flush_telemetry(policy_in: agent.ApprovalPolicy, base_len: u64) ->
     policy
 }
 
-priv fn agent.run_once_impl(
+priv fn agent.run_once_impl_core(
     api_key: str,
     base_url: str,
     model: str,
@@ -3899,7 +4651,8 @@ priv fn agent.run_once_impl(
     append: bool,
     turn_no: u64,
     max_turns: u64,
-) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    move state: agent.RunState,
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64, agent.RunState) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let policy: agent.ApprovalPolicy = policy_in.clone()
     policy.cancelled = false
     agent.clear_cancel_sentinel(policy.clone())
@@ -4021,45 +4774,27 @@ priv fn agent.run_once_impl(
         .None => context.SUMMARY_MAX_TOKENS,
     }
     let result: Result<str, agent.RunError> = Result.Ok("")
-    // Persistent bash session (phase 2): threaded through every
-    // dispatch in the step loop below so bash_persistent calls share
-    // ONE shell across the steps of this turn (cd/exports persist).
-    // Declared before the try so the close after the try/catch owns
-    // it on BOTH paths: the never-started placeholder closes as a
-    // no-op, and whichever replacement session the loop last
-    // threaded out (alive or killed) is reaped exactly once there.
-    // Each dispatch call inside the loop consumes the current
-    // session and immediately reassigns its replacement, so a `?`
-    // failure anywhere in the body still leaves a live value here.
-    let pbash: bash_persistent.Session = bash_persistent.Session {}
-    // Terminal registry (phase 4): threaded through every
-    // dispatch of this turn exactly like pbash (terminal_*
-    // calls consume/replace it, other tools return it
-    // untouched) and closed once after the try/catch below on
-    // BOTH paths. Subagent children get their own registry
-    // inside their own run_once_impl; parent terminals never
-    // leak into a child.
-    let terms: Vec<terminal.Session> = Vec.new()
-    // Persistent pwsh session (phase 5): threaded exactly like
-    // pbash/terms and closed once after the try/catch below on
-    // BOTH paths (never-started placeholder closes as a no-op).
-    let pws: pwsh_persistent.Session = pwsh_persistent.Session {}
-    // MCP client registry (v1, per-turn connections): threaded
-    // through every dispatch of this turn exactly like
-    // pbash/terms (mcp_* calls consume/replace their session in
-    // place, other tools return it untouched) and closed once
-    // after the try/catch below on BOTH paths. Discovery happens
-    // at turn start inside the try (see below); a server that
+    // Cross-turn registries ([[agent.RunState]], unpacked here):
+    // the persistent bash shell (phase 2), terminal registry
+    // (phase 4), persistent pwsh shell (phase 5), MCP client
+    // registry (v1) and LSP registry are threaded through every
+    // dispatch of this turn exactly as before (each dispatch
+    // consumes the current value and immediately reassigns its
+    // replacement, so a `?` failure anywhere in the body still
+    // leaves a live value here), but they are NO LONGER created
+    // or closed per turn: they arrive in `state`, survive the
+    // turn, and are packed back into the returned state on BOTH
+    // paths; the state OWNER (ACP server, or the fresh-state
+    // wrapper for single-turn callers and subagent children)
+    // decides when they close. Subagent children still get their
+    // own fresh state inside their own run_once_impl wrapper;
+    // parent terminals/servers never leak into a child. MCP
+    // discovery at turn start (inside the try, see below) is
+    // cached in the state per settings state; a server that
     // fails to connect is skipped with a note in the system
     // suffix, never a dead turn.
-    let mcp_clients: Vec<mcp_client.Session> = Vec.new()
-    // LSP registry (persistent sessions): threaded through every
-    // dispatch of this turn exactly like pbash/terms (lsp_* calls
-    // consume/replace their session, other tools return it
-    // untouched) and closed once after the try/catch below on BOTH
-    // paths. Subagent children get their own registry inside their
-    // own run_once_impl; parent servers never leak into a child.
-    let lsps: Vec<lsp.Session> = Vec.new()
+    let agent.RunState { pbash, pws, terms, lsps, mcps, mcp_discovered_key, mcp_discovered, mcp_cached_notes } = move state
+    let mcp_clients: Vec<mcp_client.Session> = mcps
     // Provider steps executed by this run (1-based step of the last
     // iteration entered, provider-error step included). Surfaced so
     // a spawning parent can report `turns=<n>` for its subagent
@@ -4083,38 +4818,68 @@ priv fn agent.run_once_impl(
     // fields risks the v4 reader rejecting unknown keys), used by the
     // in-memory budget guard before each provider call.
     // MCP discovery (v1 stdio, user-layer settings only): spawn,
-    // initialize and tools/list every configured server once at
-    // turn start. A broken user settings file degrades to a
-    // system-suffix note (no MCP tools this turn), a failing
-    // server is skipped with its own note; the turn continues
-    // without it. Dynamic specs are appended to tools.specs()
-    // for THIS turn only; name collisions (after sanitization)
-    // are skipped with notes. Notes ride the system prompt, so
-    // model-visible implies logged in system/message.
+    // initialize and tools/list every configured server once per
+    // settings state (cwd + layer mtimes, the turn-start cache
+    // key below); repeated prompts sharing the run state reuse
+    // the live connections and the stored resources/prompts defs,
+    // replaying the cached discovery notes. A broken user
+    // settings file degrades to a system-suffix note (no MCP
+    // tools this turn), a failing server is skipped with its own
+    // note; the turn continues without it. Dynamic specs are
+    // appended to tools.specs() for THIS turn only; name
+    // collisions (after sanitization) are skipped with notes.
+    // Notes ride the system prompt, so model-visible implies
+    // logged in system/message.
     let mcp_notes: Vec<str> = Vec.new()
     // Trusted servers from the turn-start cached load when present
     // (settings.user_mcp_servers only honors the user layer, same
     // trust rule as the direct user-layer read it replaces); the
     // direct read remains the fallback when the cache load failed,
     // preserving its error note. Zero servers skip discovery.
-    let loaded_mcp_servers: Vec<settings.McpServer> = match policy.user_settings_cache.clone() {
-        .Some(cached_s) => settings.user_mcp_servers(cached_s.clone()),
-        .None => try {
-            settings.load_user_mcp_servers(cwd.clone())?
-        } catch {
-            e => {
-                mcp_notes.push("MCP settings unavailable: ${settings.SettingsError.message(e)}")
-                Vec.new()
+    let mcp_cached_hit: bool = mcp_discovered && mcp_discovered_key.clone() == settings_key.clone()
+    let loaded_mcp_servers: Vec<settings.McpServer> = if mcp_cached_hit {
+        Vec.new()
+    } else {
+        match policy.user_settings_cache.clone() {
+            .Some(cached_s) => settings.user_mcp_servers(cached_s.clone()),
+            .None => try {
+                settings.load_user_mcp_servers(cwd.clone())?
+            } catch {
+                e => {
+                    mcp_notes.push("MCP settings unavailable: ${settings.SettingsError.message(e)}")
+                    Vec.new()
+                },
             },
-        },
+        }
     }
-    if loaded_mcp_servers.len() > 0u64 {
+    if mcp_cached_hit {
+        // Live connections and defs from the discovering turn are
+        // reused as-is; only the discovery notes replay (spec
+        // notes below are regenerated per turn, as before).
+        for n in mcp_cached_notes.clone() {
+            mcp_notes.push(n.clone())
+        }
+    } else if loaded_mcp_servers.len() > 0u64 {
         let (disc_clients, disc_notes): (Vec<mcp_client.Session>, Vec<str>) = mcp_client.discover(loaded_mcp_servers.clone(), cwd.clone())
         mcp_client.close_all(move mcp_clients)
         mcp_clients = disc_clients
+        // Cache the discovery for this settings state only when
+        // at least one server connected; an all-fail discovery is
+        // retried on the next turn, exactly as per-turn discovery
+        // retried it.
+        mcp_discovered = mcp_clients.len() > 0u64
+        mcp_discovered_key = settings_key.clone()
         for n in disc_notes.clone() {
             mcp_notes.push(n.clone())
         }
+    } else {
+        // Zero configured servers (or settings unavailable): drop
+        // any sessions discovered for an earlier settings state,
+        // matching the historic per-turn empty registry.
+        mcp_client.close_all(move mcp_clients)
+        mcp_clients = Vec.new()
+        mcp_discovered = false
+        mcp_discovered_key = "".clone()
     }
     // Resources/prompts enrichment (best-effort, per server,
     // after tools/list inside discover): lists resources and
@@ -4122,11 +4887,20 @@ priv fn agent.run_once_impl(
     // building and prompt/read routing. A server that does not
     // implement them degrades to a system-suffix note, exactly
     // like a tool discovery failure; the turn never dies here.
-    // Per-turn rediscovery also picks up list_changed changes.
-    for si in 0u64..mcp_clients.len() {
-        let enrich_notes: Vec<str> = mcp_client.enrich_at(mut mcp_clients, si)
-        for n in enrich_notes.clone() {
-            mcp_notes.push(n.clone())
+    // Runs only on discovery turns: on a cache hit the stored
+    // defs ride along, so a server-side list_changed mid-server
+    // applies only after a rediscovery (settings change or
+    // server restart), the documented v1 trade for keeping the
+    // connections themselves across prompts.
+    if !mcp_cached_hit {
+        for si in 0u64..mcp_clients.len() {
+            let enrich_notes: Vec<str> = mcp_client.enrich_at(mut mcp_clients, si)
+            for n in enrich_notes.clone() {
+                mcp_notes.push(n.clone())
+            }
+        }
+        if mcp_discovered {
+            mcp_cached_notes = mcp_notes.clone()
         }
     }
     let (mcp_specs, mcp_spec_notes): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut mcp_clients)
@@ -4647,16 +5421,51 @@ priv fn agent.run_once_impl(
         policy.telemetry_events.push(telemetry.turn_ended(tele_turn_start_ms, agent.now_ms(), steps_used, tele_tool_count, tele_final_reason.clone()))
     }
     policy = agent.flush_telemetry(policy.clone(), tele_base_len)
-    // Close the persistent bash session on BOTH paths (completed
-    // turn and caught-error turn) before returning: after the
-    // try/catch has assigned `result`, before the final return.
-    // Safe on the never-started placeholder and on dead sessions.
-    bash_persistent.close(move pbash)
-    terminal.close_all(move terms)
-    pwsh_persistent.close(move pws)
-    mcp_client.close_all(move mcp_clients)
-    lsp.close_all(move lsps)
-    (result, policy.clone(), steps_used)
+    // Pack the cross-turn registries back into the run state on
+    // BOTH paths (completed turn and caught-error turn) and hand
+    // ownership to the caller: nothing is closed here anymore.
+    // The owner closes the state at its own exit (ACP server) or
+    // immediately (the fresh-state wrapper below, preserving the
+    // historic per-turn close for single-turn callers and
+    // subagent children).
+    let out_state: agent.RunState = agent.RunState {
+        pbash: pbash,
+        pws: pws,
+        terms: terms,
+        lsps: lsps,
+        mcps: mcp_clients,
+        mcp_discovered_key: mcp_discovered_key.clone(),
+        mcp_discovered: mcp_discovered,
+        mcp_cached_notes: mcp_cached_notes.clone(),
+    }
+    (result, policy.clone(), steps_used, out_state)
+}
+
+/// Historic `run_once_impl` shape: ONE turn over a FRESH run state
+/// (fresh persistent shells, empty terminal/LSP/MCP registries),
+/// closed once at turn end on both paths via
+/// [[agent.close_run_state]]. Every pre-existing caller (public
+/// wrappers, subagent children, workflow steps) keeps exactly the
+/// per-turn lifetime it had; long-lived owners (the ACP server)
+/// use [[agent.run_once_with_state]] instead and keep the state
+/// across prompts.
+priv fn agent.run_once_impl(
+    api_key: str,
+    base_url: str,
+    model: str,
+    cwd: str,
+    session_root: str,
+    session_id: str,
+    user_prompt: str,
+    attachments: Vec<wire.AttachmentRef>,
+    policy_in: agent.ApprovalPolicy,
+    append: bool,
+    turn_no: u64,
+    max_turns: u64,
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let (r, pol, turns, state): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64, agent.RunState) = agent.run_once_impl_core(api_key, base_url, model, cwd, session_root, session_id, user_prompt, attachments, policy_in, append, turn_no, max_turns, agent.fresh_run_state())
+    agent.close_run_state(move state)
+    (r, pol, turns)
 }
 
 /// Runs one prompt to completion under an explicit approval policy in
@@ -4741,6 +5550,34 @@ pub fn agent.run_once_with_policy_attachments(
 ) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, attachments, policy, false, 1u64, agent.MAX_TURNS)
     (r, pol)
+}
+
+/// One turn over a CALLER-OWNED cross-turn run state (see
+/// [[agent.RunState]]): the persistent shells, terminal registry,
+/// LSP registry and MCP connections in `state` are threaded
+/// through every dispatch of this turn and returned updated,
+/// unclosed, on BOTH paths, so they survive across prompts of a
+/// long-lived session. The caller owns closing the state (the
+/// ACP server does so at server exit). `append`/`turn_no` select
+/// the ACP same-session-file multi-turn shape exactly as in
+/// `run_once_with_policy_appending`. Same `(result, evolved
+/// policy)` contract as the other wrappers, plus the state.
+pub fn agent.run_once_with_state(
+    api_key: str,
+    base_url: str,
+    model: str,
+    cwd: str,
+    session_root: str,
+    session_id: str,
+    user_prompt: str,
+    attachments: Vec<wire.AttachmentRef>,
+    policy: agent.ApprovalPolicy,
+    append: bool,
+    turn_no: u64,
+    move state: agent.RunState,
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy, agent.RunState) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let (r, pol, _turns, st): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64, agent.RunState) = agent.run_once_impl_core(api_key, base_url, model, cwd, session_root, session_id, user_prompt, attachments, policy, append, turn_no, agent.MAX_TURNS, move state)
+    (r, pol, st)
 }
 
 /// Runs one prompt to completion with the allow-all policy (the CLI
@@ -5264,6 +6101,198 @@ test "ApprovalPolicy default is reject_all (fail-closed construction)" {
         assert agent.allow_all_policy().mode == "allow_all"
         assert agent.client_policy("s-1").mode == "client"
         assert agent.reject_all_policy("").mode == "reject_all"
+    }
+}
+
+test "ask_user argument parsing validates question and options" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        match agent.parse_ask_args("{\"question\":\"Which pkg?\",\"options\":[{\"id\":\"pnpm\",\"label\":\"pnpm (Recommended)\"},{\"label\":\"npm\"}]}") {
+            .Ok(a) => {
+                assert a.question == "Which pkg?"
+                assert a.allow_free_text
+                assert a.options.len() == 2u64
+                assert (a.options.get_cloned(0) ?? agent.AskOption {}).label == "pnpm (Recommended)"
+                // Label-only option (upstream shape): id defaults to label.
+                assert (a.options.get_cloned(1) ?? agent.AskOption {}).id == "npm"
+            },
+            .Err(_) => assert false,
+        }
+        match agent.parse_ask_args("{\"question\":\"   \"}") {
+            .Err(e) => assert e.contains("question"),
+            .Ok(_) => assert false,
+        }
+        match agent.parse_ask_args("{}") {
+            .Err(e) => assert e.contains("question"),
+            .Ok(_) => assert false,
+        }
+        match agent.parse_ask_args("{\"question\":\"Q?\",\"options\":[{\"id\":\"x\",\"label\":\"X\"},{\"id\":\"x\",\"label\":\"Y\"}]}") {
+            .Err(e) => assert e.contains("duplicate"),
+            .Ok(_) => assert false,
+        }
+        match agent.parse_ask_args("{\"question\":\"Q?\",\"options\":[{\"id\":\"reject-once\",\"label\":\"X\"}]}") {
+            .Err(e) => assert e.contains("reject-once"),
+            .Ok(_) => assert false,
+        }
+        match agent.parse_ask_args("{\"question\":\"Q?\",\"allow_free_text\":\"yes\"}") {
+            .Err(e) => assert e.contains("allow_free_text"),
+            .Ok(_) => assert false,
+        }
+        let many: str = "{\"question\":\"Q?\",\"options\":["
+        for i in 0u64..9u64 {
+            if i > 0u64 {
+                many.push(",")
+            }
+            many.push("{\"id\":\"o${i}\",\"label\":\"O${i}\"}")
+        }
+        many.push("]}")
+        match agent.parse_ask_args(many.clone()) {
+            .Err(e) => assert e.contains("options"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "ask parsers map client and gateway answer shapes to labels" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let opts: Vec<agent.AskOption> = Vec.new()
+        opts.push(agent.AskOption { id: "pnpm", label: "pnpm (Recommended)" })
+        opts.push(agent.AskOption { id: "npm", label: "npm" })
+        let sel_id: str = "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"pnpm\"}}}"
+        let (m1, a1): (bool, str) = agent.parse_ask_response(sel_id.clone(), "ask-1", opts.clone())
+        assert m1
+        assert a1 == "pnpm (Recommended)"
+        let sel_label: str = "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"npm\"}}}"
+        let (_m2, a2): (bool, str) = agent.parse_ask_response(sel_label.clone(), "ask-1", opts.clone())
+        assert a2 == "npm"
+        let rej: str = "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}}"
+        let (m3, a3): (bool, str) = agent.parse_ask_response(rej.clone(), "ask-1", opts.clone())
+        assert m3
+        assert a3 == ""
+        let canc: str = "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+        let (m4, a4): (bool, str) = agent.parse_ask_response(canc.clone(), "ask-1", opts.clone())
+        assert m4
+        assert a4 == ""
+        let wrong: str = "{\"jsonrpc\":\"2.0\",\"id\":\"ask-9\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"npm\"}}}"
+        let (m5, _a5): (bool, str) = agent.parse_ask_response(wrong.clone(), "ask-1", opts.clone())
+        assert !m5
+        let custom: str = "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\",\"result\":{\"custom\":\"yarn please\"}}"
+        let (m6, a6): (bool, str) = agent.parse_ask_response(custom.clone(), "ask-1", opts.clone())
+        assert m6
+        assert a6 == "yarn please"
+        // Gateway envelope: upstream selected+custom value shape.
+        let gw: str = "{\"kind\":\"result\",\"value\":{\"selected\":[\"npm\"],\"custom\":\"and docs\"}}"
+        let (g1, ga1): (bool, str) = agent.parse_gateway_ask_result(gw.clone(), "ask-s-1-2-x", 1000u64, opts.clone())
+        assert g1
+        assert ga1 == "npm, and docs"
+        let gw_id: str = "{\"kind\":\"result\",\"value\":{\"optionId\":\"pnpm\"}}"
+        let (_g2, ga2): (bool, str) = agent.parse_gateway_ask_result(gw_id.clone(), "ask-s-1-2-x", 1000u64, opts.clone())
+        assert ga2 == "pnpm (Recommended)"
+        let gw_str: str = "{\"kind\":\"result\",\"value\":\"free text answer\"}"
+        let (_g3, ga3): (bool, str) = agent.parse_gateway_ask_result(gw_str.clone(), "ask-s-1-2-x", 1000u64, opts.clone())
+        assert ga3 == "free text answer"
+        let gw_stale: str = "{\"eventId\":\"ask-other\",\"kind\":\"result\",\"value\":\"npm\"}"
+        let (g4, _ga4): (bool, str) = agent.parse_gateway_ask_result(gw_stale.clone(), "ask-s-1-2-x", 1000u64, opts.clone())
+        assert !g4
+        let gw_rej: str = "{\"kind\":\"rejected\"}"
+        let (g5, ga5): (bool, str) = agent.parse_gateway_ask_result(gw_rej.clone(), "ask-s-1-2-x", 1000u64, opts.clone())
+        assert g5
+        assert ga5 == ""
+        // Request builders carry the kind discriminator.
+        let req: str = agent.build_ask_permission_request("ask-1", "s-1", "Which pkg?", opts.clone())
+        assert req.contains("\"method\":\"session/request_permission\"")
+        assert req.contains("\"kind\":\"ask\"")
+        assert req.contains("\"optionId\":\"pnpm\"")
+        assert req.contains("pnpm (Recommended)")
+        let greq: str = agent.build_gateway_ask_request_file_at("ask-s-1-2-x", "s-1", "Which pkg?", opts.clone(), 1000u64)
+        assert greq.contains("\"kind\":\"ask\"")
+        assert greq.contains("\"question\":\"Which pkg?\"")
+    }
+}
+
+test "consult_ask_user client prompts twice for identical asks and preserves pipelined lines" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Two answers for two successive asks (ask-1, ask-2), then a
+        // pipelined line that must survive both consults. Identical
+        // questions are NOT cached: the second ask prompts again and
+        // may receive a different answer.
+        let buffered: str = "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"pnpm\"}}}\n"
+        buffered.push("{\"jsonrpc\":\"2.0\",\"id\":\"ask-2\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"npm\"}}}\n")
+        buffered.push("pipelined-after-asks\n")
+        let opts: Vec<agent.AskOption> = Vec.new()
+        opts.push(agent.AskOption { id: "pnpm", label: "pnpm" })
+        opts.push(agent.AskOption { id: "npm", label: "npm" })
+        let pol: agent.ApprovalPolicy = agent.client_policy("s-ask")
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str(buffered.clone()))
+        let (a1, p1): (str, agent.ApprovalPolicy) = agent.consult_ask_user(pol.clone(), "Which pkg?", opts.clone())
+        assert a1 == "pnpm"
+        assert p1.next_request_id == 2u64
+        let (a2, p2): (str, agent.ApprovalPolicy) = agent.consult_ask_user(p1.clone(), "Which pkg?", opts.clone())
+        assert a2 == "npm"
+        assert p2.next_request_id == 3u64
+        let (leftover, _rest): (Option<str>, std.bytes.Bytes) = agent.first_buffered_line(p2.stdin_buf.clone())
+        match leftover {
+            .Some(line) => assert line == "pipelined-after-asks",
+            .None => assert false,
+        }
+        // reject_all never prompts, even with a buffered answer.
+        let (a3, _p3): (str, agent.ApprovalPolicy) = agent.consult_ask_user(agent.reject_all_policy("lockdown"), "Which pkg?", opts.clone())
+        assert a3 == ""
+    }
+}
+
+test "consult_ask_user print reads a buffered stdin line and EOF yields no answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-askprint")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pol: agent.ApprovalPolicy = agent.allow_all_policy()
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str("free answer\nrest\n"))
+        let (a1, p1): (str, agent.ApprovalPolicy) = agent.consult_ask_user(pol.clone(), "Anything?", Vec.new())
+        assert a1 == "free answer"
+        let (leftover, _rest): (Option<str>, std.bytes.Bytes) = agent.first_buffered_line(p1.stdin_buf.clone())
+        match leftover {
+            .Some(line) => assert line == "rest",
+            .None => assert false,
+        }
+        // EOF seam: reader queue with only the eof sentinel present.
+        let dir: str = td.path()
+        std.sys.write_text(std.path.join(dir.clone(), "eof"), "")?
+        let eof_pol: agent.ApprovalPolicy = agent.allow_all_policy()
+        eof_pol.line_dir = dir.clone()
+        let (a2, _p2): (str, agent.ApprovalPolicy) = agent.consult_ask_user(eof_pol.clone(), "Anything?", Vec.new())
+        assert a2 == ""
+    }
+}
+
+test "dispatch ask_user end to end in print and plan modes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-askdispatch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        // allow_all (print): buffered stdin line is the answer.
+        let pol: agent.ApprovalPolicy = agent.allow_all_policy()
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str("ship it\n"))
+        let call: wire.ToolCall = wire.ToolCall { id: "a1", name: "ask_user", arguments: "{\"question\":\"Ship?\",\"options\":[{\"id\":\"yes\",\"label\":\"yes\"}]}" }
+        let (o1, p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), pol.clone())
+        assert !o1.is_error
+        assert o1.text == "ship it"
+        assert p1.recent_calls.len() == 1u64
+        // Malformed ask (blank question) is a validation error naming it.
+        let bad: wire.ToolCall = wire.ToolCall { id: "a2", name: "ask_user", arguments: "{\"question\":\"  \"}" }
+        let (o2, _p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bad.clone(), pol.clone())
+        assert o2.is_error
+        assert o2.text.contains("question")
+        // Plan mode allows ask_user (interaction only).
+        let plan_pol: agent.ApprovalPolicy = agent.allow_all_policy()
+        plan_pol.plan_state = plan.PlanState { mode: plan.MODE_PLAN.clone() }
+        plan_pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str("in plan\n"))
+        let (o3, _p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), plan_pol.clone())
+        assert !o3.is_error
+        assert o3.text == "in plan"
+        // reject_all: immediate "user did not answer" error, no prompt.
+        let lock: agent.ApprovalPolicy = agent.reject_all_policy("lockdown")
+        let (o4, _p4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), call.clone(), lock.clone())
+        assert o4.is_error
+        assert o4.text.contains("user did not answer")
     }
 }
 
@@ -6581,7 +7610,7 @@ test "task spec is appended after bash_persistent and named in the system prompt
         names.push(spec.name.clone())
         names.push(",")
     }
-    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,goal_pause,goal_resume,goal_clear,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,session_search,session_export,terminal_resize,lsp_references,")
+    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,goal_pause,goal_resume,goal_clear,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,session_search,session_export,terminal_resize,lsp_references,ask_user,")
     assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, lsp_references, goal_start, goal_complete, goal_block, goal_pause, goal_resume, goal_clear, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent, session_search, session_export, terminal_resize.")
     assert SYSTEM_PROMPT.contains("agent_type \"acp\"")
 }
@@ -6911,6 +7940,73 @@ test "dispatch task cli variant runs env-template argv and reports exit code and
             assert o3.text.contains("out-from-sh")
             assert o3.text.contains("err-from-sh")
         }
+    }
+}
+
+test "run state fresh closes empty" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let st: agent.RunState = agent.fresh_run_state()
+        assert st.terms.len() == 0u64
+        assert st.lsps.len() == 0u64
+        assert st.mcps.len() == 0u64
+        assert st.pbash.id.len() == 0u64
+        assert st.pws.id.len() == 0u64
+        assert !st.mcp_discovered
+        assert st.mcp_discovered_key.len() == 0u64
+        // Closing a never-started state is a safe no-op.
+        agent.close_run_state(move st)
+    }
+}
+
+test "terminal survives run_once_with_state turn boundaries" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-xturn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let sess_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(sess_root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        policy.user_settings_cache = Option.Some { value: settings.default() }
+        policy.user_settings_cache_key = settings.layer_cache_key(root.clone())
+        // Turn 1 (dispatch-level): create a terminal and thread
+        // the registries into a run state, as a long-lived owner
+        // (the ACP server) would across prompts.
+        let create_call: wire.ToolCall = wire.ToolCall { id: "xt1", name: "terminal_create", arguments: "{}" }
+        let (o1, pol1, pb1, terms1, pws1, mcp1, lsp1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), pwsh_persistent.Session {}, Vec.new(), Vec.new(), agent.RunCtx {})
+        assert !o1.is_error
+        assert o1.text.contains("term-1")
+        let st: agent.RunState = agent.RunState { pbash: pb1, terms: terms1, pws: pws1, lsps: lsp1, mcps: mcp1 }
+        // Turn boundary: a full agent turn sharing that state
+        // (dead provider on purpose: the turn fails at the
+        // provider call, but the state must come back unclosed).
+        let (r1, pol2, st2): (Result<str, agent.RunError>, agent.ApprovalPolicy, agent.RunState) = agent.run_once_with_state("k".clone(), "http://127.0.0.1:9".clone(), "deepseek-v4-flash".clone(), root.clone(), sess_root.clone(), "sess-xturn-1".clone(), "hello prompt".clone(), Vec.new(), pol1.clone(), false, 1u64, move st)
+        match r1.clone() {
+            .Err(_) => (),
+            .Ok(_) => assert false,
+        }
+        assert st2.terms.len() == 1u64
+        let agent.RunState { pbash, pws, terms, lsps, mcps, mcp_discovered_key, mcp_discovered, mcp_cached_notes } = move st2
+        let _ = mcp_discovered_key
+        let _ = mcp_discovered
+        let _ = mcp_cached_notes
+        // The pre-created terminal still answers after the
+        // boundary: the registry was not closed at turn end.
+        let write_call: wire.ToolCall = wire.ToolCall { id: "xt2", name: "terminal_write", arguments: "{\"id\":\"term-1\",\"input\":\"echo cross-turn-42\"}" }
+        let (o2, pol3, pb2, terms2, pws2, mcp2, lsp2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>, pwsh_persistent.Session, Vec<mcp_client.Session>, Vec<lsp.Session>) = agent.dispatch_with_terminals(root.clone(), write_call.clone(), pol2.clone(), move pbash, move terms, move pws, move mcps, move lsps, agent.RunCtx {})
+        assert !o2.is_error
+        assert o2.text.contains("cross-turn-42")
+        // A SECOND sequential turn over the same registries
+        // (appending to the same session file) also leaves them
+        // alive.
+        let st3: agent.RunState = agent.RunState { pbash: pb2, terms: terms2, pws: pws2, lsps: lsp2, mcps: mcp2 }
+        let (r2, _pol4, st4): (Result<str, agent.RunError>, agent.ApprovalPolicy, agent.RunState) = agent.run_once_with_state("k".clone(), "http://127.0.0.1:9".clone(), "deepseek-v4-flash".clone(), root.clone(), sess_root.clone(), "sess-xturn-1".clone(), "second prompt".clone(), Vec.new(), pol3.clone(), true, 2u64, move st3)
+        match r2.clone() {
+            .Err(_) => (),
+            .Ok(_) => assert false,
+        }
+        assert st4.terms.len() == 1u64
+        agent.close_run_state(move st4)
     }
 }
 

@@ -929,6 +929,14 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     // (lsp.references_spec()); dispatch in agent.blood via the
     // persistent LSP registry.
     specs.push(lsp.references_spec())
+    // ask_user (interaction only): pauses for a human answer via the
+    // consult path in agent.blood (client/gateway/print transports).
+    // Appended last; dispatch lives in agent.blood.
+    specs.push(wire.ToolSpec {
+        name: "ask_user",
+        description: "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. The user's answer comes back as this tool's result text. options are optional choices (max 8, each with a stable id and a label; put your recommendation first and say so in its label). allow_free_text (default true) lets the user type a free-text answer instead of picking an option; in print mode the answer is always free text read from stdin.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"required\":[\"label\"]}},\"allow_free_text\":{\"type\":\"boolean\"}},\"required\":[\"question\"]}",
+    })
     specs
 }
 
@@ -1257,4 +1265,5 @@ test "grep and glob specs are registered" {
     assert names.contains("glob,")
     assert names.contains("bash,")
     assert names.contains("read,")
+    assert names.contains("ask_user,")
 }
