@@ -213,3 +213,16 @@ Per failure class:
 Local: `blood check .` ok, `blood test .` 367 passed 0 failed
 (includes 2 extra cases from parallel WIP in the tree at the time;
 365 in CI at `1e6d1e2`).
+
+5. pwsh function restore (ubuntu+macos, runs 52124976408 batch3a /
+   52126081470 cascade): the only failing test was
+   `pwsh persistent persists Set-Location and env...` at
+   pwsh.blood:1386 (`hi-bar42` missing after restore). Root cause
+   (`6994011`): `FunctionInfo.Definition` is the scriptblock body
+   WITHOUT outer braces, so the fn dump emitted invalid
+   `function Get-Greeting "hi-..."` text; the seed
+   `Invoke-Expression` threw a parameter-binding error swallowed by
+   `catch {}`, and the restored function never existed. Fix: dump
+   re-wraps as `function <name> {<definition>}`. Verified with real
+   pwsh 7.4.6: gated test 3/3 with pwsh on PATH, full suite 413
+   passed with and without pwsh on PATH.
