@@ -1954,7 +1954,6 @@ priv fn gateway.queue_or_send_prompt(mut kids: Vec<gateway.ChildSess>, idx: u64,
     let taken: gateway.ChildSess = gateway.take_kid_at(mut kids, idx)
     let gateway.ChildSess { gateway_sid, child_sid, cwd, child, buf, ready, dead, prompt_active, new_id, prompt_id, next_id, pending_texts } = move taken
     let assigned: u64 = 0u64
-    let new_dead: bool = dead
     match move child {
         .None => {
             let pend: Vec<str> = pending_texts
@@ -1970,7 +1969,6 @@ priv fn gateway.queue_or_send_prompt(mut kids: Vec<gateway.ChildSess>, idx: u64,
                     assigned = pid
                     gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.Some { value: move cc }, buf, ready, dead: false, prompt_active: true, new_id, prompt_id: pid, next_id: pid + 1u64, pending_texts })
                 } else {
-                    new_dead = true
                     gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.Some { value: move cc }, buf, ready, dead: true, prompt_active, new_id, prompt_id, next_id, pending_texts })
                 }
             } else {
@@ -2281,10 +2279,13 @@ priv fn gateway.start_prompt(
     }
     let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
     let mailbox_dir: str = gateway.approvals_dir(cfg.clone())
-    try {
-        std.sys.Fs.make_dir_all(mailbox_dir.clone())?
-    } catch {
-        std.sys.IoError { .. } => (),
+    match try std.sys.Fs.make_dir_all(mailbox_dir.clone()) {
+        .Ok(_) => (),
+        .Err(_) => {
+            gateway.enqueue_http(mut out_conn.out, 200u16, "application/json".clone(), gateway.err_envelope(rpc_id.clone(), "gateway/internal".clone(), "cannot create approvals dir for session ${sid}".clone()))
+            out_conn.close_after_write = true
+            return out_conn
+        },
     }
     let idx_signed: i64 = gateway.ensure_child(mut kids, cfg.clone(), self_bin.clone(), snapshot.clone(), sid.clone(), cwd.clone())
     if idx_signed < 0i64 {
