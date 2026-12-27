@@ -72,11 +72,23 @@ data["binary_mb"] = round(os.path.getsize(BLOOD) / 1e6, 2)
 data["official_version"] = subprocess.run([OFFICIAL, "--version"], capture_output=True, text=True).stdout.strip()
 data["blood_version"] = subprocess.run([BLOOD, "--version"], capture_output=True, text=True).stdout.strip()
 tests = "?"
-perf = ROOT / "benchmarks" / "RESULTS-perf-session.md"
-if perf.exists():
-    m = re.search(r"blood test` (\d+)/(\d+)", perf.read_text(errors="ignore"))
+try:
+    env = dict(os.environ)
+    env["PATH"] = "/tmp/bloodtest/llvm/usr/lib/llvm-18/bin:" + str(Path.home() / ".blood/bin") + ":" + env.get("PATH", "")
+    env["LD_LIBRARY_PATH"] = "/tmp/bloodtest/llvm/usr/lib/llvm-18/lib"
+    env["BLOOD_CC"] = "/tmp/bloodtest/clang"
+    tr = subprocess.run(["blood", "test", "."], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+    m = re.search(r"passed=(\d+)", tr.stdout + tr.stderr)
     if m:
-        tests = f"{m.group(1)}"
+        tests = m.group(1)
+except Exception:
+    pass
+if tests == "?":
+    perf = ROOT / "benchmarks" / "RESULTS-perf-session.md"
+    if perf.exists():
+        m = re.search(r"blood test` (\d+)/(\d+)", perf.read_text(errors="ignore"))
+        if m:
+            tests = f"{m.group(1)}"
 data["tests_passed"] = tests
 
 # 3) parallel density: 20 live `dsh-blood acp`, sum VmRSS from /proc
