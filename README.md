@@ -2,12 +2,17 @@
 
 A Blood-native implementation of the DeepSeek Harness agent motor.
 
-> Status: **private, pre-proof.** This repository is not public yet and makes
-> no compatibility or performance claims for `dsh-blood` itself until the
-> benchmark suite in `benchmarks/` reproduces them on recorded hardware.
-> The numbers below are scoped measurements of other binaries (section
-> "Why"), not measurements of `dsh-blood`, which did not exist when they
-> were taken.
+> Status: **private; proof complete locally, public flip pending.**
+> The "Why" section below keeps its original scoping (measurements of
+> other binaries, taken before `dsh-blood` existed). Since then the
+> engine itself was measured: startup 1.19 ms vs official 172.85 ms,
+> ACP idle 2.4 MB per process (20 = 49.8 MB measured), and sessions
+> written by this engine are read back by the installed official DSH
+> reader. One proof item remains open: a live run against the real
+> DeepSeek endpoint, pending an API key in the environment
+> (`benchmarks/live_test.py` runs it in one command; mock-engine
+> evidence already passes). The repository stays private until the
+> maintainer flips visibility.
 
 ## Why
 

@@ -2,9 +2,10 @@
 
 ## Reporting
 
-This repository is private and pre-release. Report vulnerabilities by
-opening a private issue to the maintainer (`marlonsena`) or, once the
-repository is public, through GitHub private vulnerability reporting.
+This repository is currently private (public flip pending maintainer
+decision). Report vulnerabilities by opening a private issue to the
+maintainer (`marlonsena`) or, once the repository is public, through
+GitHub private vulnerability reporting.
 Do not attach real API keys, session files, or credential material to a
 report.
 
@@ -35,6 +36,12 @@ report.
   A permission wait has no timeout and blocks until the client
   answers or closes stdin; do not pipeline unrelated requests during
   a prompt, as unrelated lines received during the wait are discarded.
+- In ACP (subprocess) mode, tool execution requires client approval:
+  the engine first emits a `tool_call` session update and a
+  `session/request_permission` carrying the tool title and raw input
+  arguments, and only an explicit `selected` + `allow-once` outcome
+  executes the tool. Reject, cancel, malformed responses, and EOF all
+  deny by default.
 - The CLI `print` mode intentionally runs with an allow-all approval
   policy (named `PRINT_POLICY_MODE` in `src/app/main.blood`) and
   requires `DEEPSEEK_API_KEY` in the environment. It is a local
