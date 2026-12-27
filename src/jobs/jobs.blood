@@ -388,10 +388,15 @@ priv fn jobs.proc_info(pid: u64) -> (bool, str, bool) needs { std.sys.Fs } {
 /// starttime matches what was captured at spawn (pid-reuse guard).
 /// An empty stored starttime degrades to existence only.
 /// Darwin has no /proc: proc_info is unreadable there, so fall back
-/// to a `/bin/kill -0 <pid>` existence probe (the pid-reuse guard
+/// to a `/bin/ps -o state= -p <pid>` probe (the pid-reuse guard
 /// degrades to existence, same as an empty stored starttime). Without
 /// this every macOS job reads dead at first poll and refresh persists
 /// a bogus "failed" before the wrapper marker lands (CI 2026-12-27).
+/// `kill -0` is NOT enough there: a detached leader that exited stays
+/// a zombie of the test/app process (nobody reaps it), kill -0 still
+/// succeeds on zombies, and refresh then stamps a bogus "timeout"
+/// after timeout_ms (second CI iteration, same date). ps state `Z`
+/// counts as dead, mirroring the /proc zombie check above.
 priv fn jobs.pid_alive(info: jobs.JobInfo) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let (readable, starttime, is_zombie): (bool, str, bool) = jobs.proc_info(info.pid)
     if readable {
@@ -407,11 +412,17 @@ priv fn jobs.pid_alive(info: jobs.JobInfo) -> bool needs { std.sys.Fs, std.sys.E
         return false
     }
     let argv: Vec<str> = Vec.new()
-    argv.push("/bin/kill".clone())
-    argv.push("-0".clone())
+    argv.push("/bin/ps".clone())
+    argv.push("-o".clone())
+    argv.push("state=".clone())
+    argv.push("-p".clone())
     argv.push("${info.pid}".clone())
     let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "".clone(), 5000u64)
-    r.error.len() == 0u64 && r.exit_code == 0i64
+    if r.error.len() > 0u64 || r.exit_code != 0i64 {
+        return false
+    }
+    let state: str = r.stdout_render.trim().clone()
+    state.len() > 0u64 && !state.starts_with("Z")
 }
 
 /// Parses the wrapper marker out of status.txt contents.
