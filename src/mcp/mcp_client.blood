@@ -42,6 +42,24 @@
 /// - Failures are named error strings ("Error: MCP server '<name>':
 ///   ..."): discovery failure never kills the caller; agent.blood
 ///   records it in the system-prompt suffix.
+/// - Resources/prompts (v1): `list_resources`/`read_resource` and
+///   `list_prompts`/`get_prompt` ride the same transport request
+///   surface as tools on both transports. `Session` stores the
+///   discovered resource/prompt defs (filled per turn by
+///   `enrich_at`/`enrich_session`, best-effort: a server without
+///   resources/prompts degrades to a note, never a dead turn).
+///   `notifications/resources/list_changed` (and prompts
+///   equivalents) need no handler: rediscovery is per-turn in
+///   agent.blood, so changes land next turn; within a turn the
+///   stdio loop skips notifications and unmatched HTTP SSE
+///   payloads are ignored, as with progress notifications.
+///   Prompt expansion is textual in v1: `get_prompt` renders the
+///   returned messages as tool outcome text the model reads and
+///   acts on. Upstream DSH expands prompts into the conversation
+///   directly; that is the documented v1 divergence.
+///   Plan mode: `mcp_*` names (read_resource and prompt tools
+///   included) are not in plan.allows, so default-deny covers
+///   them (verified by agent.blood tests).
 namespace mcp_client
 
 pub const mcp_client.PROTOCOL_VERSION: str = "2024-11-05";
@@ -51,7 +69,11 @@ pub const mcp_client.DISCOVERY_TIMEOUT_MS: u64 = 10000u64;
 pub const mcp_client.CALL_TIMEOUT_MS: u64 = 60000u64;
 pub const mcp_client.MAX_LINE_BYTES: u64 = 4194304u64;
 pub const mcp_client.MAX_TOOLS_PER_SERVER: u64 = 64u64;
+pub const mcp_client.MAX_RESOURCES_PER_SERVER: u64 = 64u64;
+pub const mcp_client.MAX_PROMPTS_PER_SERVER: u64 = 64u64;
+pub const mcp_client.MAX_SPECS_PER_SERVER: u64 = 128u64;
 pub const mcp_client.DEFAULT_INPUT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{}}";
+pub const mcp_client.READ_RESOURCE_PARAMS: str = "{\"type\":\"object\",\"properties\":{\"uri\":{\"type\":\"string\",\"description\":\"Resource URI to read\"}},\"required\":[\"uri\"]}";
 pub const mcp_client.SESSION_HEADER: str = "Mcp-Session-Id";
 pub const mcp_client.HTTP_MAX_TIME_S_FALLBACK: u64 = 30u64;
 
@@ -62,6 +84,28 @@ pub struct mcp_client.ToolDef {
     pub name: str = "",
     pub description: str = "",
     pub input_schema: str = "",
+}
+
+/// One resource definition from a server's resources/list result.
+pub struct mcp_client.ResourceDef {
+    pub uri: str = "",
+    pub name: str = "",
+    pub description: str = "",
+    pub mime_type: str = "",
+}
+
+/// One argument descriptor of a prompt definition.
+pub struct mcp_client.PromptArgDef {
+    pub name: str = "",
+    pub description: str = "",
+    pub required: bool = false,
+}
+
+/// One prompt definition from a server's prompts/list result.
+pub struct mcp_client.PromptDef {
+    pub name: str = "",
+    pub description: str = "",
+    pub arguments: Vec<mcp_client.PromptArgDef> = Vec.new(),
 }
 
 /// One live (or dead) MCP server connection. Linear: `child`
@@ -77,10 +121,14 @@ pub struct mcp_client.Session {
     pub child: Option<std.sys.IoChild> = Option.None,
     pub server_name: str = "",
     pub tools: Vec<mcp_client.ToolDef> = Vec.new(),
+    pub resources: Vec<mcp_client.ResourceDef> = Vec.new(),
+    pub prompts: Vec<mcp_client.PromptDef> = Vec.new(),
     pub next_id: u64 = 1u64,
     pub dead: bool = true,
     pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub tools_truncated: bool = false,
+    pub resources_truncated: bool = false,
+    pub prompts_truncated: bool = false,
     pub mode_http: bool = false,
     pub base_url: str = "",
     pub session_id: str = "",
@@ -631,6 +679,273 @@ pub fn mcp_client.wire_tool_name(server_name: str, tool_name: str) -> str {
     "mcp_${mcp_client.sanitize_name(server_name.clone())}_${mcp_client.sanitize_name(tool_name.clone())}".clone()
 }
 
+/// Wire tool name of the one fixed read_resource tool of a
+/// server: `mcp_<server>_read_resource` (uri is an argument,
+/// enumerated in the spec description, not per-resource tools).
+pub fn mcp_client.wire_resource_name(server_name: str) -> str {
+    "mcp_${mcp_client.sanitize_name(server_name.clone())}_read_resource".clone()
+}
+
+/// Wire tool name of one server prompt: `mcp_<server>_prompt_<name>`
+/// with both parts sanitized.
+pub fn mcp_client.wire_prompt_name(server_name: str, prompt_name: str) -> str {
+    "mcp_${mcp_client.sanitize_name(server_name.clone())}_prompt_${mcp_client.sanitize_name(prompt_name.clone())}".clone()
+}
+
+/// Parses a resources/list `result` JSON text into ResourceDefs.
+/// A missing/empty `name` falls back to the uri. Pure.
+pub fn mcp_client.parse_resources_list(result_text: str) -> Result<Vec<mcp_client.ResourceDef>, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(result_text.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: MCP resources/list result is not valid JSON"),
+    }
+    let items_v: std.json.Value = match mcp_client.jget(root.clone(), "resources") {
+        .Some(v) => v,
+        .None => return Result.Err("Error: MCP resources/list result has no 'resources' array"),
+    }
+    match items_v.clone() {
+        .List { items } => (),
+        _ => return Result.Err("Error: MCP resources/list result has no 'resources' array"),
+    }
+    let out: Vec<mcp_client.ResourceDef> = Vec.new()
+    for i in 0u64..items_v.len() {
+        let item: std.json.Value = match try items_v.at(i) {
+            .Ok(v) => v.clone(),
+            .Err(_) => return Result.Err("Error: MCP resources/list entry ${i} is unreadable"),
+        }
+        let uri: str = mcp_client.jstr(item.clone(), "uri")
+        if uri.len() == 0u64 {
+            return Result.Err("Error: MCP resources/list entry ${i} has no non-empty 'uri'")
+        }
+        let name: str = mcp_client.jstr(item.clone(), "name")
+        let name_eff: str = if name.len() > 0u64 { name.clone() } else { uri.clone() }
+        out.push(mcp_client.ResourceDef { uri: uri.clone(), name: name_eff, description: mcp_client.jstr(item.clone(), "description"), mime_type: mcp_client.jstr(item.clone(), "mimeType") })
+    }
+    Result.Ok(out)
+}
+
+/// Renders a resources/read `result` JSON text as (text, is_error):
+/// text contents joined with "\n"; blob contents as a named
+/// placeholder carrying the base64 byte count; content entries
+/// with neither text nor blob as named placeholders. isError:true
+/// yields an error outcome. Pure.
+pub fn mcp_client.render_resource_result(result_text: str) -> (str, bool) {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(result_text.clone())?
+    } catch {
+        std.json.Bad { .. } => return ("Error: MCP resources/read result is not valid JSON".clone(), true),
+    }
+    let is_error: bool = match mcp_client.jget(root.clone(), "isError") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let contents_v: std.json.Value = match mcp_client.jget(root.clone(), "contents") {
+        .Some(v) => v,
+        .None => return ("Error: MCP resources/read result has no 'contents' array".clone(), true),
+    }
+    match contents_v.clone() {
+        .List { items } => (),
+        _ => return ("Error: MCP resources/read result has no 'contents' array".clone(), true),
+    }
+    let out: str = ""
+    for i in 0u64..contents_v.len() {
+        let entry: std.json.Value = match try contents_v.at(i) {
+            .Ok(v) => v.clone(),
+            .Err(_) => continue,
+        }
+        let uri: str = mcp_client.jstr(entry.clone(), "uri")
+        let mime: str = mcp_client.jstr(entry.clone(), "mimeType")
+        let mime_eff: str = if mime.len() > 0u64 { mime.clone() } else { "unknown".clone() }
+        let piece: str = match mcp_client.jget(entry.clone(), "text") {
+            .Some(.Str { value }) => value.clone(),
+            .Some(_) => "[resource content ${uri}]".clone(),
+            .None => match mcp_client.jget(entry.clone(), "blob") {
+                .Some(.Str { value }) => "[binary resource ${uri}: ${mime_eff}, ${value.len()} bytes (base64)]".clone(),
+                .Some(_) => "[resource content ${uri}]".clone(),
+                .None => if uri.len() > 0u64 { "[resource content ${uri}]".clone() } else { "[resource content]".clone() },
+            },
+        }
+        if out.len() > 0u64 && piece.len() > 0u64 {
+            out.push("\n")
+        }
+        out.push(piece.clone())
+    }
+    if is_error && out.len() == 0u64 {
+        out.push("Error: MCP resource returned an error with no content")
+    }
+    (out.clone(), is_error)
+}
+
+/// Parses a prompts/list `result` JSON text into PromptDefs.
+/// Argument entries with an empty name are skipped. Pure.
+pub fn mcp_client.parse_prompts_list(result_text: str) -> Result<Vec<mcp_client.PromptDef>, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(result_text.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: MCP prompts/list result is not valid JSON"),
+    }
+    let items_v: std.json.Value = match mcp_client.jget(root.clone(), "prompts") {
+        .Some(v) => v,
+        .None => return Result.Err("Error: MCP prompts/list result has no 'prompts' array"),
+    }
+    match items_v.clone() {
+        .List { items } => (),
+        _ => return Result.Err("Error: MCP prompts/list result has no 'prompts' array"),
+    }
+    let out: Vec<mcp_client.PromptDef> = Vec.new()
+    for i in 0u64..items_v.len() {
+        let item: std.json.Value = match try items_v.at(i) {
+            .Ok(v) => v.clone(),
+            .Err(_) => return Result.Err("Error: MCP prompts/list entry ${i} is unreadable"),
+        }
+        let name: str = mcp_client.jstr(item.clone(), "name")
+        if name.len() == 0u64 {
+            return Result.Err("Error: MCP prompts/list entry ${i} has no non-empty 'name'")
+        }
+        let args: Vec<mcp_client.PromptArgDef> = Vec.new()
+        match mcp_client.jget(item.clone(), "arguments") {
+            .Some(av) => {
+                match av.clone() {
+                    .List { items } => {
+                        for ai in 0u64..av.len() {
+                            let arg_v: std.json.Value = match try av.at(ai) {
+                                .Ok(v) => v.clone(),
+                                .Err(_) => continue,
+                            }
+                            let aname: str = mcp_client.jstr(arg_v.clone(), "name")
+                            if aname.len() == 0u64 {
+                                continue
+                            }
+                            let req: bool = match mcp_client.jget(arg_v.clone(), "required") {
+                                .Some(.Bool { value }) => value,
+                                _ => false,
+                            }
+                            args.push(mcp_client.PromptArgDef { name: aname.clone(), description: mcp_client.jstr(arg_v.clone(), "description"), required: req })
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+        out.push(mcp_client.PromptDef { name: name.clone(), description: mcp_client.jstr(item.clone(), "description"), arguments: args.clone() })
+    }
+    Result.Ok(out)
+}
+
+/// Renders a prompts/get `result` JSON text as (text, is_error):
+/// messages joined with "\n", each prefixed with its role when
+/// present; text content inline, image/audio content as named
+/// placeholders (mime when advertised), other/missing content as
+/// placeholder lines. isError:true yields an error outcome. The
+/// rendered text is the tool output the model acts on (v1 textual
+/// prompt expansion; see header). Pure.
+pub fn mcp_client.render_prompt_result(result_text: str) -> (str, bool) {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(result_text.clone())?
+    } catch {
+        std.json.Bad { .. } => return ("Error: MCP prompts/get result is not valid JSON".clone(), true),
+    }
+    let is_error: bool = match mcp_client.jget(root.clone(), "isError") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let msgs_v: std.json.Value = match mcp_client.jget(root.clone(), "messages") {
+        .Some(v) => v,
+        .None => return ("Error: MCP prompts/get result has no 'messages' array".clone(), true),
+    }
+    match msgs_v.clone() {
+        .List { items } => (),
+        _ => return ("Error: MCP prompts/get result has no 'messages' array".clone(), true),
+    }
+    let out: str = ""
+    for i in 0u64..msgs_v.len() {
+        let msg: std.json.Value = match try msgs_v.at(i) {
+            .Ok(v) => v.clone(),
+            .Err(_) => continue,
+        }
+        let role: str = mcp_client.jstr(msg.clone(), "role")
+        let core: str = match mcp_client.jget(msg.clone(), "content") {
+            .Some(cv) => {
+                let btype: str = mcp_client.jstr(cv.clone(), "type")
+                if btype == "text" {
+                    mcp_client.jstr(cv.clone(), "text")
+                } else if btype == "image" || btype == "audio" {
+                    let mime: str = mcp_client.jstr(cv.clone(), "mimeType")
+                    if mime.len() > 0u64 { "[${btype} content: ${mime}]".clone() } else { "[${btype} content]".clone() }
+                } else if btype.len() > 0u64 {
+                    "[${btype} content]".clone()
+                } else {
+                    "[unknown content]".clone()
+                }
+            },
+            .None => "[unknown content]".clone(),
+        }
+        let piece: str = if role.len() > 0u64 { "${role}: ${core}".clone() } else { core.clone() }
+        if out.len() > 0u64 {
+            out.push("\n")
+        }
+        out.push(piece.clone())
+    }
+    if is_error && out.len() == 0u64 {
+        out.push("Error: MCP prompt returned an error with no content")
+    }
+    (out.clone(), is_error)
+}
+
+/// JSON string literal for `s` ("" quoted on encode failure) for
+/// hand-built schemas. Pure.
+priv fn mcp_client.json_str_or_empty(s: str) -> str {
+    match try wire.json_string(s.clone()) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"".clone(),
+    }
+}
+
+/// inputSchema JSON generated from one prompt's argument
+/// descriptors: string properties (description when advertised)
+/// plus a `required` list (omitted when empty). Pure.
+pub fn mcp_client.prompt_input_schema(prompt: mcp_client.PromptDef) -> str {
+    let out: str = "{\"type\":\"object\",\"properties\":{".clone()
+    let first: bool = true
+    let required_names: Vec<str> = Vec.new()
+    for arg in prompt.arguments.clone() {
+        if arg.name.len() == 0u64 {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        let name_json: str = mcp_client.json_str_or_empty(arg.name.clone())
+        let desc_part: str = if arg.description.len() > 0u64 {
+            ",\"description\":${mcp_client.json_str_or_empty(arg.description.clone())}".clone()
+        } else {
+            "".clone()
+        }
+        out.push("${name_json}:{\"type\":\"string\"${desc_part}}".clone())
+        if arg.required {
+            required_names.push(arg.name.clone())
+        }
+    }
+    out.push("}")
+    if required_names.len() > 0u64 {
+        out.push(",\"required\":[")
+        let rfirst: bool = true
+        for rn in required_names.clone() {
+            if !rfirst {
+                out.push(",")
+            }
+            rfirst = false
+            out.push(mcp_client.json_str_or_empty(rn.clone()))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out.clone()
+}
+
 /// Merged child env: the subprocess scrubbed env with the
 /// server's explicit pairs overriding same-name entries.
 priv fn mcp_client.merged_env(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
@@ -659,7 +974,7 @@ pub fn mcp_client.close(move s: mcp_client.Session) needs { std.sys.Fs, std.sys.
     let http_mode: bool = s.mode_http
     let http_url: str = s.base_url.clone()
     let http_sid: str = s.session_id.clone()
-    let mcp_client.Session { child, server_name: _sn, tools: _t, next_id: _id, dead: _d, buf: _buf, tools_truncated: _tr, mode_http: _hm, base_url: _bu, session_id: _sid } = move s
+    let mcp_client.Session { child, server_name: _sn, tools: _t, resources: _r, prompts: _p, next_id: _id, dead: _d, buf: _buf, tools_truncated: _tr, resources_truncated: _rt, prompts_truncated: _pt, mode_http: _hm, base_url: _bu, session_id: _sid } = move s
     if http_mode && http_url.len() > 0u64 {
         let _r: Result<(u64, str, str), str> = mcp_client.http_do(http_url.clone(), "DELETE".clone(), http_sid.clone(), "".clone(), 5000u64)
     }
@@ -1018,10 +1333,14 @@ pub fn mcp_client.start_server(
         child: Option.Some { value: child },
         server_name: server_name.clone(),
         tools: Vec.new(),
+        resources: Vec.new(),
+        prompts: Vec.new(),
         next_id: 1u64,
         dead: false,
         buf: std.bytes.Bytes.new(),
         tools_truncated: false,
+        resources_truncated: false,
+        prompts_truncated: false,
         mode_http: false,
         base_url: "".clone(),
         session_id: "".clone(),
@@ -1116,10 +1435,14 @@ pub fn mcp_client.start_server_http(
         child: Option.None,
         server_name: server_name.clone(),
         tools: Vec.new(),
+        resources: Vec.new(),
+        prompts: Vec.new(),
         next_id: 1u64,
         dead: false,
         buf: std.bytes.Bytes.new(),
         tools_truncated: false,
+        resources_truncated: false,
+        prompts_truncated: false,
         mode_http: true,
         base_url: url.clone(),
         session_id: "".clone(),
@@ -1187,15 +1510,187 @@ pub fn mcp_client.call_tool(
     }
 }
 
-priv fn mcp_client.take_at(mut reg: Vec<mcp_client.Session>, idx: u64) -> mcp_client.Session {
+/// Lists resources on a live session (resources/list over either
+/// transport); the parsed defs are returned, not stored (callers
+/// such as `enrich_session` store them on the session).
+pub fn mcp_client.list_resources(
+    move session: mcp_client.Session,
+    timeout_ms: u64,
+) -> (Result<Vec<mcp_client.ResourceDef>, str>, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let effective_timeout: u64 = if timeout_ms == 0u64 { mcp_client.DISCOVERY_TIMEOUT_MS } else { timeout_ms }
+    let (r, s2): (Result<str, str>, mcp_client.Session) = mcp_client.request(move session, "resources/list", "{}".clone(), effective_timeout)
+    match r {
+        .Err(message) => (Result.Err(message.clone()), s2),
+        .Ok(result_text) => (mcp_client.parse_resources_list(result_text.clone()), s2),
+    }
+}
+
+/// Reads one resource by uri (resources/read over either
+/// transport) and returns the rendered outcome plus the
+/// replacement session. Text contents are joined; blob contents
+/// render as a named placeholder with the byte count. A server
+/// isError result (e.g. unknown uri) is an error outcome.
+pub fn mcp_client.read_resource(
+    move session: mcp_client.Session,
+    uri: str,
+    timeout_ms: u64,
+) -> (tools.Outcome, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if uri.len() == 0u64 {
+        return (mcp_client.err_outcome("Error: MCP resource uri is required"), session)
+    }
+    let uri_json: str = match try wire.json_string(uri.clone()) {
+        .Ok(s) => s,
+        .Err(_) => return (mcp_client.err_outcome("Error: MCP resource uri is not encodable"), session),
+    }
+    let params: str = "{\"uri\":${uri_json}}".clone()
+    let effective_timeout: u64 = if timeout_ms == 0u64 { mcp_client.CALL_TIMEOUT_MS } else { timeout_ms }
+    let (r, s2): (Result<str, str>, mcp_client.Session) = mcp_client.request(move session, "resources/read", params.clone(), effective_timeout)
+    match r {
+        .Err(message) => (mcp_client.err_outcome(message.clone()), s2),
+        .Ok(result_text) => {
+            let (text, is_error): (str, bool) = mcp_client.render_resource_result(result_text.clone())
+            (tools.Outcome { text, is_error }, s2)
+        },
+    }
+}
+
+/// Lists prompts on a live session (prompts/list over either
+/// transport); parsed defs are returned, not stored.
+pub fn mcp_client.list_prompts(
+    move session: mcp_client.Session,
+    timeout_ms: u64,
+) -> (Result<Vec<mcp_client.PromptDef>, str>, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let effective_timeout: u64 = if timeout_ms == 0u64 { mcp_client.DISCOVERY_TIMEOUT_MS } else { timeout_ms }
+    let (r, s2): (Result<str, str>, mcp_client.Session) = mcp_client.request(move session, "prompts/list", "{}".clone(), effective_timeout)
+    match r {
+        .Err(message) => (Result.Err(message.clone()), s2),
+        .Ok(result_text) => (mcp_client.parse_prompts_list(result_text.clone()), s2),
+    }
+}
+
+/// Gets one prompt by name with an arguments object (prompts/get
+/// over either transport) and returns the rendered outcome plus
+/// the replacement session. The rendered messages text becomes
+/// the tool outcome text the model acts on (v1 textual prompt
+/// expansion; upstream expands into the conversation directly).
+pub fn mcp_client.get_prompt(
+    move session: mcp_client.Session,
+    prompt_name: str,
+    arguments_json: str,
+    timeout_ms: u64,
+) -> (tools.Outcome, mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if prompt_name.len() == 0u64 {
+        return (mcp_client.err_outcome("Error: MCP prompt name is required"), session)
+    }
+    let args_eff: str = if arguments_json.trim().len() == 0u64 { "{}".clone() } else { arguments_json.clone() }
+    let valid: bool = try {
+        let _v: std.json.Value = std.json.decode<std.json.Value>(args_eff.clone())?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid {
+        return (mcp_client.err_outcome("Error: MCP prompt '${prompt_name}' arguments are not valid JSON"), session)
+    }
+    let name_json: str = match try wire.json_string(prompt_name.clone()) {
+        .Ok(s) => s,
+        .Err(_) => return (mcp_client.err_outcome("Error: MCP prompt name is not encodable"), session),
+    }
+    let params: str = "{\"name\":${name_json},\"arguments\":${args_eff}}".clone()
+    let effective_timeout: u64 = if timeout_ms == 0u64 { mcp_client.CALL_TIMEOUT_MS } else { timeout_ms }
+    let (r, s2): (Result<str, str>, mcp_client.Session) = mcp_client.request(move session, "prompts/get", params.clone(), effective_timeout)
+    match r {
+        .Err(message) => (mcp_client.err_outcome(message.clone()), s2),
+        .Ok(result_text) => {
+            let (text, is_error): (str, bool) = mcp_client.render_prompt_result(result_text.clone())
+            (tools.Outcome { text, is_error }, s2)
+        },
+    }
+}
+
+/// Best-effort resources/prompts enrichment of one session
+/// (after tools/list): lists both, stores the defs capped at
+/// MAX_RESOURCES_PER_SERVER / MAX_PROMPTS_PER_SERVER on the
+/// session, and returns notes for each failure (never an Err).
+/// A dead session is returned untouched with no notes.
+pub fn mcp_client.enrich_session(
+    move session: mcp_client.Session,
+) -> (mcp_client.Session, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let notes: Vec<str> = Vec.new()
+    let cur: mcp_client.Session = session
+    if cur.dead {
+        return (cur, notes)
+    }
+    let (res_r, s2): (Result<Vec<mcp_client.ResourceDef>, str>, mcp_client.Session) = mcp_client.list_resources(move cur, mcp_client.DISCOVERY_TIMEOUT_MS)
+    let cur2: mcp_client.Session = s2
+    match res_r {
+        .Ok(all_res) => {
+            let truncated: bool = all_res.len() > mcp_client.MAX_RESOURCES_PER_SERVER
+            let kept: Vec<mcp_client.ResourceDef> = Vec.new()
+            for i in 0u64..all_res.len() {
+                if i >= mcp_client.MAX_RESOURCES_PER_SERVER {
+                    break
+                }
+                kept.push(all_res.get_cloned(i) ?? mcp_client.ResourceDef {})
+            }
+            if truncated {
+                notes.push("MCP server ${cur2.server_name} advertised more than ${mcp_client.MAX_RESOURCES_PER_SERVER} resources; only the first ${mcp_client.MAX_RESOURCES_PER_SERVER} are available")
+            }
+            cur2.resources = kept.clone()
+            cur2.resources_truncated = truncated
+        },
+        .Err(message) => notes.push("MCP server ${cur2.server_name} resources unavailable: ${message}"),
+    }
+    if cur2.dead {
+        return (cur2, notes)
+    }
+    let (pr_r, s3): (Result<Vec<mcp_client.PromptDef>, str>, mcp_client.Session) = mcp_client.list_prompts(move cur2, mcp_client.DISCOVERY_TIMEOUT_MS)
+    let cur3: mcp_client.Session = s3
+    match pr_r {
+        .Ok(all_pr) => {
+            let truncated: bool = all_pr.len() > mcp_client.MAX_PROMPTS_PER_SERVER
+            let kept: Vec<mcp_client.PromptDef> = Vec.new()
+            for i in 0u64..all_pr.len() {
+                if i >= mcp_client.MAX_PROMPTS_PER_SERVER {
+                    break
+                }
+                kept.push(all_pr.get_cloned(i) ?? mcp_client.PromptDef {})
+            }
+            if truncated {
+                notes.push("MCP server ${cur3.server_name} advertised more than ${mcp_client.MAX_PROMPTS_PER_SERVER} prompts; only the first ${mcp_client.MAX_PROMPTS_PER_SERVER} are available")
+            }
+            cur3.prompts = kept.clone()
+            cur3.prompts_truncated = truncated
+        },
+        .Err(message) => notes.push("MCP server ${cur3.server_name} prompts unavailable: ${message}"),
+    }
+    (cur3, notes)
+}
+
+/// Enriches the session at `idx` in a registry in place
+/// (take/enrich/put_back) and returns the notes. Agent.blood
+/// calls this per server after `discover`; failures degrade to
+/// notes and never kill the turn.
+pub fn mcp_client.enrich_at(mut reg: Vec<mcp_client.Session>, idx: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let taken: mcp_client.Session = mcp_client.take_at_impl(mut reg, idx)
+    let (enriched, notes): (mcp_client.Session, Vec<str>) = mcp_client.enrich_session(move taken)
+    mcp_client.put_back(mut reg, idx, move enriched)
+    notes
+}
+
+priv fn mcp_client.take_at_impl(mut reg: Vec<mcp_client.Session>, idx: u64) -> mcp_client.Session {
     let placeholder: mcp_client.Session = mcp_client.Session {
         child: Option.None,
         server_name: reg[idx].server_name.clone(),
         tools: Vec.new(),
+        resources: Vec.new(),
+        prompts: Vec.new(),
         next_id: reg[idx].next_id,
         dead: true,
         buf: std.bytes.Bytes.new(),
         tools_truncated: false,
+        resources_truncated: false,
+        prompts_truncated: false,
         mode_http: false,
         base_url: "".clone(),
         session_id: "".clone(),
@@ -1203,7 +1698,13 @@ priv fn mcp_client.take_at(mut reg: Vec<mcp_client.Session>, idx: u64) -> mcp_cl
     std.mem.replace(mut reg[idx], move placeholder)
 }
 
-priv fn mcp_client.put_back(mut reg: Vec<mcp_client.Session>, idx: u64, move s: mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn mcp_client.take_at(mut reg: Vec<mcp_client.Session>, idx: u64) -> mcp_client.Session {
+    mcp_client.take_at_impl(mut reg, idx)
+}
+
+/// Atomically replaces the session at `idx` with a dead
+/// placeholder and returns the original (routing/enrichment).
+pub fn mcp_client.put_back(mut reg: Vec<mcp_client.Session>, idx: u64, move s: mcp_client.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let placeholder: mcp_client.Session = std.mem.replace(mut reg[idx], move s)
     mcp_client.close(move placeholder)
 }
@@ -1223,10 +1724,51 @@ priv fn mcp_client.find_route(mut reg: Vec<mcp_client.Session>, wire_name: str) 
     Option.None
 }
 
+/// Finds the session index behind a read_resource wire name
+/// (`mcp_<server>_read_resource`). Borrowed scan.
+priv fn mcp_client.find_resource_route(mut reg: Vec<mcp_client.Session>, wire_name: str) -> Option<u64> {
+    for si in 0u64..reg.len() {
+        if mcp_client.wire_resource_name(reg[si].server_name.clone()) == wire_name {
+            return Option.Some { value: si }
+        }
+    }
+    Option.None
+}
+
+/// Finds the (session index, original prompt name) behind a
+/// prompt wire name by matching against each session's stored
+/// prompt defs. Borrowed scan; None means unknown.
+priv fn mcp_client.find_prompt_route(mut reg: Vec<mcp_client.Session>, wire_name: str) -> Option<(u64, str)> {
+    for si in 0u64..reg.len() {
+        for pi in 0u64..reg[si].prompts.len() {
+            let pname: str = reg[si].prompts[pi].name.clone()
+            if mcp_client.wire_prompt_name(reg[si].server_name.clone(), pname.clone()) == wire_name {
+                return Option.Some { value: (si, pname.clone()) }
+            }
+        }
+    }
+    Option.None
+}
+
+/// The `uri` string argument of a read_resource call's raw
+/// arguments JSON ("" when absent, non-string or unparsable).
+priv fn mcp_client.arg_uri(arguments_json: str) -> str {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments_json.clone())?
+    } catch {
+        std.json.Bad { .. } => return "".clone(),
+    }
+    mcp_client.jstr(root.clone(), "uri")
+}
+
 /// Routes one `mcp_*` wire tool call to its session: unknown
 /// wire names and the empty-registry (legacy entrypoint) case
 /// answer named error outcomes with the registry untouched;
 /// known calls consume/replace exactly one session in place.
+/// Resolution order mirrors `build_specs`: a wire name matching
+/// a tool wins, then the server's read_resource tool, then a
+/// prompt tool (looked up by name in the session's stored
+/// prompt defs).
 pub fn mcp_client.call_by_wire(
     move reg: Vec<mcp_client.Session>,
     wire_name: str,
@@ -1244,23 +1786,54 @@ pub fn mcp_client.call_by_wire(
             mcp_client.put_back(mut reg, idx, move back)
             (outcome, reg)
         },
-        .None => (mcp_client.err_outcome("Error: unknown MCP tool '${wire_name}'"), reg),
+        .None => match mcp_client.find_resource_route(mut reg, wire_name.clone()) {
+            .Some(idx) => {
+                let uri: str = mcp_client.arg_uri(arguments_json.clone())
+                if uri.len() == 0u64 {
+                    return (mcp_client.err_outcome("Error: MCP read_resource tool '${wire_name}' requires a non-empty 'uri' argument"), reg)
+                }
+                let taken: mcp_client.Session = mcp_client.take_at(mut reg, idx)
+                let (outcome, back): (tools.Outcome, mcp_client.Session) = mcp_client.read_resource(move taken, uri.clone(), mcp_client.CALL_TIMEOUT_MS)
+                mcp_client.put_back(mut reg, idx, move back)
+                (outcome, reg)
+            },
+            .None => match mcp_client.find_prompt_route(mut reg, wire_name.clone()) {
+                .Some(route) => {
+                    let idx: u64 = route.0
+                    let original: str = route.1.clone()
+                    let taken: mcp_client.Session = mcp_client.take_at(mut reg, idx)
+                    let (outcome, back): (tools.Outcome, mcp_client.Session) = mcp_client.get_prompt(move taken, original.clone(), arguments_json.clone(), mcp_client.CALL_TIMEOUT_MS)
+                    mcp_client.put_back(mut reg, idx, move back)
+                    (outcome, reg)
+                },
+                .None => (mcp_client.err_outcome("Error: unknown MCP tool '${wire_name}'"), reg),
+            },
+        },
     }
 }
 
 /// Builds the dynamic wire specs for one turn from the live
-/// registry: one `mcp_<server>_<tool>` spec per discovered tool,
-/// description prefixed `[mcp:<server>] `, parameters = the
-/// tool's inputSchema verbatim (default object schema when the
-/// stored schema text is not a JSON object). Colliding wire
-/// names (after sanitization) are skipped with a note; empty
-/// tool names are skipped with a note. Borrows the registry.
+/// registry: one `mcp_<server>_<tool>` spec per discovered tool
+/// (parameters = the tool's inputSchema verbatim, default object
+/// schema when not a JSON object), plus per server one fixed
+/// `mcp_<server>_read_resource` spec (uri required; the stored
+/// resource uris enumerated in its description) when the session
+/// has resources, plus one `mcp_<server>_prompt_<name>` spec per
+/// stored prompt (inputSchema generated from its argument
+/// descriptors). Description prefixed `[mcp:<server>] `.
+/// Colliding wire names (after sanitization) are skipped with a
+/// note; empty tool/prompt names are skipped with a note.
+/// Per-server specs are capped at MAX_SPECS_PER_SERVER
+/// (tools+resources+prompts); overflow is skipped with one note.
+/// Borrows the registry.
 pub fn mcp_client.build_specs(mut reg: Vec<mcp_client.Session>) -> (Vec<wire.ToolSpec>, Vec<str>) {
     let specs: Vec<wire.ToolSpec> = Vec.new()
     let notes: Vec<str> = Vec.new()
     let seen: Vec<str> = Vec.new()
     for si in 0u64..reg.len() {
         let server_name: str = reg[si].server_name.clone()
+        let server_specs: u64 = 0u64
+        let overflow_noted: bool = false
         if reg[si].tools_truncated {
             notes.push("MCP server ${server_name} advertised more than ${mcp_client.MAX_TOOLS_PER_SERVER} tools; only the first ${mcp_client.MAX_TOOLS_PER_SERVER} are available")
         }
@@ -1279,6 +1852,13 @@ pub fn mcp_client.build_specs(mut reg: Vec<mcp_client.Session>) -> (Vec<wire.Too
             }
             if dup {
                 notes.push("MCP tool '${wire_name}' (server ${server_name}, tool ${tname}) collides with an earlier tool of the same wire name; skipped")
+                continue
+            }
+            if server_specs >= mcp_client.MAX_SPECS_PER_SERVER {
+                if !overflow_noted {
+                    notes.push("MCP server ${server_name} exceeds ${mcp_client.MAX_SPECS_PER_SERVER} specs (tools+resources+prompts); remaining specs skipped")
+                    overflow_noted = true
+                }
                 continue
             }
             seen.push(wire_name.clone())
@@ -1300,6 +1880,91 @@ pub fn mcp_client.build_specs(mut reg: Vec<mcp_client.Session>) -> (Vec<wire.Too
                 description: "[mcp:${server_name}] ${desc_eff}",
                 parameters: params.clone(),
             })
+            server_specs = server_specs + 1u64
+        }
+        if reg[si].resources_truncated {
+            notes.push("MCP server ${server_name} advertised more than ${mcp_client.MAX_RESOURCES_PER_SERVER} resources; only the first ${mcp_client.MAX_RESOURCES_PER_SERVER} are available")
+        }
+        if reg[si].resources.len() > 0u64 {
+            let wire_name: str = mcp_client.wire_resource_name(server_name.clone())
+            let dup: bool = false
+            for prev in seen.clone() {
+                if prev == wire_name {
+                    dup = true
+                }
+            }
+            if dup {
+                notes.push("MCP tool '${wire_name}' (server ${server_name}, read_resource) collides with an earlier tool of the same wire name; skipped")
+            } else if server_specs >= mcp_client.MAX_SPECS_PER_SERVER {
+                if !overflow_noted {
+                    notes.push("MCP server ${server_name} exceeds ${mcp_client.MAX_SPECS_PER_SERVER} specs (tools+resources+prompts); remaining specs skipped")
+                    overflow_noted = true
+                }
+            } else {
+                seen.push(wire_name.clone())
+                let listing: str = "".clone()
+                for ri in 0u64..reg[si].resources.len() {
+                    if ri >= mcp_client.MAX_RESOURCES_PER_SERVER {
+                        break
+                    }
+                    let rdef: mcp_client.ResourceDef = reg[si].resources.get_cloned(ri) ?? mcp_client.ResourceDef {}
+                    if listing.len() > 0u64 {
+                        listing.push(", ")
+                    }
+                    if rdef.name.len() > 0u64 && rdef.name != rdef.uri {
+                        listing.push("${rdef.uri} (${rdef.name})".clone())
+                    } else {
+                        listing.push(rdef.uri.clone())
+                    }
+                    if rdef.description.len() > 0u64 {
+                        listing.push(" - ${rdef.description}".clone())
+                    }
+                }
+                specs.push(wire.ToolSpec {
+                    name: wire_name.clone(),
+                    description: "[mcp:${server_name}] Read a resource by uri (resources/read). Available resources: ${listing}",
+                    parameters: mcp_client.READ_RESOURCE_PARAMS.clone(),
+                })
+                server_specs = server_specs + 1u64
+            }
+        }
+        if reg[si].prompts_truncated {
+            notes.push("MCP server ${server_name} advertised more than ${mcp_client.MAX_PROMPTS_PER_SERVER} prompts; only the first ${mcp_client.MAX_PROMPTS_PER_SERVER} are available")
+        }
+        for pi in 0u64..reg[si].prompts.len() {
+            let pdef: mcp_client.PromptDef = reg[si].prompts.get_cloned(pi) ?? mcp_client.PromptDef {}
+            let pname: str = pdef.name.clone()
+            if pname.len() == 0u64 {
+                notes.push("MCP server ${server_name} advertised a prompt with an empty name; skipped")
+                continue
+            }
+            let wire_name: str = mcp_client.wire_prompt_name(server_name.clone(), pname.clone())
+            let dup: bool = false
+            for prev in seen.clone() {
+                if prev == wire_name {
+                    dup = true
+                }
+            }
+            if dup {
+                notes.push("MCP tool '${wire_name}' (server ${server_name}, prompt ${pname}) collides with an earlier tool of the same wire name; skipped")
+                continue
+            }
+            if server_specs >= mcp_client.MAX_SPECS_PER_SERVER {
+                if !overflow_noted {
+                    notes.push("MCP server ${server_name} exceeds ${mcp_client.MAX_SPECS_PER_SERVER} specs (tools+resources+prompts); remaining specs skipped")
+                    overflow_noted = true
+                }
+                continue
+            }
+            seen.push(wire_name.clone())
+            let raw_desc: str = pdef.description.clone()
+            let desc_eff: str = if raw_desc.len() > 0u64 { raw_desc.clone() } else { pname.clone() }
+            specs.push(wire.ToolSpec {
+                name: wire_name.clone(),
+                description: "[mcp:${server_name}] Prompt ${pname}: ${desc_eff}",
+                parameters: mcp_client.prompt_input_schema(pdef.clone()),
+            })
+            server_specs = server_specs + 1u64
         }
     }
     (specs, notes)
@@ -1399,10 +2064,14 @@ test "mcp sanitize, wire names, spec building and collisions" {
         child: Option.None,
         server_name: "srv".clone(),
         tools: [mcp_client.ToolDef { name: "a b".clone(), description: "first".clone(), input_schema: "{\"type\":\"object\"}".clone() }, mcp_client.ToolDef { name: "a_b".clone(), description: "second".clone(), input_schema: "{\"type\":\"object\"}".clone() }],
+        resources: Vec.new(),
+        prompts: Vec.new(),
         next_id: 1u64,
         dead: true,
         buf: std.bytes.Bytes.new(),
         tools_truncated: false,
+        resources_truncated: false,
+        prompts_truncated: false,
         mode_http: false,
         base_url: "".clone(),
         session_id: "".clone(),
@@ -1425,6 +2094,120 @@ test "mcp sanitize, wire names, spec building and collisions" {
     }
 }
 
+test "mcp resources/prompts parse, render, schema, wire names and spec caps" {
+    let res: Vec<mcp_client.ResourceDef> = match mcp_client.parse_resources_list("{\"resources\":[{\"uri\":\"app://config\",\"name\":\"Config\",\"description\":\"App config\",\"mimeType\":\"application/json\"},{\"uri\":\"app://blob\"}]}") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    assert res.len() == 2u64
+    assert res.get_cloned(0u64).map({ move r => r.uri }) == Option.Some { value: "app://config".clone() }
+    assert res.get_cloned(0u64).map({ move r => r.mime_type }) == Option.Some { value: "application/json".clone() }
+    assert res.get_cloned(1u64).map({ move r => r.name }) == Option.Some { value: "app://blob".clone() }
+    let bad_res: bool = match mcp_client.parse_resources_list("{\"nope\":[]}") {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert bad_res
+    let (rt1, rerr1): (str, bool) = mcp_client.render_resource_result("{\"contents\":[{\"uri\":\"app://config\",\"mimeType\":\"text/plain\",\"text\":\"one\"},{\"uri\":\"app://config\",\"text\":\"two\"}]}")
+    assert !rerr1
+    assert rt1 == "one\ntwo"
+    let (rt2, rerr2): (str, bool) = mcp_client.render_resource_result("{\"contents\":[{\"uri\":\"app://blob\",\"mimeType\":\"application/octet-stream\",\"blob\":\"QUJDREVGRw==\"}]}")
+    assert !rerr2
+    assert rt2.contains("[binary resource app://blob: application/octet-stream, 12 bytes (base64)]")
+    let (rt3, rerr3): (str, bool) = mcp_client.render_resource_result("{\"contents\":[{\"uri\":\"app://nope\",\"text\":\"no such resource\"}],\"isError\":true}")
+    assert rerr3
+    assert rt3 == "no such resource"
+    let (rt4, rerr4): (str, bool) = mcp_client.render_resource_result("{\"nope\":[]}")
+    assert rerr4
+    assert rt4.contains("no 'contents' array")
+    let prs: Vec<mcp_client.PromptDef> = match mcp_client.parse_prompts_list("{\"prompts\":[{\"name\":\"greet\",\"description\":\"Greet\",\"arguments\":[{\"name\":\"who\",\"description\":\"Who\",\"required\":true},{\"name\":\"style\"}]},{\"name\":\"plain\"}]}") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    assert prs.len() == 2u64
+    assert prs.get_cloned(0u64).map({ move p => p.arguments.len() }) == Option.Some { value: 2u64 }
+    assert prs.get_cloned(0u64).map({ move p => p.arguments.get_cloned(0u64).map({ move a => a.required }) }) == Option.Some { value: Option.Some { value: true } }
+    assert prs.get_cloned(0u64).map({ move p => p.arguments.get_cloned(1u64).map({ move a => a.required }) }) == Option.Some { value: Option.Some { value: false } }
+    let (pt1, perr1): (str, bool) = mcp_client.render_prompt_result("{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Hello Marlon\"}},{\"role\":\"assistant\",\"content\":{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA\"}}]}")
+    assert !perr1
+    assert pt1 == "user: Hello Marlon\nassistant: [image content: image/png]"
+    assert mcp_client.wire_resource_name("srv.a") == "mcp_srv_a_read_resource"
+    assert mcp_client.wire_prompt_name("srv", "my prompt") == "mcp_srv_prompt_my_prompt"
+    let greet: mcp_client.PromptDef = prs.get_cloned(0u64) ?? mcp_client.PromptDef {}
+    let schema: str = mcp_client.prompt_input_schema(greet.clone())
+    assert schema.contains("\"who\":{\"type\":\"string\",\"description\":\"Who\"}")
+    assert schema.contains("\"style\":{\"type\":\"string\"}")
+    assert schema.contains("\"required\":[\"who\"]")
+    assert mcp_client.prompt_input_schema(mcp_client.PromptDef {}) == "{\"type\":\"object\",\"properties\":{}}"
+    // Spec generation: fixed read_resource + per-prompt specs,
+    // sanitized collision skipped with a note.
+    let reg: Vec<mcp_client.Session> = Vec.new()
+    reg.push(mcp_client.Session {
+        child: Option.None,
+        server_name: "srv".clone(),
+        tools: Vec.new(),
+        resources: [mcp_client.ResourceDef { uri: "app://config".clone(), name: "Config".clone(), description: "App config".clone(), mime_type: "application/json".clone() }],
+        prompts: [mcp_client.PromptDef { name: "gree t".clone(), description: "First".clone(), arguments: Vec.new() }, mcp_client.PromptDef { name: "gree_t".clone(), description: "Second".clone(), arguments: Vec.new() }],
+        next_id: 1u64,
+        dead: true,
+        buf: std.bytes.Bytes.new(),
+        tools_truncated: false,
+        resources_truncated: false,
+        prompts_truncated: false,
+        mode_http: false,
+        base_url: "".clone(),
+        session_id: "".clone(),
+    })
+    let (specs, notes): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut reg)
+    assert specs.len() == 2u64
+    assert specs.get_cloned(0u64).map({ move s => s.name }) == Option.Some { value: "mcp_srv_read_resource".clone() }
+    assert specs.get_cloned(0u64).map({ move s => s.parameters }) == Option.Some { value: mcp_client.READ_RESOURCE_PARAMS.clone() }
+    assert specs.get_cloned(0u64).map({ move s => s.description.contains("app://config (Config) - App config") }) == Option.Some { value: true }
+    assert specs.get_cloned(1u64).map({ move s => s.name }) == Option.Some { value: "mcp_srv_prompt_gree_t".clone() }
+    assert notes.len() == 1u64
+    assert notes.get_cloned(0u64).map({ move n => n.contains("collides") }) == Option.Some { value: true }
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        mcp_client.close_all(move reg)
+    }
+    // Per-server spec cap: 130 prompts + 1 resource tool stays
+    // at MAX_SPECS_PER_SERVER specs with one overflow note.
+    let many: Vec<mcp_client.PromptDef> = Vec.new()
+    for i in 0u64..130u64 {
+        let pname: str = "p".clone()
+        pname.push_u64(i)
+        many.push(mcp_client.PromptDef { name: pname.clone(), description: "".clone(), arguments: Vec.new() })
+    }
+    let reg2: Vec<mcp_client.Session> = Vec.new()
+    reg2.push(mcp_client.Session {
+        child: Option.None,
+        server_name: "big".clone(),
+        tools: Vec.new(),
+        resources: [mcp_client.ResourceDef { uri: "app://x".clone(), name: "X".clone(), description: "".clone(), mime_type: "".clone() }],
+        prompts: many.clone(),
+        next_id: 1u64,
+        dead: true,
+        buf: std.bytes.Bytes.new(),
+        tools_truncated: false,
+        resources_truncated: false,
+        prompts_truncated: false,
+        mode_http: false,
+        base_url: "".clone(),
+        session_id: "".clone(),
+    })
+    let (specs2, notes2): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut reg2)
+    assert specs2.len() == mcp_client.MAX_SPECS_PER_SERVER
+    let noted: bool = false
+    for n in notes2.clone() {
+        if n.contains("exceeds 128 specs") {
+            noted = true
+        }
+    }
+    assert noted
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        mcp_client.close_all(move reg2)
+    }
+}
+
 test "mcp client talks to a fake stdio server end to end" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-mcp-fake")?
@@ -1442,6 +2225,18 @@ test "mcp client talks to a fake stdio server end to end" {
         script.push("    if method == 'initialize':\n        result = {'protocolVersion': '2024-11-05', 'capabilities': {}, 'serverInfo': {'name': 'fake', 'version': '1'}}\n")
         script.push("    elif method == 'tools/list':\n        result = {'tools': [{'name': 'echo', 'description': 'Echo text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}, {'name': 'shout', 'description': 'Shout text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}}}]}\n")
         script.push("    elif method == 'tools/call':\n        args = req['params']['arguments']\n        if args.get('text') == '__error__':\n            result = {'content': [{'type': 'text', 'text': 'boom'}], 'isError': True}\n        elif req['params']['name'] == 'shout':\n            result = {'content': [{'type': 'text', 'text': args.get('text', '').upper()}]}\n        else:\n            result = {'content': [{'type': 'text', 'text': args.get('text', '')}]}\n")
+        script.push("    elif method == 'resources/list':\n        result = {'resources': [{'uri': 'app://config', 'name': 'Config', 'description': 'App config', 'mimeType': 'application/json'}, {'uri': 'app://blob', 'name': 'Blob', 'mimeType': 'application/octet-stream'}]}\n")
+        script.push("    elif method == 'resources/read':\n")
+        script.push("        ruri = req['params']['uri']\n")
+        script.push("        if ruri == 'app://config':\n            result = {'contents': [{'uri': ruri, 'mimeType': 'application/json', 'text': '{\"k\":1}'}, {'uri': ruri, 'mimeType': 'text/plain', 'text': 'second'}]}\n")
+        script.push("        elif ruri == 'app://blob':\n            result = {'contents': [{'uri': ruri, 'mimeType': 'application/octet-stream', 'blob': 'QUJD'}]}\n")
+        script.push("        else:\n            result = {'contents': [{'uri': ruri, 'mimeType': 'text/plain', 'text': 'no such resource'}], 'isError': True}\n")
+        script.push("    elif method == 'prompts/list':\n        result = {'prompts': [{'name': 'greet', 'description': 'Greet someone', 'arguments': [{'name': 'who', 'description': 'Who to greet', 'required': True}, {'name': 'style', 'required': False}]}, {'name': 'report', 'description': 'Report', 'arguments': []}]}\n")
+        script.push("    elif method == 'prompts/get':\n")
+        script.push("        pargs = req['params'].get('arguments') or {}\n")
+        script.push("        if req['params']['name'] == 'greet':\n            result = {'messages': [{'role': 'user', 'content': {'type': 'text', 'text': 'Hello ' + pargs.get('who', '?')}}, {'role': 'assistant', 'content': {'type': 'image', 'mimeType': 'image/png', 'data': 'AA'}}]}\n")
+        script.push("        elif req['params']['name'] == 'report':\n            result = {'messages': [{'role': 'user', 'content': {'type': 'text', 'text': 'Write the report'}}]}\n")
+        script.push("        else:\n            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32602, 'message': 'unknown prompt'}}) + '\\n')\n            sys.stdout.flush()\n            continue\n")
         script.push("    elif method == 'ping':\n        result = {}\n")
         script.push("    else:\n        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'unknown method'}}) + '\\n')\n        sys.stdout.flush()\n        continue\n")
         script.push("    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')\n")
@@ -1458,7 +2253,22 @@ test "mcp client talks to a fake stdio server end to end" {
         }
         assert sess.tools.len() == 2u64
         assert sess.tools.get_cloned(0u64).map({ move t => t.name }) == Option.Some { value: "echo".clone() }
-        let (o1, s1): (tools.Outcome, mcp_client.Session) = mcp_client.call_tool(move sess, "echo", "{\"text\":\"hello mcp\"}", 0u64)
+        let (res_r, sess1): (Result<Vec<mcp_client.ResourceDef>, str>, mcp_client.Session) = mcp_client.list_resources(move sess, 0u64)
+        let res_list: Vec<mcp_client.ResourceDef> = match res_r {
+            .Ok(v) => v,
+            .Err(_) => Vec.new(),
+        }
+        assert res_list.len() == 2u64
+        assert res_list.get_cloned(0u64).map({ move r => r.uri }) == Option.Some { value: "app://config".clone() }
+        assert res_list.get_cloned(1u64).map({ move r => r.mime_type }) == Option.Some { value: "application/octet-stream".clone() }
+        let (pr_r, sess2): (Result<Vec<mcp_client.PromptDef>, str>, mcp_client.Session) = mcp_client.list_prompts(move sess1, 0u64)
+        let pr_list: Vec<mcp_client.PromptDef> = match pr_r {
+            .Ok(v) => v,
+            .Err(_) => Vec.new(),
+        }
+        assert pr_list.len() == 2u64
+        assert pr_list.get_cloned(0u64).map({ move p => p.arguments.len() }) == Option.Some { value: 2u64 }
+        let (o1, s1): (tools.Outcome, mcp_client.Session) = mcp_client.call_tool(move sess2, "echo", "{\"text\":\"hello mcp\"}", 0u64)
         assert !o1.is_error
         assert o1.text == "hello mcp"
         let (o2, s2): (tools.Outcome, mcp_client.Session) = mcp_client.call_tool(move s1, "echo", "{\"text\":\"__error__\"}", 0u64)
@@ -1472,7 +2282,50 @@ test "mcp client talks to a fake stdio server end to end" {
         let (o4, reg3): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg2, "mcp_fake_nope", "{}")
         assert o4.is_error
         assert o4.text.contains("unknown MCP tool")
-        mcp_client.close_all(move reg3)
+        let enrich_notes: Vec<str> = mcp_client.enrich_at(mut reg3, 0u64)
+        assert enrich_notes.len() == 0u64
+        assert reg3[0u64].resources.len() == 2u64
+        assert reg3[0u64].prompts.len() == 2u64
+        let (specs_rp, notes_rp): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut reg3)
+        assert notes_rp.len() == 0u64
+        assert specs_rp.len() == 5u64
+        let has_rr: bool = false
+        let has_greet: bool = false
+        for sp in specs_rp.clone() {
+            if sp.name == "mcp_fake_read_resource" {
+                has_rr = true
+                assert sp.description.contains("app://config")
+                assert sp.parameters.contains("\"uri\"")
+            }
+            if sp.name == "mcp_fake_prompt_greet" {
+                has_greet = true
+                assert sp.parameters.contains("\"who\"")
+                assert sp.parameters.contains("\"required\":[\"who\"]")
+            }
+        }
+        assert has_rr
+        assert has_greet
+        let (o5, reg4): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg3, "mcp_fake_read_resource", "{\"uri\":\"app://config\"}")
+        assert !o5.is_error
+        assert o5.text == "{\"k\":1}\nsecond"
+        let (o6, reg5): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg4, "mcp_fake_read_resource", "{\"uri\":\"app://blob\"}")
+        assert !o6.is_error
+        assert o6.text.contains("[binary resource app://blob")
+        assert o6.text.contains("4 bytes")
+        let (o7, reg6): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg5, "mcp_fake_prompt_greet", "{\"who\":\"Marlon\"}")
+        assert !o7.is_error
+        assert o7.text.contains("user: Hello Marlon")
+        assert o7.text.contains("image content: image/png")
+        let (o8, reg7): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg6, "mcp_fake_read_resource", "{\"uri\":\"app://nope\"}")
+        assert o8.is_error
+        assert o8.text == "no such resource"
+        let (o9, reg8): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg7, "mcp_fake_read_resource", "{}")
+        assert o9.is_error
+        assert o9.text.contains("requires a non-empty 'uri'")
+        let (o10, reg9): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg8, "mcp_fake_prompt_nope", "{}")
+        assert o10.is_error
+        assert o10.text.contains("unknown MCP tool")
+        mcp_client.close_all(move reg9)
         // Discovery failure path: a nonexistent program is a named
         // note, and the registry stays usable (empty here).
         let bad_argv: Vec<str> = ["/nonexistent/dsh-mcp-no-such-program".clone()]
@@ -1595,6 +2448,19 @@ test "mcp http talks to a fake streamable server end to end" {
         script.push("            resp = json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result})\n")
         script.push("            body = 'event: message\\ndata: ' + notif + '\\n\\ndata: ' + resp + '\\n\\n'\n")
         script.push("            self._send(200, body, 'text/event-stream', sid)\n            return\n")
+        script.push("        if method == 'resources/list':\n")
+        script.push("            result = {'resources': [{'uri': 'app://config', 'name': 'Config', 'mimeType': 'text/plain'}]}\n")
+        script.push("            self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}), 'application/json', sid)\n            return\n")
+        script.push("        if method == 'resources/read':\n")
+        script.push("            ruri = req['params']['uri']\n")
+        script.push("            result = {'contents': [{'uri': ruri, 'mimeType': 'text/plain', 'text': 'http config'}]}\n")
+        script.push("            self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}), 'application/json', sid)\n            return\n")
+        script.push("        if method == 'prompts/list':\n")
+        script.push("            result = {'prompts': [{'name': 'greet', 'description': 'Greet', 'arguments': [{'name': 'who', 'required': True}]}]}\n")
+        script.push("            self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}), 'application/json', sid)\n            return\n")
+        script.push("        if method == 'prompts/get':\n")
+        script.push("            result = {'messages': [{'role': 'user', 'content': {'type': 'text', 'text': 'hi prompt'}}]}\n")
+        script.push("            self._send(200, json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}), 'application/json', sid)\n            return\n")
         script.push("        if method == 'tools/call':\n")
         script.push("            args = req['params']['arguments']\n")
         script.push("            result = {'content': [{'type': 'text', 'text': args.get('text', '')}]}\n")
@@ -1640,8 +2506,32 @@ test "mcp http talks to a fake streamable server end to end" {
         let (o1, reg2): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg, "mcp_fakehttp_echo", "{\"text\":\"hello http\"}")
         assert !o1.is_error
         assert o1.text == "hello http"
+        let enrich_notes_h: Vec<str> = mcp_client.enrich_at(mut reg2, 0u64)
+        assert enrich_notes_h.len() == 0u64
+        assert reg2[0u64].resources.len() == 1u64
+        assert reg2[0u64].prompts.len() == 1u64
+        let (specs_h, notes_h): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut reg2)
+        assert notes_h.len() == 0u64
+        let has_rr_h: bool = false
+        let has_prompt_h: bool = false
+        for sp in specs_h.clone() {
+            if sp.name == "mcp_fakehttp_read_resource" {
+                has_rr_h = true
+            }
+            if sp.name == "mcp_fakehttp_prompt_greet" {
+                has_prompt_h = true
+            }
+        }
+        assert has_rr_h
+        assert has_prompt_h
+        let (o2h, reg3h): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg2, "mcp_fakehttp_read_resource", "{\"uri\":\"app://config\"}")
+        assert !o2h.is_error
+        assert o2h.text == "http config"
+        let (o3h, reg4h): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move reg3h, "mcp_fakehttp_prompt_greet", "{\"who\":\"Marlon\"}")
+        assert !o3h.is_error
+        assert o3h.text == "user: hi prompt"
         // close_all sends the best-effort DELETE, then kill the fake.
-        mcp_client.close_all(move reg2)
+        mcp_client.close_all(move reg4h)
         std.sys.IoChild.abort(move child)
     }
 }

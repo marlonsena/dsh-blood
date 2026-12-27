@@ -11,8 +11,8 @@
 /// permission_timeout_s, stream_max_s, session_root, compression
 /// ("zstd" | "none"), credentials (name -> env var name, either a
 /// shorthand string or {"env": "VAR"}), presets (name -> subset of
-/// the scalar fields), hooks (Phase 5 external PreToolUse/PostToolUse
-/// command hooks: an array of {event, matcher, command,
+/// the scalar fields), hooks (Phase 5 external command hooks,
+/// full Claude Code subset: an array of {event, matcher, command,
 /// timeout_ms?} objects, run by src/hooks/hooks.blood; a layer that
 /// sets the field replaces the whole list, sandbox_cmd (Phase 5 runner seam: a STRING
 /// holding a JSON array of strings, the external wrapper argv
@@ -564,8 +564,11 @@ priv fn settings.parse_credential_entry(name: str, v: std.json.Value, path: str)
 
 /// One hooks entry: an object with exactly the keys event,
 /// matcher, command, timeout_ms. `event` and `command` are required
-/// non-empty strings; event must be "PreToolUse" or "PostToolUse".
-/// `matcher` absent/null/empty means "*" (every tool);
+/// non-empty strings; event must be one of the Claude Code subset
+/// {PreToolUse, PostToolUse, SessionStart, UserPromptSubmit, Stop,
+/// SubagentStart, SubagentStop} (unknown events fail loud naming
+/// hooks[<idx>]).
+/// `matcher` absent/null/empty means "*" (every subject);
 /// `timeout_ms` absent/null means 0 (hooks.DEFAULT_TIMEOUT_MS at
 /// run time; the written value is stored verbatim and clamped when
 /// the hook runs). Unknown inner keys fail loud like every other
@@ -587,7 +590,7 @@ priv fn settings.parse_hook_entry(idx: u64, move v: std.json.Value, path: str) -
     }
     let event: str = match settings.opt_str_field(obj.clone(), "event", "${label}.event", path.clone())? {
         .Some(e) => {
-            if e.clone() != "PreToolUse" && e.clone() != "PostToolUse" {
+            if e.clone() != "PreToolUse" && e.clone() != "PostToolUse" && e.clone() != "SessionStart" && e.clone() != "UserPromptSubmit" && e.clone() != "Stop" && e.clone() != "SubagentStart" && e.clone() != "SubagentStop" {
                 fail settings.SettingsError.InvalidValue { path: path.clone(), field: "${label}.event", value: e.clone() }
             }
             e.clone()
@@ -1658,6 +1661,15 @@ test "hooks parse: valid entries, matcher and timeout defaults" {
     assert h1.event == "PostToolUse"
     assert h1.matcher == "*"
     assert h1.timeout_ms == 0u64
+    // Full Claude Code event enum parses (matcher semantics per
+    // event live in hooks.applies_to_subject).
+    let all_events: settings.Layer = settings.parse_layer("{\"hooks\":[{\"event\":\"SessionStart\",\"command\":\"a\"},{\"event\":\"UserPromptSubmit\",\"command\":\"b\"},{\"event\":\"Stop\",\"command\":\"c\"},{\"event\":\"SubagentStart\",\"command\":\"d\"},{\"event\":\"SubagentStop\",\"command\":\"e\"}]}", "f.json")?
+    assert all_events.hooks.len() == 5u64
+    assert all_events.hooks.get_cloned(0u64).map({ move h => h.event }) == Option.Some { value: "SessionStart".clone() }
+    assert all_events.hooks.get_cloned(1u64).map({ move h => h.event }) == Option.Some { value: "UserPromptSubmit".clone() }
+    assert all_events.hooks.get_cloned(2u64).map({ move h => h.event }) == Option.Some { value: "Stop".clone() }
+    assert all_events.hooks.get_cloned(3u64).map({ move h => h.event }) == Option.Some { value: "SubagentStart".clone() }
+    assert all_events.hooks.get_cloned(4u64).map({ move h => h.event }) == Option.Some { value: "SubagentStop".clone() }
     let absent: settings.Layer = settings.parse_layer("{\"model\":\"m\"}", "f.json")?
     assert !absent.has_hooks
     let nulled: settings.Layer = settings.parse_layer("{\"hooks\":null}", "f.json")?
@@ -1752,10 +1764,16 @@ test "hooks invalid shapes fail loud naming file and field" {
     } catch { settings.SettingsError.UnknownKey { key, .. } => key == "hooks[0].bogus", e => fail e }
     assert unknown_inner
     let bad_event: bool = try {
-        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"SessionStart\",\"command\":\"x\"}]}", "f.json")?
+        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"Notify\",\"command\":\"x\"}]}", "f.json")?
         false
-    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "hooks[0].event" && value == "SessionStart", e => fail e }
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "hooks[0].event" && value == "Notify", e => fail e }
     assert bad_event
+    // Unknown event at a later index fails loud naming that index.
+    let bad_event_idx2: bool = try {
+        let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"x\"},{\"event\":\"Stop\",\"command\":\"y\"},{\"event\":\"Bogus\",\"command\":\"z\"}]}", "f.json")?
+        false
+    } catch { settings.SettingsError.InvalidValue { field, value, .. } => field == "hooks[2].event" && value == "Bogus", e => fail e }
+    assert bad_event_idx2
     let missing_command: bool = try {
         let _ = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\"}]}", "f.json")?
         false

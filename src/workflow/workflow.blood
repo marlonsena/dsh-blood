@@ -10,13 +10,35 @@
 /// sandbox match: steps are prompts handed to child subagents under
 /// the parent approval policy, never code executed by this module.
 ///
-/// Parallel mode: NOT executed in v1. `package.blood` caps are
-/// [.Fs, .Env, .Stdio, .Process, .Clock, .Random] (no Tasks cap) and
-/// dispatch has no Tasks cascade; fork+join of child runs would also
-/// race the shared sequential policy state (permission counter,
-/// buffered stdin lines) whose merge-back contract is sequential by
-/// construction. A `parallel` request therefore falls back to
-/// sequential execution and the result header records both the
+/// Parallel mode: accepted and recorded, but executed sequentially.
+/// Probe evidence (2026-12-27, /tmp/wfprobe, package caps including
+/// .Scheduler): std.tasks fork itself works under PoolTasks
+/// (captured locals are fine, Vec<Task> via push_linear, joins in
+/// step order, concurrent sleeps overlap), and a fork worker
+/// reaching std.sys.Env is refused with "worker_violation: the
+/// worker reaches an `extern service` not declared `shareable`"
+/// (EnvSys is non-shareable by design) -- fixed per child by
+/// `provide { std.sys.Env.Snapshot }` inside the fork. The
+/// remaining blocker is service wiring: `provide { std.tasks.Tasks
+/// = std.tasks.PoolTasks }` is legal only at main/test roots, and
+/// a non-entry fn providing it must declare `needs { std.tasks.Tasks
+/// }`, which every caller up to a root must also declare
+/// ("cannot provide layer `std.tasks.PoolTasks` in a non-entry
+/// function without holding its service"). Tasks has no default
+/// layer (a test root without an explicit provide is refused:
+/// "this call needs `std.tasks.Tasks`, which the enclosing
+/// definition does not hold"), so wiring fork into
+/// dispatch_full/run_once_impl forces a needs{Tasks} cascade
+/// through app.main, the ACP loop and the gateway serve path plus
+/// ~148 dispatch call sites (tests included) -- a change wider
+/// than this module. std.sys.Threads.spawn is not a substitute:
+/// it requires zero captured locals and stateless layers only, so
+/// a child turn (captured ctx/policy/prompt over stateful live
+/// services) cannot ride it. Until that cascade lands as its own
+/// reviewed change, a parallel request falls back to sequential
+/// execution ({{steps.N}} substitution keeps sequential semantics,
+/// so later steps may build on earlier outputs exactly as in
+/// sequential mode) and the result header records both the
 /// requested and the executed mode. This module is pure (parsing,
 /// placeholder substitution, marker detection, rendering); all
 /// spawning lives in agent.blood.
@@ -413,7 +435,8 @@ pub fn workflow.ralph_turn_prompt(prompt: str, iteration: u64, max_iterations: u
 }
 
 /// Renders step results: a mode header naming requested vs executed
-/// mode (parallel requests record the sequential fallback), one
+/// mode (parallel requests record the sequential fallback caused
+/// by the std.tasks wiring blocker in the module header), one
 /// `## step <label>` section per step with its capped text, and a
 /// footer with ok/failed counts. Returns (text, ok_count).
 pub fn workflow.render_results(requested_mode: str, executed_mode: str, results: Vec<workflow.StepResult>) -> (str, u64) {
@@ -429,7 +452,7 @@ pub fn workflow.render_results(requested_mode: str, executed_mode: str, results:
     let header: str = if requested_mode.clone() == executed_mode.clone() {
         "[workflow mode=${executed_mode}]".clone()
     } else {
-        "[workflow mode=${executed_mode} (requested ${requested_mode}: parallel unavailable, sequential fallback)]".clone()
+        "[workflow mode=${executed_mode} (requested ${requested_mode}: parallel fork unavailable, sequential fallback)]".clone()
     }
     let out: str = header
     for i in 0u64..results.len() {
@@ -454,7 +477,7 @@ pub fn workflow.render_ralph(iterations: u64, marker_found: bool, final_output: 
 pub fn workflow.workflow_spec() -> wire.ToolSpec {
     wire.ToolSpec {
         name: "workflow",
-        description: "Run a sequence of subagent steps and return every step result. steps is an array of {prompt (required), agent_type (general default, explore read-only, or acp external), label} objects; a later step prompt may embed {{steps.N}} (0-based) to insert an earlier step's output. mode sequential (default) runs steps in order, each able to build on previous outputs; mode parallel is accepted but currently executes sequentially (recorded in the result header). max_steps caps the step count (default and hard maximum 25). A failed step shows its error in its section and later steps still run. Workflow is available only at the top level: subagents cannot call it.",
+        description: "Run a sequence of subagent steps and return every step result. steps is an array of {prompt (required), agent_type (general default, explore read-only, or acp external), label} objects; a later step prompt may embed {{steps.N}} (0-based) to insert an earlier step's output. mode sequential (default) runs steps in order, each able to build on previous outputs; mode parallel is accepted but currently executes sequentially because parallel fork execution is blocked on std.tasks service wiring (the Tasks service has no default layer, so fork in dispatch would require a needs cascade to the app roots that has not landed yet); the result header records the sequential fallback and {{steps.N}} substitution keeps sequential semantics. max_steps caps the step count (default and hard maximum 25). A failed step shows its error in its section and later steps still run. Workflow is available only at the top level: subagents cannot call it.",
         parameters: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"agent_type\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}},\"mode\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"}},\"required\":[\"steps\"]}",
     }
 }
@@ -614,7 +637,7 @@ test "workflow and ralph rendering shapes" {
     assert seq_text.contains("## step 2\nError: boom")
     assert seq_text.contains("[workflow steps=2 ok=1 failed=1]")
     let (par_text, _ok2): (str, u64) = workflow.render_results("parallel".clone(), "sequential".clone(), results.clone())
-    assert par_text.contains("requested parallel: parallel unavailable, sequential fallback")
+    assert par_text.contains("requested parallel: parallel fork unavailable, sequential fallback")
     let ralph: str = workflow.render_ralph(3u64, true, "all done\nDONE".clone())
     assert ralph.contains("[ralph iterations=3 marker_found=true]")
     assert ralph.contains("all done")

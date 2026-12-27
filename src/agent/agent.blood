@@ -5,6 +5,13 @@ namespace agent
 
 pub const agent.MAX_TURNS: u64 = 25u64;
 
+/// Bounded Stop-hook continuations per turn: a blocking Stop hook
+/// injects its reason as a new user message and continues the loop
+/// at most this many times; after that the stop is accepted with a
+/// note appended to the final text (see the Stop site in
+/// run_once_impl).
+pub const agent.MAX_STOP_CONTINUATIONS: u64 = 2u64;
+
 /// Output-token cap for the turn-1 LLM session-title call (a title is
 /// at most 8 words; 64 tokens leaves room for a verbose reply).
 pub const agent.TITLE_MAX_TOKENS: u64 = 64u64;
@@ -1907,11 +1914,49 @@ priv fn agent.merge_child_sequential(parent: agent.ApprovalPolicy, child: agent.
 /// counter bookkeeping. `append`/`turn_no` select the ACP-style
 /// same-session multi-turn shape (ralph) over the fresh-file
 /// single-turn shape used by task and workflow steps.
-priv fn agent.run_child_turn(ctx: agent.RunCtx, root: str, child_policy: agent.ApprovalPolicy, child_session_id: str, prompt_text: str, append: bool, turn_no: u64, max_turns: u64) -> (Result<str, str>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let (result, evolved, turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(ctx.api_key.clone(), ctx.base_url.clone(), ctx.model.clone(), root.clone(), ctx.session_root.clone(), child_session_id.clone(), prompt_text.clone(), Vec.new(), child_policy.clone(), append, turn_no, max_turns)
-    match result.clone() {
-        .Ok(text) => (Result.Ok(text), evolved, turns),
-        .Err(run_error) => (Result.Err(agent.render_run_error(run_error.clone())), evolved, turns),
+/// SubagentStart/SubagentStop hooks (Claude Code subset, v1) wrap
+/// the child run here, matched on `agent_type`: a blocking start
+/// hook (or a crash, fail-closed) returns a child error outcome
+/// without running the child; start additionalContext is appended
+/// to the child prompt. The stop hook runs after the child
+/// completes (success or error); its decision never forces a
+/// continuation in v1 (Claude Code would resume the subagent) and
+/// is instead recorded as a footer note on the result text the
+/// parent receives. ACP/CLI subagent variants do not route
+/// through this helper and fire neither event in v1.
+priv fn agent.run_child_turn(ctx: agent.RunCtx, root: str, agent_type: str, child_policy: agent.ApprovalPolicy, child_session_id: str, prompt_text: str, append: bool, turn_no: u64, max_turns: u64) -> (Result<str, str>, agent.ApprovalPolicy, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let start_dec: hooks.HookDecision = hooks.run_event_hooks(child_policy.ext_hooks.clone(), "SubagentStart", agent_type.clone(), hooks.subagent_start_payload(agent_type.clone(), prompt_text.clone(), root.clone()), root.clone())
+    if !start_dec.allowed {
+        let why: str = if start_dec.reason.len() > 0u64 { start_dec.reason.clone() } else { "blocked by hook".clone() }
+        return (Result.Err("SubagentStart hook blocked: ${why}".clone()), child_policy.clone(), 0u64)
+    }
+    let child_prompt: str = prompt_text.clone()
+    if start_dec.additional_context.len() > 0u64 {
+        child_prompt.push("\n\n")
+        child_prompt.push(start_dec.additional_context.clone())
+    }
+    let (result, evolved, turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(ctx.api_key.clone(), ctx.base_url.clone(), ctx.model.clone(), root.clone(), ctx.session_root.clone(), child_session_id.clone(), child_prompt.clone(), Vec.new(), child_policy.clone(), append, turn_no, max_turns)
+    let base_text: str = match result.clone() {
+        .Ok(text) => text,
+        .Err(run_error) => agent.render_run_error(run_error.clone()),
+    }
+    let was_ok: bool = match result.clone() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let stop_dec: hooks.HookDecision = hooks.run_event_hooks(child_policy.ext_hooks.clone(), "SubagentStop", agent_type.clone(), hooks.subagent_stop_payload(agent_type.clone(), base_text.clone(), root.clone()), root.clone())
+    let final_text: str = base_text.clone()
+    if !stop_dec.allowed {
+        let why: str = if stop_dec.reason.len() > 0u64 { stop_dec.reason.clone() } else { "blocked by hook".clone() }
+        final_text.push("\n[SubagentStop hook '${stop_dec.command}' blocked (ignored v1): ${why}]")
+    } else if stop_dec.additional_context.len() > 0u64 {
+        final_text.push("\n[SubagentStop hook context] ")
+        final_text.push(stop_dec.additional_context.clone())
+    }
+    if was_ok {
+        (Result.Ok(final_text), evolved, turns)
+    } else {
+        (Result.Err(final_text), evolved, turns)
     }
 }
 
@@ -2390,8 +2435,9 @@ priv fn agent.run_cli_subagent(agent_type: str, root: str, prompt_text: str, pol
 /// closes whatever it created (legacy stateless semantics).
 ///
 /// MCP registry (v1): threaded in and out exactly like
-/// `pbash`/`terms`; `mcp_<server>_<tool>` calls route to the
-/// matching client session via `mcp_client.call_by_wire` AFTER
+/// `pbash`/`terms`; `mcp_*` calls (tools, the per-server
+/// read_resource tool, and prompt tools) route to the matching
+/// client session via `mcp_client.call_by_wire` AFTER
 /// approval/hooks/guard (so approval consult applies), consume
 /// and replace that one session in place, and every other tool
 /// returns the registry untouched. The caller owns closing it
@@ -2554,8 +2600,15 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         // MCP dispatch (v1): approval/hooks/guard already ran
         // above, exactly like every other tool. Routing and the
         // named unknown/not-available errors live in
-        // mcp_client.call_by_wire. Plan mode already denied
-        // mcp_* names (plan.allows default-deny) and the
+        // mcp_client.call_by_wire, which resolves session+kind by
+        // wire name: tool first, then the server's read_resource
+        // tool, then a prompt tool looked up in the session's
+        // stored prompt defs. Prompt results return as textual
+        // tool output the model acts on (v1 documented divergence
+        // from upstream conversation expansion, see
+        // mcp_client.blood header). Plan mode already denied
+        // mcp_* names (plan.allows default-deny; read_resource
+        // and prompt tools are not in its allows list) and the
         // read-only gate denied them above.
         let (o_out, mcp_out2): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move mcp_clients, call.name.clone(), call.arguments.clone())
         (o_out, pbash, terms, pws, mcp_out2, lsps)
@@ -2772,7 +2825,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
                         }
                         let child_session_id: str = agent.subagent_session_id(base_id.clone(), policy.subagent_counter)
                         let child_policy: agent.ApprovalPolicy = agent.child_policy(policy.clone(), task_args.agent_type.clone())
-                        let (child_result, child_pol, child_turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx.clone(), root.clone(), child_policy.clone(), child_session_id.clone(), task_args.prompt.clone(), false, 1u64, task_args.max_turns)
+                        let (child_result, child_pol, child_turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx.clone(), root.clone(), task_args.agent_type.clone(), child_policy.clone(), child_session_id.clone(), task_args.prompt.clone(), false, 1u64, task_args.max_turns)
                         policy = agent.merge_child_sequential(policy.clone(), child_pol.clone())
                         match child_result {
                             .Ok(text) => {
@@ -2788,9 +2841,12 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         // Workflow/ralph spawn (phase 5): approval, hooks and guard
         // recording above already applied as usual, so the workflow
         // and ralph tools themselves are consulted/hooked/guarded
-        // exactly like every other tool. Parallel mode is recorded
-        // but executed sequentially (see workflow.blood header: no
-        // Tasks cap, and child runs share sequential policy state).
+        // exactly like every other tool. Parallel mode is accepted
+        // and recorded but executed sequentially: the fork wiring
+        // blocker is the needs{Tasks} cascade documented with probe
+        // evidence in workflow.blood's header (not the .Scheduler
+        // cap, which package.blood already grants), so sequential
+        // {{steps.N}} substitution semantics are preserved here.
         "workflow" => {
             match workflow.parse_args(call.arguments.clone()) {
                 .Err(message) => tools.Outcome { text: message, is_error: true },
@@ -2835,12 +2891,13 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
                                 }
                                 let child_session_id: str = agent.subagent_session_id(base_id.clone(), policy.subagent_counter)
                                 let child_policy: agent.ApprovalPolicy = agent.child_policy(policy.clone(), step.agent_type.clone())
-                                let (child_result, child_pol, _child_turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx, root, child_policy.clone(), child_session_id.clone(), step_prompt.clone(), false, 1u64, agent.SUBAGENT_DEFAULT_MAX_TURNS)
+                                let step_type: str = step.agent_type.clone()
+                                let (child_result, child_pol, _child_turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx, root, step_type.clone(), child_policy.clone(), child_session_id.clone(), step_prompt.clone(), false, 1u64, agent.SUBAGENT_DEFAULT_MAX_TURNS)
                                 policy = agent.merge_child_sequential(policy.clone(), child_pol.clone())
                                 match child_result {
                                     .Ok(text) => {
                                         outputs.push(workflow.cap_text(text.clone(), workflow.STEP_RESULT_CAP))
-                                        results.push(workflow.StepResult { label, text, is_error: false })
+                                        results.push(workflow.StepResult { label, text: text.clone(), is_error: false })
                                     },
                                     .Err(message) => {
                                         let err_text: str = "Error: subagent session ${child_session_id} failed: ${message}"
@@ -2886,7 +2943,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
                         let fail_msg: str = ""
                         while iterations < ra.max_iterations && !marker_found && fail_msg.len() == 0u64 {
                             let turn_prompt: str = workflow.ralph_turn_prompt(ra.prompt, iterations + 1u64, ra.max_iterations, ra.done_marker, previous.clone())
-                            let (child_result, evolved, _turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx, root, child_policy.clone(), child_session_id, turn_prompt.clone(), true, iterations + 1u64, agent.MAX_TURNS)
+                            let (child_result, evolved, _turns): (Result<str, str>, agent.ApprovalPolicy, u64) = agent.run_child_turn(ctx, root, "general".clone(), child_policy.clone(), child_session_id, turn_prompt.clone(), true, iterations + 1u64, agent.MAX_TURNS)
                             child_policy = evolved.clone()
                             iterations = iterations + 1u64
                             match child_result {
@@ -3732,6 +3789,19 @@ priv fn agent.run_once_impl(
             mcp_notes.push(n.clone())
         }
     }
+    // Resources/prompts enrichment (best-effort, per server,
+    // after tools/list inside discover): lists resources and
+    // prompts and stores the defs on each session for spec
+    // building and prompt/read routing. A server that does not
+    // implement them degrades to a system-suffix note, exactly
+    // like a tool discovery failure; the turn never dies here.
+    // Per-turn rediscovery also picks up list_changed changes.
+    for si in 0u64..mcp_clients.len() {
+        let enrich_notes: Vec<str> = mcp_client.enrich_at(mut mcp_clients, si)
+        for n in enrich_notes.clone() {
+            mcp_notes.push(n.clone())
+        }
+    }
     let (mcp_specs, mcp_spec_notes): (Vec<wire.ToolSpec>, Vec<str>) = mcp_client.build_specs(mut mcp_clients)
     for n in mcp_spec_notes.clone() {
         mcp_notes.push(n.clone())
@@ -3747,6 +3817,22 @@ priv fn agent.run_once_impl(
             system_text.push("\n- ")
             system_text.push(n.clone())
         }
+    }
+    // SessionStart hooks (Claude Code subset): once per
+    // run_once_impl, at turn start before the first provider call,
+    // matched on source "startup" (the only source this port
+    // emits). additionalContext appends to system_text: on turn 1
+    // it is logged verbatim inside system/message; on appended
+    // turns the system head is not re-emitted, so it rides the
+    // wire only (documented v1 limit, same as MCP notes). A block
+    // or crash is fail-closed at the runner but IGNORED here:
+    // SessionStart is a context-injection event in this port and
+    // a broken hook must not kill turn start; it contributes no
+    // context (Claude Code likewise runs it detached).
+    let ss_dec: hooks.HookDecision = hooks.run_event_hooks(policy.ext_hooks.clone(), "SessionStart", "startup", hooks.session_start_payload("startup", cwd.clone()), cwd.clone())
+    if ss_dec.additional_context.len() > 0u64 {
+        system_text.push("\n\n")
+        system_text.push(ss_dec.additional_context.clone())
     }
     let messages: Vec<wire.WireMessage> = Vec.new()
     messages.push(wire.WireMessage {
@@ -3776,6 +3862,39 @@ priv fn agent.run_once_impl(
         session.open_with_mode(session_root, cwd.clone(), session_id, agent.now_ms(), agent.session_compression_mode(cwd.clone(), policy.user_settings_cache.clone()))?
     }
     defer writer.close_quiet()
+    // UserPromptSubmit hooks (Claude Code subset): once per turn,
+    // BEFORE the step-0 user/message append below, so the logged
+    // user text is exactly the text sent. Matcher subject is the
+    // prompt text. A block (or crash, fail-closed) fails the turn
+    // before any provider call and before the user append.
+    // additionalContext appends to the user prompt text (both the
+    // wire message spliced below and the logged event share the
+    // final text). Failure channel note: the brief asked for the
+    // Malformed RunError kind, but std.Malformed.at is a u64 byte
+    // offset in this stdlib and cannot carry the reason text, so
+    // the turn fails with a ProviderError[other] whose message is
+    // "UserPromptSubmit hook blocked: <reason>" (the catch below
+    // maps it to RunError.Provider and render_run_error surfaces
+    // the message verbatim).
+    let ups_dec: hooks.HookDecision = hooks.run_event_hooks(policy.ext_hooks.clone(), "UserPromptSubmit", user_text.clone(), hooks.user_prompt_payload(user_text.clone(), cwd.clone()), cwd.clone())
+    if !ups_dec.allowed {
+        let why: str = if ups_dec.reason.len() > 0u64 { ups_dec.reason.clone() } else { "blocked by hook".clone() }
+        fail deepseek.ProviderError { kind: deepseek.ErrKind.Other, message: "UserPromptSubmit hook blocked: ${why}".clone(), status: 0u64, retry_after_ms: Option.None }
+    }
+    if ups_dec.additional_context.len() > 0u64 {
+        user_text.push("\n\n")
+        user_text.push(ups_dec.additional_context.clone())
+        let rebuilt_u: Vec<wire.WireMessage> = Vec.new()
+        for mi in 0u64..messages.len() {
+            let m: wire.WireMessage = messages.get_cloned(mi) ?? wire.WireMessage {}
+            if mi == 1u64 && m.role.clone() == "user" {
+                rebuilt_u.push(wire.WireMessage { role: m.role.clone(), content: user_text.clone(), reasoning: m.reasoning.clone(), reasoning_sig: m.reasoning_sig.clone(), reasoning_id: m.reasoning_id.clone(), reasoning_encrypted: m.reasoning_encrypted.clone(), tool_calls: m.tool_calls.clone(), tool_call_id: m.tool_call_id.clone(), attachments: m.attachments.clone() })
+            } else {
+                rebuilt_u.push(m.clone())
+            }
+        }
+        messages = rebuilt_u
+    }
     // Plan-state derivation (phase 1): on appended turns, fold the
     // prior log and re-derive plan mode from tool results so a resumed
     // session keeps its mode (model-visible implies logged: the state
@@ -3888,6 +4007,9 @@ priv fn agent.run_once_impl(
         // cited as messageSeqs by the turn-1 LLM title event below.
         let first_user_seq: u64 = 0u64
     let finished: bool = false
+    // Stop-hook continuations spent this turn (bounded by
+    // agent.MAX_STOP_CONTINUATIONS; see the Stop site below).
+    let stop_continuations: u64 = 0u64
     // Compaction state (phase 2): at most one compaction per turn.
     // shadow_seqs collects this turn's surface-event seqs (user,
     // assistant, tool results; never the protected system head and
@@ -4050,6 +4172,40 @@ priv fn agent.run_once_impl(
         if done.calls.len() == 0u64 {
             finished = true
             writer.append("step/end", agent.now_ms(), "{\"turn\":${turn_no},\"step\":${step1}}", false, Vec.new())?
+            // Stop hooks (Claude Code subset): natural completion
+            // only (this branch); a provider-error turn ends via
+            // the catch below and never reaches here. Matcher
+            // subject is the stop context we supply ("main" at
+            // top level, "subagent" inside a child run). A block
+            // injects the reason (plus any additionalContext) as
+            // a new logged user message and CONTINUES the loop,
+            // bounded to MAX_STOP_CONTINUATIONS per turn; after
+            // that the stop is accepted with a note in the final
+            // text. An allowed additionalContext appends to the
+            // final text (no model turn follows to consume it).
+            let stop_subject: str = if policy.subagent_depth == 0u64 { "main".clone() } else { "subagent".clone() }
+            let stop_dec: hooks.HookDecision = hooks.run_event_hooks(policy.ext_hooks.clone(), "Stop", stop_subject.clone(), hooks.stop_payload(stop_subject.clone(), done.text.clone(), cwd.clone()), cwd.clone())
+            if !stop_dec.allowed && stop_continuations < agent.MAX_STOP_CONTINUATIONS {
+                stop_continuations = stop_continuations + 1u64
+                finished = false
+                let why: str = if stop_dec.reason.len() > 0u64 { stop_dec.reason.clone() } else { "continue".clone() }
+                let cont_text: str = "Stop hook blocked: ${why}".clone()
+                if stop_dec.additional_context.len() > 0u64 {
+                    cont_text.push("\n\n")
+                    cont_text.push(stop_dec.additional_context.clone())
+                }
+                let cont_seq: u64 = writer.seq
+                writer.append("user/message", agent.now_ms(), agent.user_data_with_attachments("msg-user-${session_id}-t${turn_no}-stop${stop_continuations}", cont_text.clone(), Vec.new())?, true, Vec.new())?
+                shadow_seqs.push(cont_seq)
+                messages.push(wire.WireMessage { role: "user", content: cont_text.clone() })
+                continue
+            }
+            if !stop_dec.allowed {
+                final_text.push("\n[Stop hook blocked after ${stop_continuations} continuations, accepting stop: ${stop_dec.reason}]")
+            } else if stop_dec.additional_context.len() > 0u64 {
+                final_text.push("\n")
+                final_text.push(stop_dec.additional_context.clone())
+            }
             break
         }
         for ci in 0u64..done.calls.len() {
@@ -5354,6 +5510,69 @@ test "compaction decision fires once over threshold and budget fallback truncate
     assert compacted_msgs[1].content.starts_with(context.SUMMARY_SYSTEM.clone())
 }
 
+test "UserPromptSubmit hook block fails turn before provider call and before user append" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-ups")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let sess_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(sess_root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        policy.ext_hooks.push(hooks.ExtHook { event: "UserPromptSubmit", matcher: "*", command: "python3 -c \"import json; print(json.dumps({'continue': False, 'stopReason': 'no prompts today'}))\"", timeout_ms: 5000u64 })
+        policy.user_settings_cache = Option.Some { value: settings.default() }
+        policy.user_settings_cache_key = settings.layer_cache_key(root.clone())
+        // Dead provider on purpose: the block fires before any
+        // provider call, so no network is needed to pass.
+        let (r, _p): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy("k".clone(), "http://127.0.0.1:9".clone(), "deepseek-v4-flash".clone(), root.clone(), sess_root.clone(), "sess-ups-1".clone(), "hello prompt".clone(), policy.clone())
+        match r.clone() {
+            .Err(agent.RunError.Provider { error: prov_err }) => {
+                assert prov_err.message.contains("UserPromptSubmit hook blocked")
+                assert prov_err.message.contains("no prompts today")
+            },
+            _ => assert false,
+        }
+        // The blocked prompt was never appended as user/message.
+        let path: str = session.session_path(sess_root.clone(), root.clone(), "sess-ups-1".clone())
+        let lines: Vec<str> = session.read_lines(path.clone())?
+        for line in lines.clone() {
+            assert !line.contains("user/message")
+            assert !line.contains("hello prompt")
+        }
+    }
+}
+
+test "SessionStart hook additionalContext lands in the logged system/message" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-ss")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let sess_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(sess_root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        policy.ext_hooks.push(hooks.ExtHook { event: "SessionStart", matcher: "startup", command: "python3 -c \"import json; print(json.dumps({'hookSpecificOutput': {'additionalContext': 'SESSION-CTX-MARKER'}}))\"", timeout_ms: 5000u64 })
+        policy.user_settings_cache = Option.Some { value: settings.default() }
+        policy.user_settings_cache_key = settings.layer_cache_key(root.clone())
+        // Dead provider: the turn fails at the provider call, but
+        // only after system/message was logged at step 0.
+        let (r, _p): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy("k".clone(), "http://127.0.0.1:9".clone(), "deepseek-v4-flash".clone(), root.clone(), sess_root.clone(), "sess-ss-1".clone(), "hello prompt".clone(), policy.clone())
+        match r.clone() {
+            .Err(_) => (),
+            .Ok(_) => assert false,
+        }
+        let path: str = session.session_path(sess_root.clone(), root.clone(), "sess-ss-1".clone())
+        let lines: Vec<str> = session.read_lines(path.clone())?
+        let found: bool = false
+        for line in lines.clone() {
+            if line.contains("system/message") && line.contains("SESSION-CTX-MARKER") {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
 test "dispatch web_fetch blocks SSRF URL before network and skill loads a temp skill" {
     provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-phase2")?
@@ -5724,12 +5943,27 @@ test "dispatch workflow dead-provider steps: sequential failures counted, parall
         assert o_wf.text.contains("[workflow steps=2 ok=0 failed=2]")
         assert p_wf.subagent_counter == 2u64
         assert p_wf.subagent_depth == 0u64
-        // Parallel mode is accepted but recorded as sequential fallback.
-        let par_call: wire.ToolCall = wire.ToolCall { id: "w3", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"only task\"}],\"mode\":\"parallel\"}" }
-        let (o_par, _p_par, pb_par): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), par_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
+        // Parallel mode (allow_all policy) is accepted but falls
+        // back to sequential execution (workflow.blood header pins
+        // the fork-wiring blocker): both dead-provider steps still
+        // run in order, each section carries its per-step error,
+        // and the counter advances by 2 with no crash.
+        let par_call: wire.ToolCall = wire.ToolCall { id: "w3", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"par one\",\"label\":\"alpha\"},{\"prompt\":\"par two\",\"label\":\"beta\"}],\"mode\":\"parallel\"}" }
+        // Fresh session id for the parallel leg: the sequential leg
+        // already minted parent-1-sub-1/2 session files, and a reused
+        // base id would fail the child runs on file creation before
+        // they ever reach the dead provider.
+        let par_ctx: agent.RunCtx = ctx.clone()
+        par_ctx.session_id = "parent-par".clone()
+        let (o_par, p_par, pb_par): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), par_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, par_ctx.clone())
         bash_persistent.close(move pb_par)
-        assert o_par.text.contains("requested parallel: parallel unavailable, sequential fallback")
-        assert o_par.text.contains("[workflow steps=1 ok=0 failed=1]")
+        assert o_par.is_error
+        assert o_par.text.contains("requested parallel: parallel fork unavailable, sequential fallback")
+        assert o_par.text.contains("## step alpha")
+        assert o_par.text.contains("## step beta")
+        assert o_par.text.contains("provider error")
+        assert o_par.text.contains("[workflow steps=2 ok=0 failed=2]")
+        assert p_par.subagent_counter == 2u64
     }
 }
 
@@ -6487,6 +6721,14 @@ test "mcp dispatch: legacy entrypoint names unavailable, plan mode denies mcp to
         bash_persistent.close(move pb2)
         assert o2.is_error
         assert o2.text.contains("not allowed in plan mode")
+        // The read_resource (and prompt) tools are mcp_* names
+        // too: plan mode default-deny covers them as well.
+        let rr_call: wire.ToolCall = wire.ToolCall { id: "mcp2", name: "mcp_fake_read_resource", arguments: "{\"uri\":\"app://config\"}" }
+        let (o2b, _p2b, pb2b): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), rr_call.clone(), plan_policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb2b)
+        assert o2b.is_error
+        assert o2b.text.contains("not allowed in plan mode")
+        assert o2b.text.contains("mcp_fake_read_resource")
         // Read-only (explore) sessions deny mcp_* tools too.
         let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
         ro_policy.read_only = true

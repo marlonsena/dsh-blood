@@ -1,5 +1,7 @@
-/// External PreToolUse/PostToolUse command hooks (GAP-MOTOR 2.3,
-/// phase 5): the Claude Code hook protocol subset v1. Hooks are
+/// External command hooks (GAP-MOTOR 2.3, phase 5; extended to the
+/// full Claude Code protocol subset): events PreToolUse,
+/// PostToolUse, SessionStart, UserPromptSubmit, Stop,
+/// SubagentStart, SubagentStop. Hooks are
 /// declared ONLY in the user settings layer
 /// ($HOME/.dsh-blood/settings.json; trust rule in settings.blood:
 /// project-layer settings are untrusted code from a cloned repo
@@ -81,14 +83,18 @@ pub struct hooks.ExtHook {
     pub timeout_ms: u64 = 0u64,
 }
 
-/// Outcome of a PreToolUse consultation: `allowed` false carries
-/// the hook-provided `reason` (or a default) and the denying
-/// `command`. Hook crashes/timeouts come back as Err(reason)
-/// instead; dispatch treats both as deny (see module docs).
+/// Outcome of a hook consultation: `allowed` false carries the
+/// hook-provided `reason` (or a default) and the denying
+/// `command`; `additional_context` carries any accumulated
+/// hookSpecificOutput.additionalContext text (context-injection
+/// events append it where the caller designates). PreToolUse
+/// crashes/timeouts additionally come back as Err(reason) from
+/// run_pre_hooks; dispatch treats both as deny (see module docs).
 pub struct hooks.HookDecision {
     pub allowed: bool = true,
     pub reason: str = "",
     pub command: str = "",
+    pub additional_context: str = "",
 }
 
 /// Raw outcome of one hook command run.
@@ -158,6 +164,18 @@ pub fn hooks.applies(hook: hooks.ExtHook, event: str, tool_name: str) -> bool {
     hooks.matcher_matches(hook.matcher.clone(), tool_name.clone())
 }
 
+/// True when `hook` applies to `event` + `subject`, where the
+/// subject is whatever the event matches against: tool name
+/// (PreToolUse/PostToolUse), session source ("startup" for
+/// SessionStart; "resume"|"clear"|"compact" matchers simply never
+/// fire in this port), the user prompt text (UserPromptSubmit,
+/// glob over the whole prompt), the stop context string supplied
+/// by the loop ("main"|"subagent" for Stop), or the child
+/// agent_type (SubagentStart/SubagentStop). Pure.
+pub fn hooks.applies_to_subject(hook: hooks.ExtHook, event: str, subject: str) -> bool {
+    hooks.applies(hook.clone(), event.clone(), subject.clone())
+}
+
 priv fn hooks.js(s: str) -> str {
     match try wire.json_string(s) {
         .Ok(v) => v,
@@ -180,6 +198,34 @@ priv fn hooks.args_object_json(args_json: str) -> str {
 
 priv fn hooks.pre_payload(tool_name: str, args_json: str, cwd: str) -> str {
     "{\"tool_name\":${hooks.js(tool_name.clone())},\"tool_input\":${hooks.args_object_json(args_json.clone())},\"cwd\":${hooks.js(cwd.clone())}}"
+}
+
+/// SessionStart payload: {hook_event_name, source, cwd}. The
+/// loop only ever emits source "startup" in v1.
+pub fn hooks.session_start_payload(source: str, cwd: str) -> str {
+    "{\"hook_event_name\":\"SessionStart\",\"source\":${hooks.js(source.clone())},\"cwd\":${hooks.js(cwd.clone())}}"
+}
+
+/// UserPromptSubmit payload: {hook_event_name, prompt, cwd}.
+pub fn hooks.user_prompt_payload(prompt: str, cwd: str) -> str {
+    "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":${hooks.js(prompt.clone())},\"cwd\":${hooks.js(cwd.clone())}}"
+}
+
+/// Stop payload: {hook_event_name, stop_context, last_assistant_message, cwd}.
+/// `stop_context` is the matcher subject the loop supplies
+/// ("main" at top level, "subagent" inside a child run).
+pub fn hooks.stop_payload(stop_context: str, last_assistant_message: str, cwd: str) -> str {
+    "{\"hook_event_name\":\"Stop\",\"stop_context\":${hooks.js(stop_context.clone())},\"last_assistant_message\":${hooks.js(last_assistant_message.clone())},\"cwd\":${hooks.js(cwd.clone())}}"
+}
+
+/// SubagentStart payload: {hook_event_name, agent_type, prompt, cwd}.
+pub fn hooks.subagent_start_payload(agent_type: str, prompt: str, cwd: str) -> str {
+    "{\"hook_event_name\":\"SubagentStart\",\"agent_type\":${hooks.js(agent_type.clone())},\"prompt\":${hooks.js(prompt.clone())},\"cwd\":${hooks.js(cwd.clone())}}"
+}
+
+/// SubagentStop payload: {hook_event_name, agent_type, result, cwd}.
+pub fn hooks.subagent_stop_payload(agent_type: str, result_text: str, cwd: str) -> str {
+    "{\"hook_event_name\":\"SubagentStop\",\"agent_type\":${hooks.js(agent_type.clone())},\"result\":${hooks.js(result_text.clone())},\"cwd\":${hooks.js(cwd.clone())}}"
 }
 
 priv fn hooks.post_payload(tool_name: str, args_json: str, result_text: str, is_error: bool, cwd: str) -> str {
@@ -210,6 +256,16 @@ priv fn hooks.excerpt(text: str) -> str {
         t
     } else {
         t[0u64..500u64].clone()
+    }
+}
+
+/// `text` byte-capped at `cap` (the exit-2 stderr reason cap is
+/// 4KiB). Pure.
+priv fn hooks.cap_bytes_str(text: str, cap: u64) -> str {
+    if text.len() <= cap {
+        text.clone()
+    } else {
+        text[0u64..cap].clone()
     }
 }
 
@@ -478,56 +534,153 @@ priv fn hooks.try_decode_object(text: str) -> Option<std.json.Value> {
     }
 }
 
-/// Parses a PreToolUse stdout decision: (deny, reason).
-/// Fail-closed (finding 8): a JSON object whose `continue` is
-/// present but non-bool, or whose `decision` is present but not
-/// a recognized value, denies with "malformed hook decision".
-/// Recognized: continue:false / decision block|deny (any case)
-/// deny; continue:true / decision approve|allow (any case)
-/// allow. No JSON object at all allows (documented).
-priv fn hooks.pre_stdout_decision(stdout: str) -> (bool, str) {
+/// Pure Claude Code decision parser for one hook run's captured
+/// streams. Shapes (exit 0, last JSON object in stdout):
+/// - {continue:false, stopReason} blocks with stopReason (falls
+///   back to `reason`); {decision:"block"|"deny", reason} blocks.
+/// - {hookSpecificOutput:{permissionDecision:"deny",
+///   permissionDecisionReason}} blocks; "ask" also blocks
+///   (fail-closed: this port has no hook-level approval channel);
+///   "allow" allows. additionalContext is carried alongside even
+///   when blocking, for callers that use both (Stop feedback).
+/// Fail-closed (finding 8): `continue` present but non-bool,
+/// `decision` present but unrecognized/non-string, a
+/// `permissionDecision` unrecognized/non-string,
+/// `additionalContext` present but non-string, or a non-object
+/// `hookSpecificOutput` deny with "malformed hook decision".
+/// Recognized decision vocab is case-insensitive. An object with
+/// none of these keys allows; no JSON object at all allows (the
+/// hook did not speak the protocol); stderr on exit 0 is ignored.
+/// Exit 2 blocks with stderr (trimmed, 4KiB cap) as the reason.
+/// Any other nonzero exit blocks fail-closed with a stderr
+/// excerpt (the PreToolUse runner keeps its Err spelling for
+/// those instead of routing through here).
+pub fn hooks.parse_decision(stdout: str, stderr: str, exit_code: i64) -> hooks.HookDecision {
+    let d: hooks.HookDecision = hooks.HookDecision {}
+    if exit_code == 2i64 {
+        let why: str = hooks.cap_bytes_str(stderr.trim().clone(), 4096u64)
+        d.allowed = false
+        d.reason = if why.len() > 0u64 { why.clone() } else { "blocked by hook (exit 2)".clone() }
+        return d
+    }
+    if exit_code != 0i64 {
+        let why: str = hooks.excerpt(stderr.clone())
+        d.allowed = false
+        d.reason = if why.len() > 0u64 { "hook exited ${exit_code}: ${why}".clone() } else { "hook exited ${exit_code}".clone() }
+        return d
+    }
     if stdout.trim().len() == 0u64 {
-        return (false, "".clone())
+        return d
     }
     let v: std.json.Value = match hooks.last_json_object(stdout.clone()) {
         .Some(obj) => obj,
-        .None => return (false, "".clone()),
+        .None => return d,
     }
-    let reason: str = match hooks.jget(v.clone(), "reason") {
+    let reason_top: str = match hooks.jget(v.clone(), "reason") {
+        .Some(.Str { value }) => value,
+        _ => "".clone(),
+    }
+    let stop_reason: str = match hooks.jget(v.clone(), "stopReason") {
         .Some(.Str { value }) => value,
         _ => "".clone(),
     }
     let cont: Option<std.json.Value> = hooks.jget(v.clone(), "continue")
     let dec: Option<std.json.Value> = hooks.jget(v.clone(), "decision")
+    let hso: Option<std.json.Value> = hooks.jget(v.clone(), "hookSpecificOutput")
+    let perm_dec: Option<std.json.Value> = match hso.clone() {
+        .Some(obj) => hooks.jget(obj.clone(), "permissionDecision"),
+        .None => Option.None,
+    }
+    let perm_reason: str = match hso.clone() {
+        .Some(obj) => match hooks.jget(obj.clone(), "permissionDecisionReason") {
+            .Some(.Str { value }) => value,
+            _ => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    let add_ctx_raw: Option<std.json.Value> = match hso.clone() {
+        .Some(obj) => hooks.jget(obj.clone(), "additionalContext"),
+        .None => Option.None,
+    }
     // Fail closed on malformed shapes BEFORE honoring any allow.
     match cont.clone() {
         .Some(.Bool { .. }) => (),
-        .Some(_) => return (true, "malformed hook decision".clone()),
+        .Some(_) => return hooks.malformed_decision(add_ctx_raw.clone()),
         .None => (),
     }
     let dec_lower: str = match dec.clone() {
         .Some(.Str { value }) => hooks.ascii_lower(value.clone()),
-        .Some(_) => return (true, "malformed hook decision".clone()),
+        .Some(_) => return hooks.malformed_decision(add_ctx_raw.clone()),
         .None => "".clone(),
     }
     if dec.clone() != Option.None {
         match dec_lower.clone() {
             "block" | "deny" | "approve" | "allow" => (),
-            _ => return (true, "malformed hook decision".clone()),
+            _ => return hooks.malformed_decision(add_ctx_raw.clone()),
         }
     }
-    match cont.clone() {
-        .Some(.Bool { value }) => {
-            if !value {
-                return (true, reason.clone())
-            }
+    let perm_lower: str = match perm_dec.clone() {
+        .Some(.Str { value }) => hooks.ascii_lower(value.clone()),
+        .Some(_) => return hooks.malformed_decision(add_ctx_raw.clone()),
+        .None => "".clone(),
+    }
+    if perm_dec.clone() != Option.None {
+        match perm_lower.clone() {
+            "allow" | "deny" | "ask" => (),
+            _ => return hooks.malformed_decision(add_ctx_raw.clone()),
+        }
+    }
+    let add_ctx: str = match add_ctx_raw.clone() {
+        .Some(.Str { value }) => value,
+        .Some(_) => return hooks.malformed_decision(add_ctx_raw.clone()),
+        .None => "".clone(),
+    }
+    match hso.clone() {
+        .Some(.Object { .. }) => (),
+        .Some(_) => return hooks.malformed_decision(add_ctx_raw.clone()),
+        .None => (),
+    }
+    let cont_false: bool = match cont.clone() {
+        .Some(.Bool { value }) => !value,
+        _ => false,
+    }
+    d.additional_context = add_ctx.clone()
+    if cont_false {
+        d.allowed = false
+        d.reason = if stop_reason.len() > 0u64 { stop_reason.clone() } else { reason_top.clone() }
+        return d
+    }
+    match dec_lower.clone() {
+        "block" | "deny" => {
+            d.allowed = false
+            d.reason = if stop_reason.len() > 0u64 { stop_reason.clone() } else if perm_reason.len() > 0u64 { perm_reason.clone() } else { reason_top.clone() }
+            return d
         },
         _ => (),
     }
-    match dec_lower.clone() {
-        "block" | "deny" => (true, reason.clone()),
-        _ => (false, "".clone()),
+    match perm_lower.clone() {
+        "deny" | "ask" => {
+            d.allowed = false
+            d.reason = if perm_reason.len() > 0u64 { perm_reason.clone() } else if stop_reason.len() > 0u64 { stop_reason.clone() } else { reason_top.clone() }
+            return d
+        },
+        _ => (),
     }
+    d
+}
+
+/// Fail-closed malformed-shape decision (finding 8). The raw
+/// additionalContext value is intentionally not honored here.
+priv fn hooks.malformed_decision(_add_ctx_raw: Option<std.json.Value>) -> hooks.HookDecision {
+    hooks.HookDecision { allowed: false, reason: "malformed hook decision".clone(), command: "".clone(), additional_context: "".clone() }
+}
+
+/// Parses a PreToolUse stdout decision: (deny, reason). Kept as
+/// the (bool, str) projection of parse_decision at exit 0 for the
+/// pre-existing call shape and tests.
+priv fn hooks.pre_stdout_decision(stdout: str) -> (bool, str) {
+    let d: hooks.HookDecision = hooks.parse_decision(stdout.clone(), "".clone(), 0i64)
+    (!d.allowed, d.reason.clone())
 }
 
 /// Runs every matching PreToolUse hook in order. The first explicit
@@ -547,6 +700,12 @@ pub fn hooks.run_pre_hooks(hook_list: Vec<hooks.ExtHook>, tool_name: str, args_j
         if r.timed_out {
             return Result.Err("hook '${hook.command}' timed out after ${limit_ms}ms")
         }
+        if r.exit_code == 2i64 {
+            // Claude Code exit-2 block: stderr (4KiB cap) is the reason.
+            let why: str = hooks.cap_bytes_str(r.stderr.clone().trim().clone(), 4096u64)
+            let reason: str = if why.len() > 0u64 { why.clone() } else { "blocked by hook (exit 2)".clone() }
+            return Result.Ok(hooks.HookDecision { allowed: false, reason, command: hook.command.clone(), additional_context: "".clone() })
+        }
         if r.exit_code != 0i64 {
             let why: str = hooks.excerpt(r.stderr.clone())
             if why.len() > 0u64 {
@@ -557,10 +716,70 @@ pub fn hooks.run_pre_hooks(hook_list: Vec<hooks.ExtHook>, tool_name: str, args_j
         let (deny, reason_in): (bool, str) = hooks.pre_stdout_decision(r.stdout.clone())
         if deny {
             let reason: str = if reason_in.len() > 0u64 { reason_in.clone() } else { "denied by hook".clone() }
-            return Result.Ok(hooks.HookDecision { allowed: false, reason, command: hook.command.clone() })
+            return Result.Ok(hooks.HookDecision { allowed: false, reason, command: hook.command.clone(), additional_context: "".clone() })
         }
     }
-    Result.Ok(hooks.HookDecision { allowed: true, reason: "".clone(), command: "".clone() })
+    Result.Ok(hooks.HookDecision { allowed: true, reason: "".clone(), command: "".clone(), additional_context: "".clone() })
+}
+
+/// Runs every hook matching `event` + `subject` in order with the
+/// same `payload_json` on stdin, for the non-tool events
+/// (SessionStart, UserPromptSubmit, Stop, SubagentStart,
+/// SubagentStop). The first block wins and returns immediately
+/// (carrying any additional_context that hook also sent, after
+/// previously accumulated context); spawn failures, timeouts and
+/// nonzero exits block fail-closed with a command-naming reason,
+/// except exit 2 whose reason is the raw stderr (4KiB cap) per
+/// the Claude Code protocol. Allowed runs accumulate
+/// additionalContext across hooks, joined with newlines. The
+/// caller decides what a block means per event (fail the turn,
+/// continue the loop, note-and-ignore); this runner never
+/// silently drops a crash into an allow.
+pub fn hooks.run_event_hooks(hook_list: Vec<hooks.ExtHook>, event: str, subject: str, payload_json: str, cwd: str) -> hooks.HookDecision needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let acc_ctx: str = "".clone()
+    for hook in hook_list.clone() {
+        if !hooks.applies_to_subject(hook.clone(), event.clone(), subject.clone()) {
+            continue
+        }
+        let limit_ms: u64 = hooks.effective_timeout_ms(hook.timeout_ms)
+        let r: hooks.RunResult = hooks.run_command(hook.command.clone(), payload_json.clone(), cwd.clone(), limit_ms)
+        if r.spawn_failed {
+            return hooks.HookDecision { allowed: false, reason: "hook '${hook.command}' failed to run (spawn/write failure)".clone(), command: hook.command.clone(), additional_context: acc_ctx.clone() }
+        }
+        if r.timed_out {
+            return hooks.HookDecision { allowed: false, reason: "hook '${hook.command}' timed out after ${limit_ms}ms".clone(), command: hook.command.clone(), additional_context: acc_ctx.clone() }
+        }
+        let dec: hooks.HookDecision = hooks.parse_decision(r.stdout.clone(), r.stderr.clone(), r.exit_code)
+        if !dec.allowed {
+            let reason: str = if r.exit_code == 2i64 || r.exit_code == 0i64 {
+                if dec.reason.len() > 0u64 { dec.reason.clone() } else { "blocked by hook".clone() }
+            } else if r.exit_code != 0i64 {
+                let why: str = hooks.excerpt(r.stderr.clone())
+                if why.len() > 0u64 {
+                    "hook '${hook.command}' exited ${r.exit_code}: ${why}".clone()
+                } else {
+                    "hook '${hook.command}' exited ${r.exit_code}".clone()
+                }
+            } else {
+                dec.reason.clone()
+            }
+            let joined: str = if acc_ctx.len() > 0u64 && dec.additional_context.len() > 0u64 {
+                "${acc_ctx}\n${dec.additional_context}".clone()
+            } else if dec.additional_context.len() > 0u64 {
+                dec.additional_context.clone()
+            } else {
+                acc_ctx.clone()
+            }
+            return hooks.HookDecision { allowed: false, reason, command: hook.command.clone(), additional_context: joined }
+        }
+        if dec.additional_context.len() > 0u64 {
+            if acc_ctx.len() > 0u64 {
+                acc_ctx.push("\n")
+            }
+            acc_ctx.push(dec.additional_context.clone())
+        }
+    }
+    hooks.HookDecision { allowed: true, reason: "".clone(), command: "".clone(), additional_context: acc_ctx.clone() }
 }
 
 /// Runs every matching PostToolUse hook in order against the
@@ -773,5 +992,133 @@ test "run_post_hooks payload carries tool_result and is_error" {
         assert out.contains("PAYLOAD:")
         assert out.contains("result-text")
         assert out.contains("is_error")
+    }
+}
+
+test "parse_decision covers every Claude decision shape" {
+    // {continue:false, stopReason} blocks with stopReason.
+    let d1: hooks.HookDecision = hooks.parse_decision("{\"continue\":false,\"stopReason\":\"halt here\"}", "", 0i64)
+    assert !d1.allowed
+    assert d1.reason == "halt here"
+    // {decision:"block", reason} blocks; case-insensitive vocab extends.
+    let d2: hooks.HookDecision = hooks.parse_decision("{\"decision\":\"block\",\"reason\":\"bad input\"}", "", 0i64)
+    assert !d2.allowed
+    assert d2.reason == "bad input"
+    // hookSpecificOutput permissionDecision deny + reason.
+    let d3: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"never\"}}", "", 0i64)
+    assert !d3.allowed
+    assert d3.reason == "never"
+    // permissionDecision ask blocks fail-closed (no approval channel).
+    let d4: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"confirm?\"}}", "", 0i64)
+    assert !d4.allowed
+    assert d4.reason == "confirm?"
+    // permissionDecision allow allows.
+    let d5: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}", "", 0i64)
+    assert d5.allowed
+    // additionalContext rides along on an allow.
+    let d6: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"project uses tabs\"}}", "", 0i64)
+    assert d6.allowed
+    assert d6.additional_context == "project uses tabs"
+    // Block + additionalContext both carried (Stop feedback shape).
+    let d7: hooks.HookDecision = hooks.parse_decision("{\"decision\":\"block\",\"reason\":\"not done\",\"hookSpecificOutput\":{\"additionalContext\":\"run tests first\"}}", "", 0i64)
+    assert !d7.allowed
+    assert d7.reason == "not done"
+    assert d7.additional_context == "run tests first"
+    // Exit 2: stderr becomes the reason verbatim.
+    let d8: hooks.HookDecision = hooks.parse_decision("", "no way\n", 2i64)
+    assert !d8.allowed
+    assert d8.reason == "no way"
+    // Exit 2 with empty stderr falls back to a default reason.
+    let d9: hooks.HookDecision = hooks.parse_decision("", "", 2i64)
+    assert !d9.allowed
+    assert d9.reason.len() > 0u64
+    // Other nonzero exits block fail-closed with the excerpt.
+    let d10: hooks.HookDecision = hooks.parse_decision("", "boom", 3i64)
+    assert !d10.allowed
+    assert d10.reason.contains("exited 3")
+    assert d10.reason.contains("boom")
+    // Exit 0 with no JSON allows; stderr ignored.
+    let d11: hooks.HookDecision = hooks.parse_decision("just chatter", "warn", 0i64)
+    assert d11.allowed
+    let d12: hooks.HookDecision = hooks.parse_decision("", "", 0i64)
+    assert d12.allowed
+    // Malformed shapes deny fail-closed.
+    let m1: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":{\"additionalContext\":42}}", "", 0i64)
+    assert !m1.allowed
+    assert m1.reason == "malformed hook decision"
+    let m2: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":{\"permissionDecision\":\"shrug\"}}", "", 0i64)
+    assert !m2.allowed
+    assert m2.reason == "malformed hook decision"
+    let m3: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":{\"permissionDecision\":7}}", "", 0i64)
+    assert !m3.allowed
+    let m4: hooks.HookDecision = hooks.parse_decision("{\"hookSpecificOutput\":\"nope\"}", "", 0i64)
+    assert !m4.allowed
+    assert m4.reason == "malformed hook decision"
+    let m5: hooks.HookDecision = hooks.parse_decision("{\"continue\":\"false\"}", "", 0i64)
+    assert !m5.allowed
+    assert m5.reason == "malformed hook decision"
+    // Exit-2 stderr caps at 4KiB.
+    let big: str = ""
+    for _i in 0u64..9000u64 {
+        big.push("x")
+    }
+    let d13: hooks.HookDecision = hooks.parse_decision("", big.clone(), 2i64)
+    assert !d13.allowed
+    assert d13.reason.len() == 4096u64
+}
+
+test "applies_to_subject matches per-event subjects" {
+    let ss: hooks.ExtHook = hooks.ExtHook { event: "SessionStart", matcher: "startup", command: "x", timeout_ms: 0u64 }
+    assert hooks.applies_to_subject(ss.clone(), "SessionStart", "startup")
+    assert !hooks.applies_to_subject(ss.clone(), "SessionStart", "resume")
+    let ups: hooks.ExtHook = hooks.ExtHook { event: "UserPromptSubmit", matcher: "*deploy*", command: "x", timeout_ms: 0u64 }
+    assert hooks.applies_to_subject(ups.clone(), "UserPromptSubmit", "please deploy now")
+    assert !hooks.applies_to_subject(ups.clone(), "UserPromptSubmit", "hello")
+    let stop: hooks.ExtHook = hooks.ExtHook { event: "Stop", matcher: "main", command: "x", timeout_ms: 0u64 }
+    assert hooks.applies_to_subject(stop.clone(), "Stop", "main")
+    assert !hooks.applies_to_subject(stop.clone(), "Stop", "subagent")
+    let sub_stop: hooks.ExtHook = hooks.ExtHook { event: "SubagentStop", matcher: "explore", command: "x", timeout_ms: 0u64 }
+    assert hooks.applies_to_subject(sub_stop.clone(), "SubagentStop", "explore")
+    assert !hooks.applies_to_subject(sub_stop.clone(), "SubagentStop", "general")
+    // Event name must match exactly before the subject glob matters.
+    assert !hooks.applies_to_subject(ss.clone(), "UserPromptSubmit", "startup")
+}
+
+test "run_event_hooks accumulates context, blocks on continue:false and exit 2" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let list: Vec<hooks.ExtHook> = Vec.new()
+        list.push(hooks.ExtHook { event: "SessionStart", matcher: "startup", command: "python3 -c \"import json; print(json.dumps({'hookSpecificOutput': {'additionalContext': 'ctx-one'}}))\"", timeout_ms: 5000u64 })
+        list.push(hooks.ExtHook { event: "SessionStart", matcher: "*", command: "python3 -c \"import json; print(json.dumps({'hookSpecificOutput': {'additionalContext': 'ctx-two'}}))\"", timeout_ms: 5000u64 })
+        list.push(hooks.ExtHook { event: "UserPromptSubmit", matcher: "*", command: "exit 9", timeout_ms: 5000u64 })
+        let payload: str = hooks.session_start_payload("startup", "/tmp")
+        let dec: hooks.HookDecision = hooks.run_event_hooks(list.clone(), "SessionStart", "startup", payload.clone(), "/tmp")
+        assert dec.allowed
+        assert dec.additional_context.contains("ctx-one")
+        assert dec.additional_context.contains("ctx-two")
+        // Non-matching source skips both startup-scoped hooks.
+        let dec_resume: hooks.HookDecision = hooks.run_event_hooks(list.clone(), "SessionStart", "resume", hooks.session_start_payload("resume", "/tmp").clone(), "/tmp")
+        assert dec_resume.allowed
+        assert !dec_resume.additional_context.contains("ctx-one")
+        assert dec_resume.additional_context.contains("ctx-two")
+        // Block shape: first block wins with its reason and command.
+        let ups_list: Vec<hooks.ExtHook> = Vec.new()
+        ups_list.push(hooks.ExtHook { event: "UserPromptSubmit", matcher: "*", command: "python3 -c \"import json; print(json.dumps({'continue': False, 'stopReason': 'no prompts'}))\"", timeout_ms: 5000u64 })
+        let ups: hooks.HookDecision = hooks.run_event_hooks(ups_list.clone(), "UserPromptSubmit", "hi", hooks.user_prompt_payload("hi", "/tmp").clone(), "/tmp")
+        assert !ups.allowed
+        assert ups.reason == "no prompts"
+        assert ups.command.contains("stopReason")
+        // Exit 2: stderr (capped) is the reason, verbatim.
+        let e2_list: Vec<hooks.ExtHook> = Vec.new()
+        e2_list.push(hooks.ExtHook { event: "Stop", matcher: "*", command: "echo stop-nope 1>&2; exit 2", timeout_ms: 5000u64 })
+        let e2: hooks.HookDecision = hooks.run_event_hooks(e2_list.clone(), "Stop", "main", hooks.stop_payload("main", "done?", "/tmp").clone(), "/tmp")
+        assert !e2.allowed
+        assert e2.reason == "stop-nope"
+        // Crash fail-closed: nonzero exit blocks and names the command.
+        let crash_list: Vec<hooks.ExtHook> = Vec.new()
+        crash_list.push(hooks.ExtHook { event: "SubagentStart", matcher: "*", command: "echo kaboom 1>&2; exit 3", timeout_ms: 5000u64 })
+        let crash: hooks.HookDecision = hooks.run_event_hooks(crash_list.clone(), "SubagentStart", "general", hooks.subagent_start_payload("general", "p", "/tmp").clone(), "/tmp")
+        assert !crash.allowed
+        assert crash.reason.contains("kaboom")
+        assert crash.reason.contains("exit 3")
     }
 }
