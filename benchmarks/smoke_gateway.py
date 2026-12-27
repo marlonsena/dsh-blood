@@ -9,7 +9,21 @@ index.html, then checks:
   4. POST /api/session/create + session/page round-trip the store
   5. WS upgrade on /api/remote.mux: 101 + correct accept key,
      masked ping -> pong, $events open -> ready item
-  6. With DSH_BLOOD_GUI_TOKEN set, unauthenticated /api/* -> 401
+  6. With DSH_BLOOD_GUI_TOKEN set: GET / unauthenticated -> 401
+     with no token in the body; GET /?token=<t> -> 302 + HttpOnly
+     cookie; GET / with that cookie -> 200 boot with no token
+     substring; /api/* and WS accept Bearer or the cookie only
+  7. Static symlink pointing outside gui_dir -> 404
+  8. WS hardening: unmasked client frame -> close 1002; fragmented
+     text + interleaved ping reassembles; heartbeat holds the
+     socket open past 3.5s (server pings at 2s, ms units)
+  7. GUI approval flow (fallback seam): session/prompt against a
+     loopback mock provider tool-calls bash; the consult parks on
+     the mailbox under <session_root>/.approvals and an external
+     writer answers <event-id>.res.json. Approve executes the tool
+     (marker file appears); reject does not. The live $events
+     round-trip additionally needs worker threads, blocked in this
+     build by the Env confinement (see gateway.blood header).
 
 Usage: python3 benchmarks/smoke_gateway.py [path-to-binary]
 Default binary: <repo>/out/dsh-blood (see README: blood build . -o ...)
@@ -19,12 +33,15 @@ import base64
 import hashlib
 import json
 import os
+import select
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
 import urllib.request
 
@@ -42,11 +59,14 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, gui_dir: str, sessions: str, token: str = ""):
+    def __init__(self, gui_dir: str, sessions: str, token: str = "",
+                 extra_env: dict | None = None):
         self.port = free_port()
         self.gui_dir = gui_dir
         env = dict(os.environ)
         env["DSH_BLOOD_SESSION_ROOT"] = sessions
+        if extra_env:
+            env.update(extra_env)
         if token:
             env["DSH_BLOOD_GUI_TOKEN"] = token
         else:
@@ -79,12 +99,31 @@ class Server:
     def url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
 
-    def post(self, path: str, body: dict, token: str = ""):
+    def get(self, path: str, headers: dict | None = None):
+        """GET without following redirects; returns (status, headers, body)."""
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect)
+        req = urllib.request.Request(self.url(path), method="GET")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with opener.open(req, timeout=10) as r:
+                return r.status, r.headers, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read().decode("utf-8", "replace")
+
+    def post(self, path: str, body: dict, token: str = "", cookie: str = ""):
         data = json.dumps(body).encode()
         req = urllib.request.Request(self.url(path), data=data, method="POST")
         req.add_header("Content-Type", "application/json")
         if token:
             req.add_header("Authorization", f"Bearer {token}")
+        if cookie:
+            req.add_header("Cookie", cookie)
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, json.loads(r.read().decode())
@@ -93,17 +132,23 @@ class Server:
 
 
 def ws_send(sock: socket.socket, opcode: int, payload: bytes):
-    mask = os.urandom(4)
-    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    header = bytes([0x80 | opcode])
+    ws_send_fin(sock, opcode, payload, fin=True, masked=True)
+
+
+def ws_send_fin(sock: socket.socket, opcode: int, payload: bytes,
+                fin: bool = True, masked: bool = True):
+    mask = os.urandom(4) if masked else b""
+    body = bytes(b ^ mask[i % 4] for i, b in enumerate(payload)) if masked else payload
+    header = bytes([(0x80 if fin else 0x00) | opcode])
+    mbit = 0x80 if masked else 0x00
     n = len(payload)
     if n < 126:
-        header += bytes([0x80 | n])
+        header += bytes([mbit | n])
     elif n <= 65535:
-        header += bytes([0x80 | 126]) + struct.pack(">H", n)
+        header += bytes([mbit | 126]) + struct.pack(">H", n)
     else:
-        header += bytes([0x80 | 127]) + struct.pack(">Q", n)
-    sock.sendall(header + mask + masked)
+        header += bytes([mbit | 127]) + struct.pack(">Q", n)
+    sock.sendall(header + mask + body)
 
 
 def ws_recv_frame(sock: socket.socket):
@@ -127,7 +172,7 @@ def ws_recv_frame(sock: socket.socket):
     return opcode, payload
 
 
-def check_ws(port: int):
+def ws_connect(port: int, extra_headers: str = ""):
     key = base64.b64encode(os.urandom(16)).decode()
     expected_accept = base64.b64encode(
         hashlib.sha1((key + GUID).encode()).digest()).decode()
@@ -137,7 +182,9 @@ def check_ws(port: int):
         f"Host: 127.0.0.1:{port}\r\n"
         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        f"{extra_headers}"
+        "\r\n"
     )
     sock.sendall(req.encode())
     # Read the 101 head.
@@ -150,6 +197,30 @@ def check_ws(port: int):
     head, rest = buf.split(b"\r\n\r\n", 1)
     assert b"101" in head.split(b"\r\n")[0], head
     assert f"Sec-WebSocket-Accept: {expected_accept}".encode() in head, head
+    if rest:
+        raise RuntimeError(f"unexpected bytes after upgrade head: {rest!r}")
+    return sock
+
+
+def hold_ws_open(sock: socket.socket, seconds: float = 3.5):
+    """Hold the socket past the server's 2s heartbeat ping (answering
+    pings with pongs), asserting the server never closes early."""
+    deadline = time.time() + seconds
+    saw_ping = False
+    while time.time() < deadline:
+        ready, _, _ = select.select([sock], [], [], 0.25)
+        if not ready:
+            continue
+        opcode, payload = ws_recv_frame(sock)
+        assert opcode != 0x8, "server closed WS during heartbeat hold"
+        if opcode == 0x9:
+            saw_ping = True
+            ws_send(sock, 0xA, payload)
+    return saw_ping
+
+
+def check_ws(port: int, extra_headers: str = ""):
+    sock = ws_connect(port, extra_headers)
     # Masked ping -> pong. The server may send its own 2s heartbeat
     # ping first; answer it and keep reading until our pong arrives.
     ws_send(sock, 0x9, b"hi")
@@ -175,6 +246,18 @@ def check_ws(port: int):
     msg = json.loads(payload.decode())
     assert opcode == 0x1 and msg["type"] == "item" and msg["streamId"] == "s1", msg
     assert msg["value"]["type"] == "ready", msg
+    # Heartbeat: hold 3.5s; server pings at ~2s (ms units) and must
+    # not close the socket before that interval elapses.
+    hold_ws_open(sock, 3.5)
+    # Still alive after the hold: a fresh ping gets its pong.
+    ws_send(sock, 0x9, b"alive")
+    for _ in range(4):
+        opcode, payload = ws_recv_frame(sock)
+        if opcode == 0x9:
+            ws_send(sock, 0xA, payload)
+            continue
+        break
+    assert opcode == 0xA and payload == b"alive", (opcode, payload)
     # Cancel unknown stream is a no-op (must not kill the socket):
     # a following ping still gets a pong (or the server 2s ping may
     # arrive first; accept either control frame then pong).
@@ -182,6 +265,242 @@ def check_ws(port: int):
     ws_send(sock, 0x8, b"")
     sock.close()
     return True
+
+
+def _recv_until(sock, want_opcode, want_payload=None, tries=6):
+    for _ in range(tries):
+        opcode, payload = ws_recv_frame(sock)
+        if opcode == 0x9:
+            ws_send(sock, 0xA, payload)
+            continue
+        if opcode == want_opcode and (want_payload is None or payload == want_payload):
+            return opcode, payload
+    raise AssertionError(f"wanted opcode {want_opcode} payload {want_payload!r}")
+
+
+def check_ws_fragmented(port: int):
+    sock = ws_connect(port)
+    try:
+        frame = json.dumps({"type": "open", "streamId": "frag1",
+                            "endpoint": "$events", "payload": {"args": {}}})
+        half = len(frame) // 2
+        ws_send_fin(sock, 0x1, frame[:half].encode(), fin=False)
+        # Ping interleaved mid-fragment must be answered at once.
+        ws_send(sock, 0x9, b"interleave")
+        _recv_until(sock, 0xA, b"interleave")
+        ws_send_fin(sock, 0x0, frame[half:].encode(), fin=True)
+        opcode, payload = _recv_until(sock, 0x1)
+        msg = json.loads(payload.decode())
+        assert msg["type"] == "item" and msg["streamId"] == "frag1", msg
+        assert msg["value"]["type"] == "ready", msg
+    finally:
+        try:
+            ws_send(sock, 0x8, b"")
+        except OSError:
+            pass
+        sock.close()
+    return True
+
+
+def check_ws_unmasked(port: int):
+    sock = ws_connect(port)
+    try:
+        ws_send_fin(sock, 0x9, b"hi", fin=True, masked=False)
+        opcode, payload = ws_recv_frame(sock)
+        assert opcode == 0x8, (opcode, payload)
+        assert payload[:2] == (1002).to_bytes(2, "big"), payload
+    finally:
+        sock.close()
+    return True
+
+
+def check_ws_unauth(port: int):
+    """Upgrade with only ?token= in the query (and no cookie/Bearer)
+    must be refused 401 when a token is configured."""
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    try:
+        req = (
+            "GET /api/remote.mux?token=sekrit HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        first = buf.split(b"\r\n")[0]
+        assert b"401" in first, first
+    finally:
+        sock.close()
+    return True
+
+
+USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+         "prompt_cache_hit_tokens": 0}
+
+
+def _sse_chunk(delta, finish=None, usage=None):
+    chunk = {"id": "chatcmpl-smoke", "object": "chat.completion.chunk",
+             "created": 0, "model": "mock",
+             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    if usage is not None:
+        chunk["usage"] = usage
+    return chunk
+
+
+def _sse_events(chunks) -> bytes:
+    lines = ["data: " + json.dumps(c) + "\n\n" for c in chunks]
+    lines.append("data: [DONE]\n\n")
+    return "".join(lines).encode()
+
+
+def make_mock_handler(markers: dict):
+    """markers: {"APPROVE_ME": <path>, "REJECT_ME": <path>}. First
+    request for a marker prompt tool-calls `touch <path>`; a request
+    carrying a tool result answers final text."""
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length > 0 else b""
+            try:
+                body = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                body = {}
+            if not self.path.rstrip("/").endswith("/chat/completions"):
+                return self._send(b"not found", "text/plain", 404)
+            texts, has_tool = [], False
+            for msg in body.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("role") == "tool":
+                    has_tool = True
+                c = msg.get("content")
+                if isinstance(c, str):
+                    texts.append(c)
+                elif isinstance(c, list):
+                    for part in c:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            texts.append(part["text"])
+            joined = "\n".join(texts)
+            if has_tool:
+                payload = _sse_events([
+                    _sse_chunk({"content": "mock final after tool"},
+                               finish="stop", usage=USAGE)])
+            else:
+                hit = next((k for k in markers if k in joined), None)
+                if hit is None:
+                    payload = _sse_events([
+                        _sse_chunk({"content": "mock plain"}, finish="stop",
+                                   usage=USAGE)])
+                else:
+                    args = json.dumps({
+                        "command": f"touch {markers[hit]}",
+                        "description": "smoke approval marker"})
+                    payload = _sse_events([
+                        _sse_chunk({"tool_calls": [{
+                            "index": 0, "id": f"call_{hit}", "type": "function",
+                            "function": {"name": "bash", "arguments": ""}}]}),
+                        _sse_chunk({"tool_calls": [{
+                            "index": 0, "function": {"arguments": args}}]}),
+                        _sse_chunk({}, finish="tool_calls", usage=USAGE),
+                    ])
+            self._send(payload, "text/event-stream")
+
+        def _send(self, payload, ctype, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    return Handler
+
+
+def answer_mailbox(sessions_root: str, value, timeout=40):
+    """Wait for a .req.json in the approvals mailbox and write the
+    matching .res.json (the external-writer seam; see module doc)."""
+    mdir = os.path.join(sessions_root, ".approvals")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.isdir(mdir):
+            for name in os.listdir(mdir):
+                if name.endswith(".req.json"):
+                    try:
+                        with open(os.path.join(mdir, name)) as f:
+                            req = json.load(f)
+                    except (ValueError, OSError):
+                        continue
+                    res = os.path.join(
+                        mdir, req["eventId"] + ".res.json")
+                    with open(res, "w") as f:
+                        json.dump({"kind": "result", "value": value}, f)
+                    return req["eventId"]
+        time.sleep(0.1)
+    return ""
+
+
+def check_approval_flows(check, gui, td):
+    markers = {"APPROVE_ME": os.path.join(td, "approved.marker"),
+               "REJECT_ME": os.path.join(td, "rejected.marker")}
+    mock = ThreadingHTTPServer(("127.0.0.1", 0),
+                               make_mock_handler(markers))
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+    sessions = os.path.join(td, "approve-sessions")
+    os.makedirs(sessions)
+    srv = Server(gui, sessions, extra_env={
+        "DEEPSEEK_BASE_URL": f"http://127.0.0.1:{mock.server_address[1]}",
+        "DEEPSEEK_API_KEY": "sk-smoke-mock-not-real",
+        "DSH_BLOOD_PERMISSION_TIMEOUT_S": "30",
+        "DSH_BLOOD_MODEL": "mock",
+    })
+    try:
+        for label, prompt_word, value, marker in [
+            ("approve", "APPROVE_ME", {"optionId": "allow-once"},
+             markers["APPROVE_ME"]),
+            ("reject", "REJECT_ME", {"optionId": "reject-once"},
+             markers["REJECT_ME"]),
+        ]:
+            sid = f"smoke-{label}"
+            _, env = srv.post("/api/session/create",
+                              {"type": "client-request", "rpcId": f"a-{label}",
+                               "payload": {"args": {"cwd": td,
+                                                    "sessionId": sid}}})
+            assert env["result"]["ok"] is True, env
+            outcome = {}
+
+            def do_prompt():
+                outcome["r"] = srv.post(
+                    "/api/session/prompt",
+                    {"type": "client-request", "rpcId": f"p-{label}",
+                     "payload": {"args": {"sessionId": sid, "content": [
+                         {"type": "text",
+                          "text": f"{prompt_word} run the marker tool"}]}}})
+
+            t = threading.Thread(target=do_prompt)
+            t.start()
+            event_id = answer_mailbox(sessions, value)
+            t.join(timeout=60)
+            exists = os.path.exists(marker)
+            want = label == "approve"
+            check(f"gateway approval {label} flow",
+                  bool(event_id) and not t.is_alive() and exists == want,
+                  f"event={event_id} alive={t.is_alive()} marker={exists} "
+                  f"outcome={outcome.get('r')}")
+    finally:
+        srv.stop()
+        mock.shutdown()
 
 
 def main() -> int:
@@ -202,6 +521,14 @@ def main() -> int:
             f.write("<html><head><title>stub</title></head><body>hi</body></html>")
         with open(os.path.join(gui, "app.js"), "w") as f:
             f.write("console.log(1);\n")
+        # Symlink-escape fixtures: file and dir links pointing outside.
+        outside_dir = os.path.join(td, "outside")
+        os.makedirs(outside_dir)
+        with open(os.path.join(outside_dir, "secret.txt"), "w") as f:
+            f.write("TOPSECRET-OUTSIDE")
+        os.symlink(os.path.join(outside_dir, "secret.txt"),
+                   os.path.join(gui, "link.txt"))
+        os.symlink(outside_dir, os.path.join(gui, "linkdir"))
         sessions = os.path.join(td, "sessions")
         os.makedirs(sessions)
 
@@ -222,6 +549,18 @@ def main() -> int:
             check("traversal confined", "dshblood" not in body, f"status {e.code}")
         except Exception as e:  # noqa: BLE001
             check("static serving", False, repr(e))
+
+        try:
+            status, _h, body = srv.get("/link.txt")
+            check("symlink file escape confined",
+                  status == 404 and "TOPSECRET-OUTSIDE" not in body,
+                  f"status {status}")
+            status, _h, body = srv.get("/linkdir/secret.txt")
+            check("symlink dir escape confined",
+                  status == 404 and "TOPSECRET-OUTSIDE" not in body,
+                  f"status {status}")
+        except Exception as e:  # noqa: BLE001
+            check("symlink confinement", False, repr(e))
 
         try:
             status, env = srv.post("/api/session/list",
@@ -263,15 +602,61 @@ def main() -> int:
 
         try:
             check_ws(srv.port)
-            check("ws upgrade+ping/pong+$events ready", True)
+            check("ws upgrade+ping/pong+$events ready+heartbeat hold 3.5s", True)
         except Exception as e:  # noqa: BLE001
-            check("ws upgrade+ping/pong+$events ready", False, repr(e))
+            check("ws upgrade+ping/pong+$events ready+heartbeat hold 3.5s", False, repr(e))
+        try:
+            check_ws_fragmented(srv.port)
+            check("ws fragmented message + interleaved ping", True)
+        except Exception as e:  # noqa: BLE001
+            check("ws fragmented message + interleaved ping", False, repr(e))
+        try:
+            check_ws_unmasked(srv.port)
+            check("ws unmasked client frame -> close 1002", True)
+        except Exception as e:  # noqa: BLE001
+            check("ws unmasked client frame -> close 1002", False, repr(e))
         finally:
             srv.stop()
+
+        try:
+            check_approval_flows(check, gui, td)
+        except Exception as e:  # noqa: BLE001
+            check("gateway approval flows", False, repr(e))
 
         # Token gate: fresh server with DSH_BLOOD_GUI_TOKEN.
         srv2 = Server(gui, sessions, token="sekrit")
         try:
+            status, _h, body = srv2.get("/")
+            check("token set: GET / unauthenticated -> 401, no token in body",
+                  status == 401 and "sekrit" not in body,
+                  f"status {status} body={body!r}")
+            status, hdrs, body = srv2.get("/?token=wrong")
+            check("token set: GET /?token=wrong -> 401, no cookie, no redirect",
+                  status == 401 and "dsh_blood_token" not in (hdrs.get("Set-Cookie") or "")
+                  and hdrs.get("Location") is None and "sekrit" not in body,
+                  f"status {status} cookie={hdrs.get('Set-Cookie')!r} loc={hdrs.get('Location')!r}")
+            status, hdrs, body = srv2.get("/?token=sekrit")
+            cookie = hdrs.get("Set-Cookie") or ""
+            check("token set: GET /?token=sekrit -> 302 + HttpOnly cookie",
+                  status == 302 and hdrs.get("Location") == "/"
+                  and "dsh_blood_token=sekrit" in cookie
+                  and "HttpOnly" in cookie and "Path=/" in cookie
+                  and "SameSite=Strict" in cookie and "sekrit" not in body,
+                  f"status {status} cookie={cookie!r} loc={hdrs.get('Location')!r}")
+            status, _h, body = srv2.get("/", headers={"Cookie": "dsh_blood_token=sekrit"})
+            check("token set: GET / with cookie -> 200 boot without token substring",
+                  status == 200 and "__DSH_BOOT__" in body
+                  and "sekrit" not in body and '"token"' not in body,
+                  f"status {status}")
+            status, _h, body = srv2.get("/", headers={"Authorization": "Bearer sekrit"})
+            check("token set: GET / with Bearer -> 200 boot without token",
+                  status == 200 and "sekrit" not in body, f"status {status}")
+            status, _h, body = srv2.get("/app.js")
+            check("token set: static unauthenticated -> 401",
+                  status == 401 and "sekrit" not in body, f"status {status}")
+            status, _h, body = srv2.get("/app.js", headers={"Cookie": "dsh_blood_token=sekrit"})
+            check("token set: static with cookie -> 200",
+                  status == 200 and "console.log(1)" in body, f"status {status}")
             status, _ = srv2.post("/api/session/list",
                                   {"type": "client-request", "rpcId": "t1",
                                    "payload": {"args": {}}})
@@ -281,8 +666,30 @@ def main() -> int:
                                      "payload": {"args": {}}}, token="sekrit")
             check("bearer token accepted",
                   status == 200 and env["result"]["ok"] is True, json.dumps(env))
+            status, env = srv2.post("/api/session/list",
+                                    {"type": "client-request", "rpcId": "t3",
+                                     "payload": {"args": {}}},
+                                    cookie="dsh_blood_token=sekrit")
+            check("cookie token accepted on /api/*",
+                  status == 200 and env["result"]["ok"] is True, json.dumps(env))
         finally:
             srv2.stop()
+        # WS auth needs its own token server instance (single-threaded
+        # gateway: the check above already stopped srv2 connections).
+        srv3 = Server(gui, sessions, token="sekrit")
+        try:
+            try:
+                check_ws_unauth(srv3.port)
+                check("ws upgrade ?token= only (no cookie/Bearer) -> 401", True)
+            except Exception as e:  # noqa: BLE001
+                check("ws upgrade ?token= only (no cookie/Bearer) -> 401", False, repr(e))
+            try:
+                check_ws(srv3.port, extra_headers="Cookie: dsh_blood_token=sekrit\r\n")
+                check("ws upgrade with cookie + ping/pong + heartbeat hold", True)
+            except Exception as e:  # noqa: BLE001
+                check("ws upgrade with cookie + ping/pong + heartbeat hold", False, repr(e))
+        finally:
+            srv3.stop()
 
     print("SMOKE " + ("PASS" if not failures else f"FAIL ({failures})"))
     return 0 if not failures else 1

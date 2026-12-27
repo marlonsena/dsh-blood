@@ -522,6 +522,14 @@ pub struct agent.ApprovalPolicy {
     pub next_request_id: u64 = 1u64,
     pub cancelled: bool = false,
     pub stdin_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Gateway-mode mailbox directory (phase 5 tail): when `mode` is
+    /// "gateway", consult writes the approval request file
+    /// `<mailbox_dir>/<event-id>.req.json` and polls for the matching
+    /// `<event-id>.res.json` written by the gateway when the GUI
+    /// answers the `$events` waterfall via the unary `$events/result`
+    /// RPC. Empty in every other mode. Inherited by child policies
+    /// through cloning, so subagent tool calls ask the same GUI.
+    pub mailbox_dir: str = "",
     /// Phase 0 hook seam (GAP-MOTOR 2.3): internal PreToolUse hooks,
     /// data only (Blood fn values cannot touch ambient services, and
     /// future Claude/Codex bridges feed this same list). Consulted in
@@ -722,6 +730,14 @@ pub fn agent.client_policy(session_id: str) -> agent.ApprovalPolicy {
     agent.ApprovalPolicy { mode: "client", session_id: session_id.clone() }
 }
 
+/// GUI gateway-mediated policy (phase 5 tail): the run executes on a
+/// gateway-owned thread, consult parks on the mailbox directory and
+/// the gateway forwards the `$events` waterfall to the GUI. Never
+/// touches Stdio. Constructed ONLY by the gateway prompt handler.
+pub fn agent.gateway_policy(session_id: str, mailbox_dir: str) -> agent.ApprovalPolicy {
+    agent.ApprovalPolicy { mode: "gateway", session_id: session_id.clone(), mailbox_dir: mailbox_dir.clone() }
+}
+
 priv fn pjs(s: str) -> str {
     match try wire.json_string(s) {
         .Ok(v) => v,
@@ -908,12 +924,160 @@ pub fn agent.parse_permission_response(line: str, expected_id: str) -> (bool, bo
     }
 }
 
+/// Filename-safe mapping for mailbox file names and event ids: any
+/// byte outside `[A-Za-z0-9_-]` becomes `_`. Pure.
+pub fn agent.sanitize_mailbox_id(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Unique waterfall event id for one gateway consult:
+/// `perm-<session>-<n>-<started_ms>`. The millisecond stamp matters:
+/// the request counter restarts per run, so without it a stale
+/// result file from a previous run could answer a later request
+/// with the same counter value before the GUI ever sees it. Pure
+/// (the timestamp is a parameter).
+pub fn agent.gateway_event_id(session_id: str, n: u64, started_ms: u64) -> str {
+    "perm-${agent.sanitize_mailbox_id(session_id.clone())}-${n}-${started_ms}"
+}
+
+/// Request-file path for `event_id` inside `mailbox_dir`. Pure.
+pub fn agent.gateway_req_path(mailbox_dir: str, event_id: str) -> str {
+    std.path.join(mailbox_dir.clone(), "${agent.sanitize_mailbox_id(event_id.clone())}.req.json")
+}
+
+/// Result-file path for `event_id` inside `mailbox_dir`. Pure.
+pub fn agent.gateway_res_path(mailbox_dir: str, event_id: str) -> str {
+    std.path.join(mailbox_dir.clone(), "${agent.sanitize_mailbox_id(event_id.clone())}.res.json")
+}
+
+/// True when a `$events/result` outcome value means "allow". The
+/// waterfall `result` value is host-defined, so this accepts the
+/// shapes a GUI approval card can plausibly send: boolean `true`;
+/// the strings `allow-once`/`allow`/`approve`/`approved`/`true`;
+/// or an object carrying `optionId` `allow-once`, a boolean true
+/// `allowed`/`approved`/`allow` field, or a `decision`/`outcome`
+/// of `allow-once`/`allow`/`approve`/`approved`. Everything else
+/// denies. Pure.
+pub fn agent.gateway_value_allows(v: std.json.Value) -> bool {
+    match v.clone() {
+        .Bool { value } => value,
+        .Str { value } => value == "allow-once" || value == "allow" || value == "approve" || value == "approved" || value == "true",
+        .Object { .. } => {
+            if agent.astr(v.clone(), "optionId") == "allow-once" {
+                return true
+            }
+            let decision: str = agent.astr(v.clone(), "decision")
+            if decision == "allow-once" || decision == "allow" || decision == "approve" || decision == "approved" {
+                return true
+            }
+            let outcome_s: str = agent.astr(v.clone(), "outcome")
+            if outcome_s == "allow-once" || outcome_s == "allow" || outcome_s == "approve" || outcome_s == "approved" {
+                return true
+            }
+            for key in ["allowed", "approved", "allow"] {
+                match agent.aget(v.clone(), key) {
+                    .Some(.Bool { value }) => {
+                        if value {
+                            return true
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Parses a gateway result-file body against the waterfall outcome
+/// shapes (spike section 1.3): the file holds either the bare
+/// outcome object (`{"kind":"result","value":...}` etc., written by
+/// the gateway from the `$events/result` args' `outcome` field) or
+/// the whole args object (`{"eventId":...,"outcome":{...}}`).
+/// Returns (matched, allowed): unparseable or shapeless bodies are
+/// matched=false (keep polling, a torn write may be mid-flight);
+/// `next`, `rejected` and unknown kinds are a definitive deny;
+/// `result` defers to `gateway_value_allows`. Pure.
+pub fn agent.parse_gateway_result(text: str) -> (bool, bool) {
+    let root: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(text.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root {
+        .None => (false, false),
+        .Some(v) => {
+            let outcome: std.json.Value = match agent.aget(v.clone(), "outcome") {
+                .Some(o) => o,
+                .None => v.clone(),
+            }
+            let kind: str = agent.astr(outcome.clone(), "kind")
+            if kind == "result" {
+                match agent.aget(outcome.clone(), "value") {
+                    .Some(value) => (true, agent.gateway_value_allows(value)),
+                    .None => (true, false),
+                }
+            } else if kind == "next" || kind == "rejected" {
+                (true, false)
+            } else if kind.len() == 0u64 {
+                // No waterfall envelope: a bare allow value written
+                // by a test seam or a minimal client.
+                if agent.gateway_value_allows(outcome.clone()) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            } else {
+                (true, false)
+            }
+        },
+    }
+}
+
+/// Builds the mailbox request file body for one gateway consult:
+/// everything the gateway needs to emit the `$events` waterfall
+/// (`approval/request`) and everything an approval card needs to
+/// render informed consent (tool name, parsed raw input or args
+/// summary, the one-shot options). Pure.
+pub fn agent.build_gateway_request_file(event_id: str, session_id: str, call: wire.ToolCall) -> str {
+    let out: str = "{\"eventId\":"
+    out.push(agent.pjs(event_id.clone()))
+    out.push(",\"sessionId\":")
+    out.push(agent.pjs(session_id.clone()))
+    out.push(",\"toolCallId\":")
+    out.push(agent.pjs(call.id.clone()))
+    out.push(",\"tool\":")
+    out.push(agent.pjs(call.name.clone()))
+    out.push(",\"title\":")
+    out.push(agent.pjs(call.name.clone()))
+    out.push(",\"argsSummary\":")
+    out.push(agent.pjs(agent.args_summary(call.clone())))
+    out.push(",\"rawInput\":")
+    out.push(agent.raw_input_json(call.clone()))
+    out.push(",\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]")
+    out.push("}")
+    out
+}
+
 /// Consults the approval policy for one tool call and returns the
 /// decision plus the evolved policy (request-id counter, stdin buffer,
 /// cancel flag) for the caller to keep. Client mode performs the
 /// request/response exchange on Stdio (see the policy docs above); the
 /// other modes are pure.
-pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall) -> (agent.Approval, agent.ApprovalPolicy) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let policy: agent.ApprovalPolicy = policy.clone()
     if policy.cancelled {
         return (agent.Approval { allowed: false, reason: "cancelled by client" }, policy)
@@ -923,6 +1087,91 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
         "reject_all" => {
             let reason: str = if policy.reject_reason.len() > 0u64 { policy.reject_reason.clone() } else { "rejected by policy" }
             (agent.Approval { allowed: false, reason }, policy)
+        },
+        "gateway" => {
+            // GUI mode (phase 5 tail): park on the mailbox. The
+            // gateway prompt thread runs this consult while the
+            // gateway conn threads keep serving the mux; the
+            // gateway emits the `$events` waterfall from the
+            // request file and writes the result file when the GUI
+            // answers `$events/result`. Never touches Stdio.
+            if policy.mailbox_dir.len() == 0u64 {
+                return (agent.Approval { allowed: false, reason: "gateway mailbox not configured; denied by default" }, policy)
+            }
+            let started_ms: u64 = agent.now_ms()
+            let event_id: str = agent.gateway_event_id(policy.session_id.clone(), policy.next_request_id, started_ms)
+            policy.next_request_id = policy.next_request_id + 1u64
+            let timeout_s: u64 = match std.sys.Env.var("DSH_BLOOD_PERMISSION_TIMEOUT_S") {
+                .Some(v) => agent.permission_timeout_s(v),
+                .None => agent.DEFAULT_PERMISSION_TIMEOUT_S,
+            }
+            let req_path: str = agent.gateway_req_path(policy.mailbox_dir.clone(), event_id.clone())
+            let res_path: str = agent.gateway_res_path(policy.mailbox_dir.clone(), event_id.clone())
+            // Stale-result guard: clear any same-named leftovers
+            // before publishing the request, so only an answer to
+            // THIS consult can satisfy the poll below.
+            try {
+                std.sys.Fs.remove(res_path.clone())?
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+            try {
+                std.sys.Fs.remove(req_path.clone())?
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+            let body: str = agent.build_gateway_request_file(event_id.clone(), policy.session_id.clone(), call.clone())
+            try {
+                std.sys.write_text(req_path.clone(), body.clone())?
+            } catch {
+                std.sys.IoError { .. } => return (agent.Approval { allowed: false, reason: "cannot write gateway approval request; denied by default" }, policy),
+            }
+            let decision: agent.Approval = agent.Approval { allowed: false, reason: "gateway approval timed out; denied by default" }
+            loop {
+                let exists: bool = match try std.sys.Fs.exists(res_path.clone()) {
+                    .Ok(b) => b,
+                    .Err(_) => false,
+                }
+                if exists {
+                    let text: str = ""
+                    try {
+                        text = std.sys.Fs.read_text(res_path.clone())?
+                    } catch {
+                        std.sys.IoError { .. } => (),
+                        std.Malformed { .. } => (),
+                    }
+                    if text.len() > 0u64 {
+                        let (matched, allowed): (bool, bool) = agent.parse_gateway_result(text.clone())
+                        if matched {
+                            decision = if allowed {
+                                agent.Approval { allowed: true }
+                            } else {
+                                agent.Approval { allowed: false, reason: "rejected by client" }
+                            }
+                            break
+                        }
+                    }
+                }
+                if agent.permission_timed_out(started_ms, agent.now_ms(), timeout_s) {
+                    decision = agent.Approval { allowed: false, reason: "gateway approval timed out after ${timeout_s}s; denied by default" }
+                    break
+                }
+                std.time.sleep(std.time.millis(50i64))
+            }
+            // Best-effort mailbox cleanup so answered requests do
+            // not accumulate (the gateway also skips requests that
+            // already have a result file).
+            try {
+                std.sys.Fs.remove(req_path.clone())?
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+            try {
+                std.sys.Fs.remove(res_path.clone())?
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+            (decision.clone(), policy)
         },
         "client" => {
             let expected: str = "perm-${policy.next_request_id}"
@@ -1837,8 +2086,12 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: age
                 .Ok(ra) => {
                     if ctx.api_key.len() == 0u64 {
                         tools.Outcome { text: "Error: ralph tool requires loop context (no provider credentials threaded into dispatch)", is_error: true }
-                    } else if policy.subagent_depth >= agent.SUBAGENT_MAX_DEPTH {
-                        tools.Outcome { text: "Error: maximum subagent depth (${agent.SUBAGENT_MAX_DEPTH}) exceeded: cannot spawn a subagent from depth ${policy.subagent_depth}", is_error: true }
+                    } else if policy.subagent_depth >= 1u64 {
+                        // Ralph is top-level only, like workflow
+                        // (finding 7): a depth-1 child spawning a
+                        // 50-iteration loop would multiply the
+                        // per-call caps past the depth budget.
+                        tools.Outcome { text: "Error: maximum subagent depth (${agent.SUBAGENT_MAX_DEPTH}) exceeded: ralph cannot be called from a subagent (depth ${policy.subagent_depth}); ralph is only available at the top level", is_error: true }
                     } else {
                         policy.subagent_counter = policy.subagent_counter + 1u64
                         let base_id: str = if ctx.session_id.len() > 0u64 {
@@ -2271,16 +2524,19 @@ priv fn agent.run_once_impl(
     let policy: agent.ApprovalPolicy = policy.clone()
     policy.cancelled = false
     // External hooks (phase 5): when the caller did not preset
-    // ext_hooks on the policy, load the layered settings hooks for
-    // this cwd once, at turn start; dispatch then consults the
-    // cached list for every tool call of the turn. A settings load
-    // failure leaves the list empty for this turn instead of
-    // failing it (the app layer surfaces broken settings files on
-    // its own paths; a turn must not die here re-reporting them).
+    // ext_hooks on the policy, load the USER-layer settings hooks
+    // once, at turn start; dispatch then consults the cached list
+    // for every tool call of the turn. TRUST RULE (finding 3):
+    // project-layer hooks are code from a cloned repo and must
+    // never run, nor disable the user's hooks via `"hooks": []`;
+    // load_user_hooks reads only $HOME/.dsh-blood/settings.json.
+    // A settings load failure leaves the list empty for this turn
+    // instead of failing it (the app layer surfaces broken
+    // settings files on its own paths; a turn must not die here
+    // re-reporting them).
     if policy.ext_hooks.len() == 0u64 {
         let loaded_hooks: Vec<hooks.ExtHook> = try {
-            let loaded_settings: settings.Settings = settings.load(cwd.clone())?
-            loaded_settings.hooks.clone()
+            settings.load_user_hooks(cwd.clone())?
         } catch {
             load_err => Vec.new(),
         }
@@ -3227,6 +3483,92 @@ test "consult with permission timeout env 0 keeps the wait-forever compat path" 
     }
 }
 
+test "gateway result parsing accepts only explicit allow outcomes" {
+    let (m1, a1): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-once\"}}".clone())
+    assert m1 && a1
+    let (m2, a2): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"result\",\"value\":true}".clone())
+    assert m2 && a2
+    let (m3, a3): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"result\",\"value\":\"approved\"}".clone())
+    assert m3 && a3
+    let (m4, a4): (bool, bool) = agent.parse_gateway_result("{\"eventId\":\"perm-s-1-9\",\"outcome\":{\"kind\":\"result\",\"value\":{\"allowed\":true}}}".clone())
+    assert m4 && a4
+    let (m5, a5): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"result\",\"value\":{\"optionId\":\"reject-once\"}}".clone())
+    assert m5 && !a5
+    let (m6, a6): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"next\"}".clone())
+    assert m6 && !a6
+    let (m7, a7): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"rejected\",\"error\":{\"message\":\"no\"}}".clone())
+    assert m7 && !a7
+    let (m8, a8): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"weird\"}".clone())
+    assert m8 && !a8
+    let (m9, a9): (bool, bool) = agent.parse_gateway_result("not json".clone())
+    assert !m9 && !a9
+    let (m10, a10): (bool, bool) = agent.parse_gateway_result("".clone())
+    assert !m10 && !a10
+    let (m11, a11): (bool, bool) = agent.parse_gateway_result("{\"kind\":\"result\"}".clone())
+    assert m11 && !a11
+}
+
+test "gateway mailbox ids are sanitized and timestamped unique" {
+    assert agent.sanitize_mailbox_id("a/b/../c d".clone()) == "a_b____c_d"
+    assert agent.gateway_event_id("s-1", 3u64, 42u64) == "perm-s-1-3-42"
+    assert agent.gateway_event_id("s/1", 3u64, 42u64) == "perm-s_1-3-42"
+    assert agent.gateway_req_path("/mb".clone(), "perm-s-1-3-42".clone()) == "/mb/perm-s-1-3-42.req.json"
+    assert agent.gateway_res_path("/mb".clone(), "perm-s-1-3-42".clone()) == "/mb/perm-s-1-3-42.res.json"
+    let pol: agent.ApprovalPolicy = agent.gateway_policy("s-1", "/mb")
+    assert pol.mode == "gateway"
+    assert pol.mailbox_dir == "/mb"
+    let call: wire.ToolCall = wire.ToolCall { id: "c9", name: "bash", arguments: "{\"command\":\"echo hi\",\"description\":\"d\"}" }
+    let body: str = agent.build_gateway_request_file("perm-s-1-3-42".clone(), "s-1".clone(), call.clone())
+    assert body.contains("\"eventId\":\"perm-s-1-3-42\"")
+    assert body.contains("\"tool\":\"bash\"")
+    assert body.contains("\"command\":\"echo hi\"")
+    assert body.contains("allow-once")
+    let parsed_ok: bool = try {
+        let _v: std.json.Value = std.json.decode<std.json.Value>(body.clone())?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert parsed_ok
+}
+
+test "gateway consult times out and denies when no result arrives" {
+    provide { std.sys.Host } {
+        let mdir: str = "/tmp/dsh-blood-gw-consult-test"
+        try {
+            std.sys.Fs.make_dir_all(mdir.clone())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("DSH_BLOOD_PERMISSION_TIMEOUT_S", "1"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let pol: agent.ApprovalPolicy = agent.gateway_policy("s-timeout", mdir.clone())
+            let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo x\",\"description\":\"d\"}" }
+            let (a, p1): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(pol.clone(), call.clone())
+            assert !a.allowed
+            assert a.reason.contains("timed out")
+            assert p1.next_request_id == 2u64
+            // Mailbox cleaned up after the decision.
+            let leftovers: Vec<std.sys.DirEntry> = std.sys.Fs.list(mdir.clone())?
+            assert leftovers.len() == 0u64
+        }
+    }
+}
+
+test "gateway consult without mailbox dir denies by default" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+            let pol: agent.ApprovalPolicy = agent.gateway_policy("s-1", "")
+            let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo x\",\"description\":\"d\"}" }
+            let (a, _p): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(pol.clone(), call.clone())
+            assert !a.allowed
+            assert a.reason.contains("mailbox not configured")
+        }
+    }
+}
+
 test "guard timeout policy table values" {
     assert agent.tool_timeout_ms("bash", 0u64) == 120000u64
     assert agent.tool_timeout_ms("bash", 5000u64) == 5000u64
@@ -3774,6 +4116,16 @@ test "dispatch workflow and ralph: depth, empty steps, read-only denial and dead
         assert o_rdeep.is_error
         assert o_rdeep.text.contains("maximum subagent depth")
         assert p_rdeep.subagent_counter == 0u64
+        // Ralph is top-level only like workflow (finding 7): even
+        // a depth-1 child is refused before any spawn.
+        let rdepth1: agent.ApprovalPolicy = agent.allow_all_policy()
+        rdepth1.subagent_depth = 1u64
+        let (o_r1, p_r1, pb_r1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), ralph_call.clone(), rdepth1.clone(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb_r1)
+        assert o_r1.is_error
+        assert o_r1.text.contains("maximum subagent depth")
+        assert o_r1.text.contains("top level")
+        assert p_r1.subagent_counter == 0u64
         // Ralph against the dead provider: the first child turn fails,
         // the loop stops with iterations=1 and no marker, as an error
         // Outcome (never a crash), counter merged back at 1.

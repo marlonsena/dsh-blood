@@ -6,25 +6,72 @@
 /// derivation are implemented here over std.sys.Net + std.crypto.sha1
 /// + std.enc.base64, all exercised by the pure tests below.
 ///
-/// Concurrency limitation (v1, honest): the accept loop is
+/// Concurrency limitation (v1, unchanged): the accept loop is
 /// single-threaded. HTTP connections are served one at a time and a
 /// WebSocket mux connection is served until it closes, so a parked
 /// mux socket starves unary calls and `session/prompt` (which runs
-/// the agent loop synchronously) blocks the whole gateway. The
-/// follow-up is a nonblocking poll multiplexer or std.tasks forks;
-/// neither fits the current caps without more plumbing work.
+/// the agent loop synchronously) blocks the whole gateway.
 ///
-/// Approval limitation (v1, CTO-accepted): gateway prompts run with
-/// `agent.reject_all_policy`, never `agent.client_policy`, because
-/// the client policy consults stdio, which does not exist here.
-/// Tool calls needing approval are denied with the named reason
-/// until the `$events` waterfall is wired (spike section 3).
+/// Approval wiring (phase 5 tail): prompts now run with
+/// `agent.gateway_policy` (never `agent.client_policy`, which
+/// consults Stdio, and no longer `reject_all`). The consult writes
+/// `<session_root>/.approvals/<event-id>.req.json` and polls for the
+/// matching `.res.json`; the mux loop scans the mailbox each pass
+/// and emits pending requests as `$events` waterfall items
+/// (`approval/request`, spike section 1.3) on the open `$$events`
+/// stream; the unary `$$events/result` RPC routes answers by
+/// eventId into the result mailbox file. Event ids are
+/// `perm-<session>-<n>-<started_ms>` (timestamped so a stale result
+/// from an earlier run can never answer a later same-counter
+/// request). Timeouts reuse `DSH_BLOOD_PERMISSION_TIMEOUT_S`
+/// semantics: expiry, `next`, `rejected` and malformed answers all
+/// deny by default.
+///
+/// BLOCKER (probe-verified 2026-12-26, /tmp/probe1 + /tmp/probe2):
+/// the live GUI round-trip cannot complete yet, because the prompt
+/// run and the mux serving need different threads and Blood will
+/// not spawn them for this run path. `std.sys.Thread.spawn` with a
+/// `.Scheduler`-capped package works in isolation (probe1: child
+/// thread polls a mailbox file while main continues, resumes on the
+/// result), but any entry whose transitive `needs` include
+/// `std.sys.Env` is rejected at check time ("`std.sys.Env` cannot
+/// be captured by a parallel task closure because `std.sys.Env` is
+/// not Shareable") for named entries, closures, and entries that
+/// provide `Env.Snapshot` internally (probe2, three variants).
+/// `std.tasks.PoolTasks` fork has the same shareable-only rule.
+/// Env is confined to one thread by design in this toolchain
+/// (std/sys/host.blood: reading the process environment races a
+/// foreign setenv), and the agent run path reads Env throughout:
+/// transport curl env (`Env.vars()`), tool child-env scrubbing
+/// (bash/pwsh/terminal/lsp), hooks child env, session compression
+/// (`DSH_BLOOD_SESSION_COMPRESSION`), permission timeout. Removing
+/// Env from the run path means pre-resolving every env-derived
+/// value on the main thread and threading plain data through
+/// session/settings/tools/transport: a refactor outside this
+/// phase's write scope. Consequences today, honestly:
+/// - With the mux open (normal GUI state), `session/prompt` HTTP
+///   is not accepted until the mux closes (single-thread loop).
+/// - With the prompt accepted first, the inline run parks in the
+///   consult; the waterfall scan cannot emit (mux loop not
+///   serving) and `$$events/result` cannot be received (its HTTP
+///   connection waits in the backlog) until the permission
+///   timeout denies. A mailbox writer OUTSIDE this process (the
+///   smoke test's seam) can still answer and resume the run.
+/// Unblock path: make the run path Env-free (pre-resolved params)
+/// or Env shareable (snapshot-by-default), then spawn per-connection
+/// and per-prompt threads exactly as probe1 proved; the mailbox,
+/// waterfall scan and result routing above already match that
+/// design with no protocol change. No `.Scheduler` cap is declared
+/// until then (caps follow demonstrated need).
 /// Auth: when DSH_BLOOD_GUI_TOKEN is set, /api/* unary calls need
-/// `Authorization: Bearer <token>` and the mux upgrade needs the
-/// same header (browsers cannot set it on WS, so `?token=` on the
-/// upgrade URL is also accepted). Unset means localhost trust only:
-/// the ready line says so and nothing here is LAN-safe. Compare is
-/// plain string equality in v1 (constant-time compare noted TODO).
+/// `Authorization: Bearer <token>` or the `dsh_blood_token` cookie,
+/// and the mux upgrade needs the same (browsers cannot set it on WS,
+/// so the cookie is the browser path). `GET /?token=<t>` with a
+/// matching token exchanges it for that HttpOnly cookie (302 to
+/// `/`); the token is NEVER embedded in served HTML/boot (review
+/// finding 1). Unset means localhost trust only: the ready line
+/// says so and nothing here is LAN-safe. Compare is plain string
+/// equality in v1 (constant-time compare noted TODO).
 namespace gateway
 
 pub struct gateway.Config {
@@ -56,6 +103,7 @@ pub struct gateway.HttpHead {
     pub query: str = "",
     pub content_length: u64 = 0u64,
     pub authorization: str = "",
+    pub cookie: str = "",
     pub ws_key: str = "",
     pub upgrade_ws: bool = false,
 }
@@ -63,12 +111,69 @@ pub struct gateway.HttpHead {
 pub struct gateway.WsMessage {
     pub opcode: u8 = 0u8,
     pub payload: str = "",
+    pub fin: bool = true,
+}
+
+/// Reassembly state for fragmented WS data messages (finding 6):
+/// a text/binary frame with FIN=0 opens a fragment, continuation
+/// frames append, control frames pass through in between. Payload
+/// cap 1 MiB applies to the reassembled message.
+pub struct gateway.WsReassembler {
+    pub frag_active: bool = false,
+    pub frag_opcode: u8 = 0u8,
+    pub frag_payload: str = "",
 }
 
 priv const gateway.WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-priv const gateway.GATEWAY_APPROVAL_REASON: str = "GUI approvals not wired in gateway v1";
+
+/// Max WS client payload (single frame or reassembled message).
+priv const gateway.WS_MAX_PAYLOAD: u64 = 1048576u64;
+/// Max buffered undecoded bytes on a mux socket.
+priv const gateway.WS_MAX_BUFFER: u64 = 2097152u64;
+/// Heartbeat interval in milliseconds (Clock values are ns; the
+/// gateway's canonical unit is ms via `now_ms`, finding 2).
+priv const gateway.WS_PING_INTERVAL_MS: u64 = 2000u64;
+/// Cookie carrying the GUI token after the `/?token=` exchange.
+priv const gateway.TOKEN_COOKIE: str = "dsh_blood_token";
+
+/// Subdirectory of the session root holding approval mailbox files
+/// (see the header). `scan_sessions` only picks up directories that
+/// contain a session file, so this never shows up as a session.
+priv const gateway.APPROVALS_SUBDIR: str = ".approvals";
+
+/// Approval mailbox directory for one gateway config. Pure.
+pub fn gateway.approvals_dir(cfg: gateway.Config) -> str {
+    std.path.join(cfg.session_root.clone(), gateway.APPROVALS_SUBDIR.clone())
+}
+
+/// One prompt run. Carried by value into `prompt_entry`.
+pub struct gateway.PromptJob {
+    pub cfg: gateway.Config = gateway.Config {},
+    pub session_id: str = "",
+    pub text: str = "",
+    pub cwd: str = "",
+    pub turn_no: u64 = 1u64,
+    pub mailbox_dir: str = "",
+}
 
 // ---------------------------------------------------------------- pure helpers
+
+/// Wall-clock epoch milliseconds (Clock is ns; divide by 1e6).
+/// Single conversion point: session createdAt, rename timestamps
+/// and the WS heartbeat all speak ms (finding 2).
+pub fn gateway.now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1000000i64).to_u64() }
+}
+
+/// Heartbeat predicate in ms units: due when at least the ping
+/// interval elapsed since the last ping. Pure for unit tests.
+pub fn gateway.heartbeat_due(now_ms: u64, last_ping_ms: u64) -> bool {
+    if now_ms < last_ping_ms {
+        return false
+    }
+    now_ms - last_ping_ms >= gateway.WS_PING_INTERVAL_MS
+}
 
 /// RFC 6455 accept key: base64(SHA1(client_key || GUID)).
 pub fn gateway.ws_accept_key(client_key: str) -> str {
@@ -86,8 +191,13 @@ pub fn gateway.ws_accept_key(client_key: str) -> str {
 /// Encode one WS frame. Server frames pass mask=None; tests use a
 /// mask key to build client-shaped frames.
 pub fn gateway.ws_encode_frame(opcode: u8, payload: [u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+    gateway.ws_encode_frame_fin(true, opcode, payload, mask)
+}
+
+/// Encode one WS frame with explicit FIN (fragmentation tests).
+pub fn gateway.ws_encode_frame_fin(fin: bool, opcode: u8, payload: [u8], mask: Option<[u8; 4]>) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte(0x80u8 | opcode)
+    out.push_byte((if fin { 0x80u8 } else { 0u8 }) | opcode)
     let mbit: u8 = match mask {
         .Some(_) => 0x80u8,
         .None => 0u8,
@@ -136,9 +246,13 @@ pub fn gateway.ws_encode_text(text: str) -> Vec<u8> {
 }
 
 /// Decode every complete frame in `buf`. Returns (messages,
-/// consumed_bytes, malformed). Payloads are unmasked; incomplete
+/// consumed_bytes, close_code): close_code 0 means OK, 1002 marks a
+/// protocol error (unmasked client frame, fragmented/oversized
+/// control frame), 1009 a payload over WS_MAX_PAYLOAD (finding 6).
+/// Client masking is enforced here (this decode path only ever
+/// reads client->server frames). Payloads are unmasked; incomplete
 /// trailing bytes stay unconsumed for the caller to keep.
-pub fn gateway.ws_decode_all(buf: [u8]) -> (Vec<gateway.WsMessage>, u64, bool) {
+pub fn gateway.ws_decode_all(buf: [u8]) -> (Vec<gateway.WsMessage>, u64, u64) {
     let msgs: Vec<gateway.WsMessage> = Vec.new()
     let off: u64 = 0u64
     while true {
@@ -146,8 +260,12 @@ pub fn gateway.ws_decode_all(buf: [u8]) -> (Vec<gateway.WsMessage>, u64, bool) {
         if rem < 2u64 {
             break
         }
+        let fin: bool = (buf[off] & 0x80u8) != 0u8
         let opcode: u8 = buf[off] & 0x0fu8
         let masked: bool = (buf[off + 1u64] & 0x80u8) != 0u8
+        if !masked {
+            return (msgs.clone(), off, 1002u64)
+        }
         let plen: u64 = (buf[off + 1u64] & 0x7fu8).to_u64()
         let hdr: u64 = 2u64
         if plen == 126u64 {
@@ -168,6 +286,12 @@ pub fn gateway.ws_decode_all(buf: [u8]) -> (Vec<gateway.WsMessage>, u64, bool) {
             }
             hdr = 10u64
         }
+        if plen > gateway.WS_MAX_PAYLOAD {
+            return (msgs.clone(), off, 1009u64)
+        }
+        if opcode >= 0x8u8 && (!fin || plen > 125u64) {
+            return (msgs.clone(), off, 1002u64)
+        }
         let mask_at: u64 = off + hdr
         let data_at: u64 = mask_at + (if masked { 4u64 } else { 0u64 })
         if buf.len < data_at + plen {
@@ -183,10 +307,58 @@ pub fn gateway.ws_decode_all(buf: [u8]) -> (Vec<gateway.WsMessage>, u64, bool) {
             bytes.push_byte(b)
             m = m + 1u64
         }
-        msgs.push(gateway.WsMessage { opcode, payload: bytes.into_str_lossy() })
+        msgs.push(gateway.WsMessage { opcode, payload: bytes.into_str_lossy(), fin })
         off = data_at + plen
     }
-    (msgs, off, false)
+    (msgs, off, 0u64)
+}
+
+/// Feed one decoded frame through fragment reassembly. Returns
+/// (state, deliverable messages, close_code): data frames with
+/// FIN=0 open a fragment, continuations append (preserving order),
+/// the FIN continuation delivers one message with the original
+/// opcode; control frames (ping/pong/close) pass through untouched
+/// even mid-fragment. close_code 1002 on continuation-without-start
+/// or a new data frame mid-fragment, 1009 past the payload cap.
+pub fn gateway.ws_feed(state: gateway.WsReassembler, msg: gateway.WsMessage) -> (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) {
+    let out: Vec<gateway.WsMessage> = Vec.new()
+    if msg.opcode >= 0x8u8 {
+        out.push(msg.clone())
+        return (state.clone(), out.clone(), 0u64)
+    }
+    if msg.opcode == 0x1u8 || msg.opcode == 0x2u8 {
+        if state.frag_active {
+            return (state.clone(), out.clone(), 1002u64)
+        }
+        if msg.fin {
+            out.push(msg.clone())
+            return (state.clone(), out.clone(), 0u64)
+        }
+        if msg.payload.len > gateway.WS_MAX_PAYLOAD {
+            return (state.clone(), out.clone(), 1009u64)
+        }
+        let next: gateway.WsReassembler = gateway.WsReassembler { frag_active: true, frag_opcode: msg.opcode, frag_payload: msg.payload.clone() }
+        return (next.clone(), out.clone(), 0u64)
+    }
+    if msg.opcode == 0x0u8 {
+        if !state.frag_active {
+            return (state.clone(), out.clone(), 1002u64)
+        }
+        let combined: str = state.frag_payload.clone()
+        combined.push(msg.payload.clone())
+        if combined.len > gateway.WS_MAX_PAYLOAD {
+            let cleared: gateway.WsReassembler = gateway.WsReassembler {}
+            return (cleared.clone(), out.clone(), 1009u64)
+        }
+        if msg.fin {
+            out.push(gateway.WsMessage { opcode: state.frag_opcode, payload: combined.clone(), fin: true })
+            let cleared: gateway.WsReassembler = gateway.WsReassembler {}
+            return (cleared.clone(), out.clone(), 0u64)
+        }
+        let next: gateway.WsReassembler = gateway.WsReassembler { frag_active: true, frag_opcode: state.frag_opcode, frag_payload: combined.clone() }
+        return (next.clone(), out.clone(), 0u64)
+    }
+    (state.clone(), out.clone(), 1002u64)
 }
 
 /// Byte length (including the blank line) of the HTTP head in `buf`,
@@ -281,6 +453,7 @@ pub fn gateway.parse_http_head(head: str) -> gateway.HttpHead {
         out.content_length = parsed
     }
     out.authorization = gateway.header_of(head.clone(), "authorization")
+    out.cookie = gateway.header_of(head.clone(), "cookie")
     out.ws_key = gateway.header_of(head.clone(), "sec-websocket-key")
     let up: str = gateway.lower_str(gateway.header_of(head.clone(), "upgrade"))
     out.upgrade_ws = up.contains("websocket")
@@ -312,8 +485,8 @@ pub fn gateway.content_type(path: str) -> str {
 }
 
 /// Resolve `url_path` under `gui_dir`, or "" when it escapes (any
-/// `..` segment or drive-shaped prefix). Pure confinement for v1:
-/// no symlink resolution, documented.
+/// `..` segment or drive-shaped prefix). Pure lexical confinement;
+/// symlink escapes are caught by `resolve_confined` at serve time.
 pub fn gateway.confine(gui_dir: str, url_path: str) -> str {
     let p: str = url_path.clone()
     if p.contains("..") {
@@ -332,13 +505,39 @@ pub fn gateway.confine(gui_dir: str, url_path: str) -> str {
     std.path.join(gui_dir.clone(), rel)
 }
 
+/// Canonical confinement (finding 5): resolve both `gui_dir` and
+/// the candidate with `Fs.resolve` (folds `.`/`..`, expands
+/// symlinks) and require the target to be the root or inside it.
+/// A symlink inside gui_dir pointing outside resolves outside and
+/// is rejected (""). Returns the canonical target for I/O.
+pub fn gateway.resolve_confined(gui_dir: str, candidate: str) -> str needs { std.sys.Fs } {
+    let root_canon: str = match try std.sys.Fs.resolve(gui_dir.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return "",
+    }
+    let target: str = match try std.sys.Fs.resolve(candidate.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return "",
+    }
+    let prefix: str = if root_canon == "/" { "/".clone() } else { let p: str = root_canon.clone()
+        p.push("/")
+        p }
+    if target == root_canon || target.starts_with(prefix.clone()) {
+        target.clone()
+    } else {
+        ""
+    }
+}
+
 /// Boot injection: merge gateway keys into `window.__DSH_BOOT__`
 /// with a script placed right before `</head>` (appended at the end
 /// when the document has no head close). A pre-rendered sidecar
 /// manifest already present in the page wins on key conflicts,
-/// because the merge is `Object.assign(gateway, existing)`.
+/// because the merge is `Object.assign(gateway, existing)`; any
+/// `token` key is deleted afterwards so the boot object can never
+/// carry a secret into served HTML (finding 1).
 pub fn gateway.boot_inject(html: str, boot_json: str) -> str {
-    let script: str = "<script>window.__DSH_BOOT__=Object.assign(${boot_json},window.__DSH_BOOT__||{});window.__DSH_BOOT_READY__=window.__DSH_BOOT_READY__||{promise:Promise.resolve()};</script>"
+    let script: str = "<script>window.__DSH_BOOT__=Object.assign(${boot_json},window.__DSH_BOOT__||{});delete window.__DSH_BOOT__.token;window.__DSH_BOOT_READY__=window.__DSH_BOOT_READY__||{promise:Promise.resolve()};</script>"
     let idx: u64 = 0u64
     let at: u64 = u64.MAX
     let i: u64 = 0u64
@@ -362,12 +561,13 @@ pub fn gateway.boot_inject(html: str, boot_json: str) -> str {
     }
 }
 
-pub fn gateway.boot_json(token: str, port: u64) -> str {
+/// Boot payload: NEVER includes the GUI token (finding 1). The
+/// browser authenticates with the HttpOnly cookie set by the
+/// `/?token=` exchange; there is no token field to leak.
+pub fn gateway.boot_json(port: u64) -> str {
     let s: str = "{\"workspaceId\":\"default\",\"apiBase\":\"http://127.0.0.1:"
     s.push_u64(port)
-    s.push("\",\"token\":")
-    s.push(gateway.json_string(token))
-    s.push("}")
+    s.push("\"}")
     s
 }
 
@@ -413,6 +613,41 @@ pub fn gateway.query_token(query: str) -> str {
         }
     }
     ""
+}
+
+/// True when the query carries a `token=` parameter (even empty).
+pub fn gateway.query_has_token(query: str) -> bool {
+    for part in query.split("&") {
+        if part.starts_with("token=") || part == "token" {
+            return true
+        }
+    }
+    false
+}
+
+/// Value of the `dsh_blood_token` cookie in a Cookie header, or "".
+pub fn gateway.cookie_token(cookie: str) -> str {
+    let name: str = "${gateway.TOKEN_COOKIE}=".clone()
+    for part in cookie.split(";") {
+        let p: str = part.trim().clone()
+        if p.starts_with(name.clone()) {
+            return p[name.len()..p.len].clone()
+        }
+    }
+    ""
+}
+
+/// Full request auth (finding 1): empty expected token means
+/// localhost trust (v1); otherwise Bearer header OR cookie, each
+/// compared as a full string against the configured token.
+pub fn gateway.request_authed(expected: str, authorization: str, cookie: str) -> bool {
+    if expected.len() == 0u64 {
+        return true
+    }
+    if gateway.token_ok(expected.clone(), authorization.clone()) {
+        return true
+    }
+    gateway.cookie_token(cookie.clone()) == expected
 }
 
 // ---------------------------------------------------------------- json access
@@ -661,6 +896,22 @@ priv fn gateway.err_reply(rpc_id: str, code: str, message: str) -> gateway.Reply
     gateway.Reply { status: 200u16, body: gateway.err_envelope(rpc_id.clone(), code.clone(), message.clone()) }
 }
 
+/// Prompt-run entry: executes one turn under the gateway approval
+/// policy. Called inline on the connection thread in the fallback
+/// concurrency model (see header); a run failure is reported on
+/// stderr (and the session log) and the caller still answers the
+/// unary with the accepted shape, matching v1's surface.
+pub fn gateway.prompt_entry(move job: gateway.PromptJob) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let pol: agent.ApprovalPolicy = agent.gateway_policy(job.session_id.clone(), job.mailbox_dir.clone())
+    let (r, _pol): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending(
+        job.cfg.api_key.clone(), job.cfg.base_url.clone(), job.cfg.model.clone(), job.cwd.clone(), job.cfg.session_root.clone(), job.session_id.clone(), job.text.clone(), pol, job.turn_no,
+    )
+    match r {
+        .Ok(_) => (),
+        .Err(e) => std.sys.Stdio.eprintln("gateway prompt run failed for session ${job.session_id}: ${agent.render_run_error(e.clone())}\n"),
+    }
+}
+
 /// Minimal-subset unary dispatch (spike section 3). Unknown methods
 /// fold to the gateway/internal error envelope so the client face
 /// degrades that lane instead of breaking boot.
@@ -709,9 +960,9 @@ pub fn gateway.dispatch_rpc(
                 session_id = "s-gw-".clone()
                 session_id.push_u64(std.sys.Process.pid().to_u64())
                 session_id.push("-")
-                session_id.push_u64(std.sys.Clock.now())
+                session_id.push_u64(gateway.now_ms())
             }
-            let created: u64 = std.sys.Clock.now()
+            let created: u64 = gateway.now_ms()
             let opened: bool = true
             try {
                 let w: session.Writer = session.open(cfg.session_root.clone(), cwd.clone(), session_id.clone(), created)?
@@ -770,25 +1021,36 @@ pub fn gateway.dispatch_rpc(
                     turn_no = turn_no + 1u64
                 }
             }
-            // v1 approval limitation: NEVER client_policy here (it
-            // consults stdio). Reject-all with the named reason.
-            let pol: agent.ApprovalPolicy = agent.reject_all_policy(gateway.GATEWAY_APPROVAL_REASON.clone())
+            // Fallback concurrency (see header probe verdict): the
+            // run executes inline on this connection thread under
+            // the gateway approval policy. The reply is sent after
+            // the turn completes, exactly like v1; admission-only
+            // semantics return with worker threads.
             let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
-            let (r, _pol): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending(
-                cfg.api_key.clone(), cfg.base_url.clone(), cfg.model.clone(), cwd, cfg.session_root.clone(), sid.clone(), text.clone(), pol, turn_no,
-            )
-            match r {
-                .Ok(_) => gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}"),
-                .Err(e) => gateway.err_reply(rpc_id.clone(), "gateway/internal", agent.render_run_error(e.clone())),
+            let mailbox_dir: str = gateway.approvals_dir(cfg.clone())
+            try {
+                std.sys.Fs.make_dir_all(mailbox_dir.clone())?
+            } catch {
+                std.sys.IoError { .. } => (),
             }
+            let job: gateway.PromptJob = gateway.PromptJob {
+                cfg: cfg.clone(),
+                session_id: sid.clone(),
+                text: text.clone(),
+                cwd: cwd.clone(),
+                turn_no,
+                mailbox_dir: mailbox_dir.clone(),
+            }
+            gateway.prompt_entry(move job)
+            gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}")
         },
         "session/cancel" => {
-            // v1: prompts run synchronously on this loop; there is no
-            // background run to cancel. Admit-and-document stub.
+            // v1: no cancel wiring into a running prompt thread yet
+            // (a future mailbox cancel file can carry it). Stub.
             gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}")
         },
         "session/updateQueue" => {
-            // v1: no pending queue exists (prompts are synchronous).
+            // v1: no pending queue beyond each prompt's own thread.
             gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}")
         },
         "session/rename" => {
@@ -803,10 +1065,11 @@ pub fn gateway.dispatch_rpc(
             data.push(gateway.json_string(title.clone()))
             data.push("}")
             let ok: bool = true
+            let ts_ms: u64 = gateway.now_ms()
             try {
-                let w: session.Writer = session.open_append(cfg.session_root.clone(), cwd.clone(), sid.clone(), std.sys.Clock.now())?
+                let w: session.Writer = session.open_append(cfg.session_root.clone(), cwd.clone(), sid.clone(), ts_ms)?
                 defer w.close_quiet()
-                w.append("session/rename", std.sys.Clock.now(), data.clone(), true, Vec.new())?
+                w.append("session/rename", ts_ms, data.clone(), true, Vec.new())?
             } catch {
                 std.sys.IoError { .. } => ok = false,
                 std.Malformed { .. } => ok = false,
@@ -846,7 +1109,35 @@ pub fn gateway.dispatch_rpc(
         },
         "commands/execute" => gateway.err_reply(rpc_id.clone(), "gateway/internal", "commands/execute not implemented in gateway v1"),
         "commands/list" => gateway.err_reply(rpc_id.clone(), "gateway/internal", "commands/list not implemented in gateway v1"),
-        "$$events/result" => gateway.ok_reply(rpc_id.clone(), "{}"),
+        "$$events/result" => {
+            // Waterfall answer (spike section 1.3): args carry
+            // {clientId, eventId, outcome}. Route by eventId into
+            // the result mailbox file that wakes the parked consult
+            // on the prompt thread. The outcome object (or the whole
+            // args when no outcome field is present) is stored
+            // verbatim; `agent.parse_gateway_result` interprets it.
+            let event_id: str = gateway.vstr(args.clone(), "eventId")
+            if event_id.len() == 0u64 {
+                return gateway.err_reply(rpc_id.clone(), "gateway/bad-request", "$$events/result needs an eventId")
+            }
+            let outcome: std.json.Value = match gateway.vget(args.clone(), "outcome") {
+                .Some(o) => o,
+                .None => args.clone(),
+            }
+            let mailbox_dir: str = gateway.approvals_dir(cfg.clone())
+            let written: bool = true
+            try {
+                std.sys.Fs.make_dir_all(mailbox_dir.clone())?
+                std.sys.write_text(agent.gateway_res_path(mailbox_dir.clone(), event_id.clone()), std.json.Value.encode(outcome.clone()))?
+            } catch {
+                std.sys.IoError { .. } => written = false,
+            }
+            if !written {
+                gateway.err_reply(rpc_id.clone(), "gateway/internal", "$$events/result could not write the approval mailbox")
+            } else {
+                gateway.ok_reply(rpc_id.clone(), "{}")
+            }
+        },
         _ => gateway.err_reply(rpc_id.clone(), "gateway/internal", "unknown method: ${method}"),
     }
 }
@@ -856,6 +1147,7 @@ pub fn gateway.dispatch_rpc(
 priv fn gateway.http_response(status: u16, ctype: str, body: Vec<u8>) -> Vec<u8> {
     let reason: str = match status {
         200u16 => "OK",
+        302u16 => "Found",
         101u16 => "Switching Protocols",
         400u16 => "Bad Request",
         401u16 => "Unauthorized",
@@ -871,6 +1163,15 @@ priv fn gateway.http_response(status: u16, ctype: str, body: Vec<u8>) -> Vec<u8>
         out.push_byte(body.get_cloned(i) ?? 0u8)
     }
     out
+}
+
+/// 302 to `/` setting the token cookie (finding 1 exchange). The
+/// cookie value is the raw token with no signing (v1 localhost
+/// trust): the cookie is the credential, HttpOnly keeps it out of
+/// JS, and a forged cookie only authenticates its presenter.
+priv fn gateway.http_redirect_token(token: str) -> Vec<u8> {
+    let head: str = "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: ${gateway.TOKEN_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Strict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    std.bytes.of_str(head.clone())
 }
 
 priv fn gateway.send_bytes(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
@@ -898,10 +1199,25 @@ priv fn gateway.route_http(
     body_text: str,
 ) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let path: str = head.path.clone()
-    if path.starts_with("/api/") {
-        if !gateway.token_ok(cfg.token.clone(), head.authorization.clone()) {
+    // Token exchange + gate (finding 1): with a token configured,
+    // `GET /?token=<t>` is the only unauthenticated entry. A match
+    // sets the HttpOnly cookie and redirects to `/`; a wrong token
+    // is a plain 401 (no redirect, no cookie). Everything else
+    // (`/`, static, /api/*) needs Bearer or the cookie. The token
+    // itself is never written into any response body.
+    if cfg.token.len() > 0u64 && head.method == "GET" && path == "/" && gateway.query_has_token(head.query.clone()) {
+        if gateway.query_token(head.query.clone()) == cfg.token {
+            return gateway.http_redirect_token(cfg.token.clone())
+        }
+        return gateway.http_response(401u16, "text/html; charset=utf-8", std.bytes.of_str("<html><body>unauthorized</body></html>".clone()))
+    }
+    if !gateway.request_authed(cfg.token.clone(), head.authorization.clone(), head.cookie.clone()) {
+        if path.starts_with("/api/") {
             return gateway.http_response(401u16, "application/json", std.bytes.of_str(gateway.err_envelope("", "gateway/unauthorized", "missing or bad bearer token")))
         }
+        return gateway.http_response(401u16, "text/html; charset=utf-8", std.bytes.of_str("<html><body><p>unauthorized</p><p>Open /?token=&lt;token&gt; once to sign in.</p></body></html>".clone()))
+    }
+    if path.starts_with("/api/") {
         if head.method == "POST" {
             let endpoint: str = path[5u64..path.len].clone()
             let rpc_id: str = ""
@@ -939,7 +1255,11 @@ priv fn gateway.route_http(
         return gateway.http_response(405u16, "text/plain", std.bytes.of_str("method not allowed\n".clone()))
     }
     if path == "/" {
-        let index_path: str = gateway.confine(cfg.gui_dir.clone(), "/index.html".clone())
+        let index_lex: str = gateway.confine(cfg.gui_dir.clone(), "/index.html".clone())
+        let index_path: str = gateway.resolve_confined(cfg.gui_dir.clone(), index_lex.clone())
+        if index_path.len() == 0u64 {
+            return gateway.http_response(404u16, "text/plain", std.bytes.of_str("not found\n".clone()))
+        }
         let html: str = ""
         try {
             html = std.sys.Fs.read_text(index_path.clone())?
@@ -947,10 +1267,14 @@ priv fn gateway.route_http(
             std.sys.IoError { .. } => return gateway.http_response(404u16, "text/plain", std.bytes.of_str("gui index.html not found under ${cfg.gui_dir}\n".clone())),
             std.Malformed { .. } => return gateway.http_response(404u16, "text/plain", std.bytes.of_str("gui index.html not found under ${cfg.gui_dir}\n".clone())),
         }
-        let injected: str = gateway.boot_inject(html.clone(), gateway.boot_json(cfg.token.clone(), cfg.port))
+        let injected: str = gateway.boot_inject(html.clone(), gateway.boot_json(cfg.port))
         return gateway.http_response(200u16, "text/html; charset=utf-8", std.bytes.of_str(injected))
     }
-    let file_path: str = gateway.confine(cfg.gui_dir.clone(), path.clone())
+    let file_lex: str = gateway.confine(cfg.gui_dir.clone(), path.clone())
+    if file_lex.len() == 0u64 {
+        return gateway.http_response(404u16, "text/plain", std.bytes.of_str("not found\n".clone()))
+    }
+    let file_path: str = gateway.resolve_confined(cfg.gui_dir.clone(), file_lex.clone())
     if file_path.len() == 0u64 {
         return gateway.http_response(404u16, "text/plain", std.bytes.of_str("not found\n".clone()))
     }
@@ -1163,6 +1487,95 @@ priv fn gateway.tail_streams(cfg: gateway.Config, fd: std.os.Fd, streams: Vec<ga
     (out, true)
 }
 
+/// Emit pending approval mailbox requests as `$events` waterfall
+/// items on the open `$$events` stream (spike section 1.3). Scans
+/// `<session_root>/.approvals/*.req.json`; `sent` (owned by the mux
+/// loop) holds event ids already emitted on this socket so each
+/// request is sent once per connection. Requests whose result file
+/// already exists are skipped (the consult is done or finishing).
+/// Returns the updated sent list and false when a send failed (the
+/// socket must close). With no `$$events` stream open this is a
+/// no-op and nothing is marked sent.
+priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, fd: std.os.Fd, streams: Vec<gateway.WsStream>, mut sent: Vec<str>) -> (Vec<str>, bool) needs { std.sys.Net, std.sys.Fs } {
+    let events_stream: str = ""
+    for st in streams.clone() {
+        if st.endpoint == "$$events" {
+            events_stream = st.stream_id.clone()
+        }
+    }
+    if events_stream.len() == 0u64 {
+        return (sent.clone(), true)
+    }
+    let mdir: str = gateway.approvals_dir(cfg.clone())
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(mdir.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return (sent.clone(), true),
+    }
+    for entry in entries.clone() {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".req.json") {
+            continue
+        }
+        let event_id: str = name[0u64..name.len - 9u64].clone()
+        let already: bool = false
+        for id in sent.clone() {
+            if id == event_id {
+                already = true
+            }
+        }
+        if already {
+            continue
+        }
+        let res_exists: bool = match try std.sys.Fs.exists(agent.gateway_res_path(mdir.clone(), event_id.clone())) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if res_exists {
+            continue
+        }
+        let body: str = ""
+        try {
+            body = std.sys.Fs.read_text(std.path.join(mdir.clone(), name.clone()))?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let ev: str = event_id.clone()
+        let agent_id: str = ""
+        match try std.json.Value.parse(body.clone()) {
+            .Ok(v) => {
+                let from_body: str = gateway.vstr(v.clone(), "eventId")
+                if from_body.len() > 0u64 {
+                    ev = from_body
+                }
+                agent_id = gateway.vstr(v.clone(), "sessionId")
+            },
+            .Err(_) => (),
+        }
+        let value: str = "{\"type\":\"waterfall\",\"event\":\"approval/request\",\"eventId\":"
+        value.push(gateway.json_string(ev.clone()))
+        value.push(",\"agentId\":")
+        value.push(gateway.json_string(agent_id.clone()))
+        value.push(",\"request\":")
+        value.push(body.clone())
+        value.push("}")
+        if !gateway.ws_send_item(fd, events_stream.clone(), value.clone()) {
+            return (sent.clone(), false)
+        }
+        sent.push(ev.clone())
+    }
+    (sent.clone(), true)
+}
+
+/// Send a WS close frame carrying `code` (1000 normal, 1002
+/// protocol error, 1009 too big).
+priv fn gateway.ws_send_close(fd: std.os.Fd, code: u64) -> () needs { std.sys.Net } {
+    let payload: Vec<u8> = Vec.new()
+    payload.push_byte(((code >> 8u64) & 0xffu64).to_u8())
+    payload.push_byte((code & 0xffu64).to_u8())
+    let _sent: bool = gateway.send_bytes(fd, gateway.ws_encode_frame(0x8u8, payload.view_of(), .None))
+}
+
 /// Serve one upgraded mux socket: heartbeat ping every 2 s (close
 /// after 2 missed pongs), mux open/cancel, follow tailing by
 /// re-reading the session file and forwarding new seqs.
@@ -1174,7 +1587,9 @@ priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: 
     }
     let buf: std.bytes.Bytes = initial
     let streams: Vec<gateway.WsStream> = Vec.new()
-    let last_ping: u64 = std.sys.Clock.now()
+    let sent_waterfalls: Vec<str> = Vec.new()
+    let reassembler: gateway.WsReassembler = gateway.WsReassembler {}
+    let last_ping: u64 = gateway.now_ms()
     let outstanding: bool = false
     let missed: u64 = 0u64
     while true {
@@ -1184,9 +1599,13 @@ priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: 
             .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
             .Err(_) => return,
         }
+        if buf.len() > gateway.WS_MAX_BUFFER {
+            gateway.ws_send_close(fd, 1009u64)
+            return
+        }
         // Drain complete frames out of buf.
         let view: [u8] = buf.view_of()
-        let (msgs, consumed, _bad): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(view)
+        let (msgs, consumed, decode_code): (Vec<gateway.WsMessage>, u64, u64) = gateway.ws_decode_all(view.clone())
         if consumed > 0u64 {
             let rest: std.bytes.Bytes = std.bytes.Bytes.new()
             let j: u64 = consumed
@@ -1195,37 +1614,42 @@ priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: 
                 j = j + 1u64
             }
             buf = rest
+        }
+        if decode_code != 0u64 {
+            gateway.ws_send_close(fd, decode_code)
+            return
+        }
+        if consumed > 0u64 {
             for msg in msgs {
-                match msg.opcode {
-                    0x1u8 => {
-                        let (next_streams, keep): (Vec<gateway.WsStream>, bool) = gateway.handle_mux_text(cfg.clone(), fd, msg.payload.clone(), mut streams.clone())
+                let (next_state, ready, feed_code): (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) = gateway.ws_feed(reassembler.clone(), msg.clone())
+                reassembler = next_state
+                if feed_code != 0u64 {
+                    gateway.ws_send_close(fd, feed_code)
+                    return
+                }
+                for done in ready {
+                    if done.opcode == 0x1u8 || done.opcode == 0x2u8 {
+                        let (next_streams, keep): (Vec<gateway.WsStream>, bool) = gateway.handle_mux_text(cfg.clone(), fd, done.payload.clone(), mut streams.clone())
                         streams = next_streams
                         if !keep {
                             return
                         }
-                    },
-                    0x8u8 => {
-                        let payload: Vec<u8> = Vec.new()
-                        payload.push_byte(0x03u8)
-                        payload.push_byte(0xe8u8)
-                        gateway.send_bytes(fd, gateway.ws_encode_frame(0x8u8, payload.view_of(), .None))
+                    } else if done.opcode == 0x8u8 {
+                        gateway.ws_send_close(fd, 1000u64)
                         return
-                    },
-                    0x9u8 => {
-                        if !gateway.send_bytes(fd, gateway.ws_encode_frame(0xau8, std.bytes.of_str(msg.payload.clone()).view_of(), .None)) {
+                    } else if done.opcode == 0x9u8 {
+                        if !gateway.send_bytes(fd, gateway.ws_encode_frame(0xau8, std.bytes.of_str(done.payload.clone()).view_of(), .None)) {
                             return
                         }
-                    },
-                    0xau8 => {
+                    } else if done.opcode == 0xau8 {
                         outstanding = false
                         missed = 0u64
-                    },
-                    _ => (),
+                    }
                 }
             }
         }
-        let now: u64 = std.sys.Clock.now()
-        if now >= last_ping + 2000u64 {
+        let now: u64 = gateway.now_ms()
+        if gateway.heartbeat_due(now, last_ping) {
             if outstanding {
                 missed = missed + 1u64
                 if missed >= 2u64 {
@@ -1242,6 +1666,11 @@ priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: 
         let (tailed, tail_ok): (Vec<gateway.WsStream>, bool) = gateway.tail_streams(cfg.clone(), fd, streams.clone())
         streams = tailed
         if !tail_ok {
+            return
+        }
+        let (sent2, emit_ok): (Vec<str>, bool) = gateway.emit_pending_waterfalls(cfg.clone(), fd, streams.clone(), mut sent_waterfalls.clone())
+        sent_waterfalls = sent2
+        if !emit_ok {
             return
         }
         std.time.sleep(std.time.millis(20i64))
@@ -1279,8 +1708,9 @@ priv fn gateway.handle_conn(cfg: gateway.Config, move fd: std.os.Fd) -> () needs
         .Err(_) => (),
     }
     if head.path == "/api/remote.mux" && head.upgrade_ws {
-        let qtok: str = gateway.query_token(head.query.clone())
-        let authed: bool = gateway.token_ok(cfg.token.clone(), head.authorization.clone()) || (cfg.token.len() > 0u64 && qtok == cfg.token)
+        // Same accept logic as HTTP (finding 1): Bearer header or
+        // the dsh_blood_token cookie; `?token=` no longer upgrades.
+        let authed: bool = gateway.request_authed(cfg.token.clone(), head.authorization.clone(), head.cookie.clone())
         if !authed {
             gateway.send_bytes(fd, gateway.http_response(401u16, "text/plain", std.bytes.of_str("unauthorized\n".clone())))
             std.sys.Net.close_quiet(move fd)
@@ -1334,6 +1764,8 @@ priv fn gateway.buf_str_range(buf: std.bytes.Bytes, from: u64, to: u64) -> str {
 
 /// Blocking serve loop (see header limitation). Prints one ready
 /// line with the URL and no secrets, then blocks serving forever.
+/// Creates the approval mailbox subdir up front so consults and
+/// result routing never race its creation.
 pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let addr: std.sys.SocketAddr = match try std.sys.SocketAddr.parse_ip(cfg.host.clone(), cfg.port.to_u16()) {
         .Ok(a) => a,
@@ -1350,6 +1782,11 @@ pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs,
         },
     }
     defer std.sys.Net.close_quiet(move listener)
+    try {
+        std.sys.Fs.make_dir_all(gateway.approvals_dir(cfg.clone()))?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
     let ready: str = "dsh-blood gateway listening on http://${cfg.host}:"
     ready.push_u64(cfg.port)
     ready.push("/ (gui: ${cfg.gui_dir}, auth: ")
@@ -1375,19 +1812,65 @@ test "ws accept key matches RFC6455 example" {
     assert gateway.ws_accept_key("short") == ""
 }
 
-test "ws frame encode/decode round-trip masked and unmasked" {
+test "ws frame encode/decode round-trip masked; unmasked client frame is 1002" {
     let plain: Vec<u8> = gateway.ws_encode_text("hello".clone())
-    let (msgs, consumed, _bad): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(plain.view_of())
-    assert consumed == plain.len()
-    assert msgs.len() == 1u64
-    assert (msgs.get(0) ?? gateway.WsMessage {}).opcode == 0x1u8
-    assert (msgs.get(0) ?? gateway.WsMessage {}).payload == "hello"
+    let (msgs0, consumed0, code0): (Vec<gateway.WsMessage>, u64, u64) = gateway.ws_decode_all(plain.view_of())
+    assert code0 == 1002u64
+    assert msgs0.len() == 0u64
+    assert consumed0 == 0u64
     let masked: Vec<u8> = gateway.ws_encode_frame(0x1u8, std.bytes.of_str("masked!".clone()), .Some([1u8, 2u8, 3u8, 4u8]))
-    let (msgs2, _c2, _b2): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(masked.view_of())
+    let (msgs2, consumed2, code2): (Vec<gateway.WsMessage>, u64, u64) = gateway.ws_decode_all(masked.view_of())
+    assert code2 == 0u64
+    assert consumed2 == masked.len()
     assert msgs2.len() == 1u64
     assert (msgs2.get(0) ?? gateway.WsMessage {}).payload == "masked!"
-    let (_, consumed3, _): (Vec<gateway.WsMessage>, u64, bool) = gateway.ws_decode_all(plain.view_of()[0u64..3u64])
+    assert (msgs2.get(0) ?? gateway.WsMessage {}).fin == true
+    let (_, consumed3, _): (Vec<gateway.WsMessage>, u64, u64) = gateway.ws_decode_all(masked.view_of()[0u64..3u64])
     assert consumed3 == 0u64
+}
+
+test "ws decode rejects oversized payload header with 1009" {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr.push_byte(0x81u8)
+    hdr.push_byte(0xffu8)
+    hdr.push_byte(0u8)
+    hdr.push_byte(0u8)
+    hdr.push_byte(0u8)
+    hdr.push_byte(0u8)
+    hdr.push_byte(0u8)
+    hdr.push_byte(0x20u8)
+    hdr.push_byte(0u8)
+    hdr.push_byte(0u8)
+    let (msgs, _consumed, code): (Vec<gateway.WsMessage>, u64, u64) = gateway.ws_decode_all(hdr.view_of())
+    assert code == 1009u64
+    assert msgs.len() == 0u64
+}
+
+test "ws fragmentation reassembles in order; ping passes through mid-message" {
+    let st0: gateway.WsReassembler = gateway.WsReassembler {}
+    let (st1, ready1, code1): (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) = gateway.ws_feed(st0.clone(), gateway.WsMessage { opcode: 0x1u8, payload: "hel".clone(), fin: false })
+    assert code1 == 0u64
+    assert ready1.len() == 0u64
+    let (st2, ready2, code2): (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) = gateway.ws_feed(st1.clone(), gateway.WsMessage { opcode: 0x9u8, payload: "hi".clone(), fin: true })
+    assert code2 == 0u64
+    assert ready2.len() == 1u64
+    assert (ready2.get(0) ?? gateway.WsMessage {}).opcode == 0x9u8
+    let (_st3, ready3, code3): (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) = gateway.ws_feed(st2.clone(), gateway.WsMessage { opcode: 0x0u8, payload: "lo".clone(), fin: true })
+    assert code3 == 0u64
+    assert ready3.len() == 1u64
+    assert (ready3.get(0) ?? gateway.WsMessage {}).opcode == 0x1u8
+    assert (ready3.get(0) ?? gateway.WsMessage {}).payload == "hello"
+    let (_st4, _ready4, code4): (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) = gateway.ws_feed(st0.clone(), gateway.WsMessage { opcode: 0x0u8, payload: "x".clone(), fin: true })
+    assert code4 == 1002u64
+}
+
+test "heartbeat predicate uses ms units (2s interval, no 60ms close)" {
+    assert !gateway.heartbeat_due(1000u64, 1000u64)
+    assert !gateway.heartbeat_due(1060u64, 1000u64)
+    assert !gateway.heartbeat_due(2999u64, 1000u64)
+    assert gateway.heartbeat_due(3000u64, 1000u64)
+    assert gateway.heartbeat_due(4500u64, 1000u64)
+    assert !gateway.heartbeat_due(500u64, 1000u64)
 }
 
 test "boot inject lands before head close and appends without one" {
@@ -1398,7 +1881,10 @@ test "boot inject lands before head close and appends without one" {
     assert out.contains("</title><script>")
     let bare: str = gateway.boot_inject("<p>fragment</p>".clone(), "{}".clone())
     assert bare.ends_with("</script>")
-    assert gateway.boot_json("tok", 3080u64).contains("\"token\":\"tok\"")
+    let boot: str = gateway.boot_json(3080u64)
+    assert boot.contains("\"apiBase\":\"http://127.0.0.1:3080\"")
+    assert !boot.contains("token")
+    assert out.contains("delete window.__DSH_BOOT__.token")
 }
 
 test "static confinement rejects traversal" {
@@ -1419,6 +1905,16 @@ test "envelope shapes and token gate" {
     assert gateway.token_ok("sek".clone(), "Bearer sek".clone())
     assert !gateway.token_ok("sek".clone(), "Bearer nope".clone())
     assert gateway.query_token("token=abc&x=1".clone()) == "abc"
+    assert gateway.query_has_token("token=abc".clone())
+    assert gateway.query_has_token("x=1&token=".clone())
+    assert !gateway.query_has_token("x=1".clone())
+    assert gateway.cookie_token("a=1; dsh_blood_token=sek; b=2".clone()) == "sek"
+    assert gateway.cookie_token("dsh_blood_tokenx=sek".clone()) == ""
+    assert gateway.request_authed("".clone(), "".clone(), "".clone())
+    assert gateway.request_authed("sek".clone(), "Bearer sek".clone(), "".clone())
+    assert gateway.request_authed("sek".clone(), "".clone(), "dsh_blood_token=sek".clone())
+    assert !gateway.request_authed("sek".clone(), "Bearer sekx".clone(), "".clone())
+    assert !gateway.request_authed("sek".clone(), "".clone(), "dsh_blood_token=nope".clone())
 }
 
 test "http head parse extracts routing fields" {
@@ -1427,9 +1923,56 @@ test "http head parse extracts routing fields" {
     assert head.path == "/api/session/prompt"
     assert head.content_length == 42u64
     assert head.authorization == "Bearer sek"
+    let with_cookie: gateway.HttpHead = gateway.parse_http_head("GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1; dsh_blood_token=sek\r\n\r\n".clone())
+    assert with_cookie.cookie == "a=1; dsh_blood_token=sek"
     let ws: gateway.HttpHead = gateway.parse_http_head("GET /api/remote.mux?token=sek HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".clone())
     assert ws.upgrade_ws
     assert ws.ws_key == "dGhlIHNhbXBsZSBub25jZQ=="
     assert ws.query == "token=sek"
     assert gateway.head_len(std.bytes.of_str("GET / HTTP/1.1\r\n\r\n".clone())) == 18u64
+}
+
+test "events/result routes the outcome into the per-request mailbox file" {
+    provide { std.sys.Host } {
+        let root: str = "/tmp/dsh-blood-gw-result-test"
+        try {
+            std.sys.Fs.make_dir_all(root.clone())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        let cfg: gateway.Config = gateway.Config { session_root: root.clone() }
+        let args: std.json.Value = std.json.Value.parse("{\"clientId\":\"c1\",\"eventId\":\"perm-s-1-2-3\",\"outcome\":{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-once\"}}}".clone())?
+        let reply: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "$$events/result", "r1", args.clone())
+        assert reply.body.contains("\"ok\":true")
+        let res_path: str = agent.gateway_res_path(gateway.approvals_dir(cfg.clone()), "perm-s-1-2-3".clone())
+        let body: str = std.sys.Fs.read_text(res_path.clone())?
+        assert body.contains("\"kind\":\"result\"")
+        assert body.contains("allow-once")
+        let bad_args: std.json.Value = std.json.Value.parse("{\"clientId\":\"c1\"}".clone())?
+        let bad: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "$$events/result", "r2", bad_args.clone())
+        assert bad.body.contains("gateway/bad-request")
+        assert gateway.approvals_dir(cfg.clone()) == "/tmp/dsh-blood-gw-result-test/.approvals"
+    }
+}
+
+test "resolve_confined rejects symlink escape, keeps in-root file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-gw-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let gui: str = std.path.join(td.path(), "gui")
+        std.sys.Fs.make_dir_all(gui.clone())?
+        let inside: str = std.path.join(gui.clone(), "app.js")
+        std.sys.write_text(inside.clone(), "inside")?
+        let outside: str = std.path.join(td.path(), "secret.txt")
+        std.sys.write_text(outside.clone(), "secret")?
+        std.sys.Fs.symlink(outside.clone(), std.path.join(gui.clone(), "link.txt").clone())?
+        let out_dir: str = std.path.join(td.path(), "outdir")
+        std.sys.Fs.make_dir_all(out_dir.clone())?
+        std.sys.write_text(std.path.join(out_dir.clone(), "secret.txt").clone(), "secret2")?
+        std.sys.Fs.symlink(out_dir.clone(), std.path.join(gui.clone(), "linkdir").clone())?
+        assert gateway.resolve_confined(gui.clone(), inside.clone()).len() > 0u64
+        assert gateway.resolve_confined(gui.clone(), std.path.join(gui.clone(), "link.txt").clone()) == ""
+        assert gateway.resolve_confined(gui.clone(), std.path.join(std.path.join(gui.clone(), "linkdir").clone(), "secret.txt").clone()) == ""
+        assert gateway.resolve_confined(gui.clone(), outside.clone()) == ""
+    }
 }

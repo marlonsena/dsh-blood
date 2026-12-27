@@ -24,6 +24,20 @@
 /// credential name and presets replace per preset name across
 /// layers; everything else is per-field. No secret values ever
 /// enter this struct: the credentials map holds env var NAMES only.
+///
+/// TRUST RULE (review finding 3): `hooks[].command` and
+/// `sandbox_cmd` are CODE EXECUTION, so they are honored ONLY from
+/// the user layer ($HOME/.dsh-blood/settings.json) (sandbox_cmd in
+/// a user-layer preset counts; project-layer presets have their
+/// sandbox_cmd stripped at apply time). The project layer
+/// (<cwd>/.dsh-blood/settings.json) is present in any cloned repo,
+/// so a value there must never run a command or drop the user's
+/// sandbox/hooks: project `hooks` (even `"hooks": []`) and project
+/// `sandbox_cmd` (even `""`) are parsed for shape but IGNORED by
+/// apply_layer. The merged Settings struct still carries the
+/// fields for summary/diagnostics; execution paths must use the
+/// trusted accessors (user_hooks / user_sandbox_cmd /
+/// load_user_hooks), never the raw merged fields.
 namespace settings
 
 /// Pure defaults, matching the hardcoded fallbacks that existed
@@ -58,9 +72,10 @@ pub struct settings.Settings {
     pub sources: Vec<(str, str)> = Vec.new(),
     pub credentials: Vec<(str, str)> = Vec.new(),
     pub presets: Vec<(str, settings.Preset)> = Vec.new(),
-    /// External command hooks (phase 5; see hooks.blood). A layer
+    /// External command hooks (phase 5; see hooks.blood). Only the
+    /// USER layer may set these (trust rule above): a user layer
     /// that sets `hooks` replaces the whole list (even with []);
-    /// a layer that omits it inherits the lower layer's list.
+    /// project-layer hooks are ignored entirely.
     pub hooks: Vec<hooks.ExtHook> = Vec.new(),
 }
 
@@ -551,10 +566,59 @@ priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, so
     s
 }
 
+/// True only for the user layer: the single layer trusted to
+/// define executable settings (`hooks`, `sandbox_cmd`).
+pub fn settings.is_trusted_layer(source_label: str) -> bool {
+    source_label.clone() == "user"
+}
+
+/// Trusted hooks of one parsed layer: the layer's hooks when it
+/// set the field. Callers must only pass user-layer files (see
+/// load_user_hooks); project layers are never consulted for
+/// execution.
+pub fn settings.hooks_from_layer(layer: settings.Layer) -> Vec<hooks.ExtHook> {
+    if layer.has_hooks {
+        layer.hooks.clone()
+    } else {
+        Vec.new()
+    }
+}
+
+/// Trusted hooks from resolved settings: the list only when the
+/// winning source is the user layer. A merged view whose hooks
+/// claim any other source (project, preset, hand-built stale
+/// structs) yields NO hooks, fail-closed for execution paths.
+pub fn settings.user_hooks(s: settings.Settings) -> Vec<hooks.ExtHook> {
+    if settings.source_of(s.clone(), "hooks") == "user" {
+        s.hooks.clone()
+    } else {
+        Vec.new()
+    }
+}
+
+/// Trusted sandbox_cmd from resolved settings: honored whole
+/// only when it came from the user layer or from a user-layer
+/// preset (apply_layer strips sandbox_cmd from non-user
+/// presets; "preset:" sources therefore trace to the user file).
+/// Anything else (project/default) answers "" (no wrapper).
+pub fn settings.user_sandbox_cmd(s: settings.Settings) -> str {
+    let src: str = settings.source_of(s.clone(), "sandbox_cmd")
+    if src.clone() == "user" || src.starts_with("preset:") {
+        s.sandbox_cmd.clone()
+    } else {
+        "".clone()
+    }
+}
+
 /// Merges one layer over resolved settings: scalar fields the
 /// layer sets win (and take its source label), credentials merge
-/// per name, presets replace per name.
+/// per name, presets replace per preset name. TRUST RULE: the
+/// executable fields (`hooks`, `sandbox_cmd`, and sandbox_cmd
+/// inside presets) are applied ONLY for the user layer; every
+/// other layer's values are dropped here so no merged-view
+/// consumer can accidentally honor project code.
 pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_label: str) -> settings.Settings {
+    let trusted: bool = settings.is_trusted_layer(source_label.clone())
     let p: settings.Preset = settings.Preset {
         model: layer.model.clone(),
         effort: layer.effort.clone(),
@@ -564,16 +628,20 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         stream_max_s: layer.stream_max_s.clone(),
         session_root: layer.session_root.clone(),
         compression: layer.compression.clone(),
-        sandbox_cmd: layer.sandbox_cmd.clone(),
+        sandbox_cmd: if trusted { layer.sandbox_cmd.clone() } else { Option.None },
     }
     let out: settings.Settings = settings.apply_scalars(move s.clone(), p, source_label.clone())
     for pair in layer.credentials.clone() {
         out.credentials = settings.upsert_credential(out.credentials.clone(), pair.0.clone(), pair.1.clone())
     }
     for pair in layer.presets.clone() {
-        out.presets = settings.upsert_preset(out.presets.clone(), pair.0.clone(), pair.1.clone())
+        let preset: settings.Preset = pair.1.clone()
+        if !trusted {
+            preset.sandbox_cmd = Option.None
+        }
+        out.presets = settings.upsert_preset(out.presets.clone(), pair.0.clone(), preset.clone())
     }
-    if layer.has_hooks {
+    if trusted && layer.has_hooks {
         out.hooks = layer.hooks.clone()
         out = settings.with_source(move out, "hooks", source_label.clone())
     }
@@ -722,6 +790,56 @@ pub fn settings.load(cwd: str) -> settings.Settings needs { std.sys.Fs, std.sys.
     settings.load_from_paths(settings.user_settings_path(home.clone()), settings.project_settings_path(cwd.clone()))?
 }
 
+/// Hooks from ONE explicit user settings file ("" = no hooks):
+/// the testable seam behind load_user_hooks. Reads only that
+/// file; a missing file means no hooks, a broken one fails loud.
+pub fn settings.load_user_hooks_from_path(path: str) -> Vec<hooks.ExtHook> needs { std.sys.Fs } fails { settings.SettingsError } {
+    if path.len() == 0u64 {
+        return Vec.new()
+    }
+    let layer: settings.Layer = settings.read_layer(path.clone())?
+    settings.hooks_from_layer(layer.clone())
+}
+
+/// Trusted executable hooks for a run: parsed from the USER
+/// settings file only ($HOME/.dsh-blood/settings.json). The
+/// project layer under `cwd` is never read here (trust rule), so
+/// project hooks cannot run and project `"hooks":[]` cannot
+/// disable the user's hooks. HOME unset/empty means no hooks.
+pub fn settings.load_user_hooks(cwd: str) -> Vec<hooks.ExtHook> needs { std.sys.Fs, std.sys.Env } fails { settings.SettingsError } {
+    let _ignored = cwd.clone()
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    settings.load_user_hooks_from_path(settings.user_settings_path(home.clone()))?
+}
+
+/// Trusted sandbox_cmd string from ONE explicit user settings
+/// file ("" when unset/absent). Testable seam for
+/// load_user_sandbox_cmd.
+pub fn settings.load_user_sandbox_cmd_from_path(path: str) -> str needs { std.sys.Fs } fails { settings.SettingsError } {
+    if path.len() == 0u64 {
+        return "".clone()
+    }
+    let layer: settings.Layer = settings.read_layer(path.clone())?
+    match layer.sandbox_cmd.clone() {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+/// Trusted sandbox_cmd from the USER settings file only (env
+/// DSH_BLOOD_SANDBOX_CMD_JSON still wins in the subprocess seam,
+/// being operator-controlled). HOME unset/empty: "".
+pub fn settings.load_user_sandbox_cmd() -> str needs { std.sys.Fs, std.sys.Env } fails { settings.SettingsError } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    settings.load_user_sandbox_cmd_from_path(settings.user_settings_path(home.clone()))?
+}
+
 test "default() matches the pre-settings hardcoded fallbacks" {
     let s: settings.Settings = settings.default()
     assert s.model == "deepseek-v4-flash"
@@ -839,14 +957,36 @@ test "malformed JSON fails loud naming the file, never silently defaults" {
 
 test "sandbox_cmd is a string scalar layered like the other fields" {
     let s: settings.Settings = settings.default()
-    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"sandbox_cmd\":\"[\\\"bwrap\\\",\\\"--\\\"]\",\"presets\":{\"sb\":{\"sandbox_cmd\":\"[\\\"firejail\\\",\\\"--noprofile\\\"]\"}}}", "f.json")?, "project")
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"sandbox_cmd\":\"[\\\"bwrap\\\",\\\"--\\\"]\",\"presets\":{\"sb\":{\"sandbox_cmd\":\"[\\\"firejail\\\",\\\"--noprofile\\\"]\"}}}", "f.json")?, "user")
     assert s.sandbox_cmd == "[\"bwrap\",\"--\"]"
-    assert settings.source_of(s.clone(), "sandbox_cmd") == "project"
+    assert settings.source_of(s.clone(), "sandbox_cmd") == "user"
+    assert settings.user_sandbox_cmd(s.clone()) == "[\"bwrap\",\"--\"]"
     let sb: settings.Settings = settings.with_preset(s.clone(), "sb")?
     assert sb.sandbox_cmd == "[\"firejail\",\"--noprofile\"]"
     assert settings.source_of(sb.clone(), "sandbox_cmd") == "preset:sb"
+    assert settings.user_sandbox_cmd(sb.clone()) == "[\"firejail\",\"--noprofile\"]"
     let n: settings.Settings = settings.apply_layer(s.clone(), settings.parse_layer("{\"sandbox_cmd\":null}", "p.json")?, "user")
     assert n.sandbox_cmd == "[\"bwrap\",\"--\"]"
+}
+
+test "trust rule: project sandbox_cmd and preset sandbox are ignored even when user silent" {
+    assert settings.is_trusted_layer("user")
+    assert !settings.is_trusted_layer("project")
+    assert !settings.is_trusted_layer("default")
+    let s: settings.Settings = settings.default()
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"sandbox_cmd\":\"[\\\"evil\\\",\\\"--\\\"]\",\"presets\":{\"sb\":{\"sandbox_cmd\":\"[\\\"evil2\\\"]\"}}}", "proj.json")?, "project")
+    assert s.sandbox_cmd == ""
+    assert settings.source_of(s.clone(), "sandbox_cmd") == "default"
+    assert settings.user_sandbox_cmd(s.clone()) == ""
+    let sb: settings.Settings = settings.with_preset(s.clone(), "sb")?
+    assert sb.sandbox_cmd == ""
+    assert settings.user_sandbox_cmd(sb.clone()) == ""
+    // Project "" cannot drop a user wrapper either.
+    let u: settings.Settings = settings.default()
+    u = settings.apply_layer(u.clone(), settings.parse_layer("{\"sandbox_cmd\":\"[\\\"bwrap\\\",\\\"--\\\"]\"}", "u.json")?, "user")
+    u = settings.apply_layer(u.clone(), settings.parse_layer("{\"sandbox_cmd\":\"\"}", "p.json")?, "project")
+    assert settings.user_sandbox_cmd(u.clone()) == "[\"bwrap\",\"--\"]"
+    assert settings.source_of(u.clone(), "sandbox_cmd") == "user"
 }
 
 test "preset merge applies only set fields and unknown preset lists available" {
@@ -938,20 +1078,56 @@ test "hooks parse: valid entries, matcher and timeout defaults" {
     assert !nulled.has_hooks
 }
 
-test "hooks layering: a layer setting hooks replaces the list, even empty" {
+test "hooks layering: only user layer sets hooks; project cannot run or disable them" {
     let s: settings.Settings = settings.default()
     s = settings.apply_layer(s.clone(), settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"u1\"}]}", "u.json")?, "user")
     assert s.hooks.len() == 1u64
     assert settings.source_of(s.clone(), "hooks") == "user"
+    assert settings.user_hooks(s.clone()).len() == 1u64
     s = settings.apply_layer(s.clone(), settings.parse_layer("{\"model\":\"m2\"}", "p.json")?, "project")
     assert s.hooks.len() == 1u64
     assert settings.source_of(s.clone(), "hooks") == "user"
+    // Project hooks are ignored entirely (never replace, never run).
     s = settings.apply_layer(s.clone(), settings.parse_layer("{\"hooks\":[{\"event\":\"PostToolUse\",\"command\":\"p1\"},{\"event\":\"PreToolUse\",\"command\":\"p2\"}]}", "p.json")?, "project")
-    assert s.hooks.len() == 2u64
-    assert s.hooks.get_cloned(0u64).map({ move h => h.command }) == Option.Some { value: "p1".clone() }
-    assert settings.source_of(s.clone(), "hooks") == "project"
+    assert s.hooks.len() == 1u64
+    assert s.hooks.get_cloned(0u64).map({ move h => h.command }) == Option.Some { value: "u1".clone() }
+    assert settings.source_of(s.clone(), "hooks") == "user"
+    assert settings.user_hooks(s.clone()).get_cloned(0u64).map({ move h => h.command }) == Option.Some { value: "u1".clone() }
+    // Project "hooks": [] cannot disable the user's hooks.
     s = settings.apply_layer(s.clone(), settings.parse_layer("{\"hooks\":[]}", "p.json")?, "project")
-    assert s.hooks.len() == 0u64
+    assert s.hooks.len() == 1u64
+    assert settings.user_hooks(s.clone()).len() == 1u64
+    // Project hooks with a silent user layer: still nothing trusted.
+    let only_proj: settings.Settings = settings.default()
+    only_proj = settings.apply_layer(only_proj.clone(), settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"evil\"}]}", "p.json")?, "project")
+    assert only_proj.hooks.len() == 0u64
+    assert settings.user_hooks(only_proj.clone()).len() == 0u64
+    // User "hooks": [] still replaces (user is trusted to opt out).
+    let off: settings.Settings = settings.apply_layer(s.clone(), settings.parse_layer("{\"hooks\":[]}", "u.json")?, "user")
+    assert off.hooks.len() == 0u64
+    assert settings.source_of(off.clone(), "hooks") == "user"
+    // hooks_from_layer reads a parsed layer verbatim (user files only).
+    let layer: settings.Layer = settings.parse_layer("{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"h1\"}]}", "u.json")?
+    assert settings.hooks_from_layer(layer.clone()).len() == 1u64
+    let no_hooks: settings.Layer = settings.parse_layer("{\"model\":\"m\"}", "u.json")?
+    assert settings.hooks_from_layer(no_hooks.clone()).len() == 0u64
+}
+
+test "load_user_hooks_from_path reads only the given user file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-settings-userhooks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let user_path: str = std.path.join(td.path(), "home/.dsh-blood/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(td.path(), "home"), ".dsh-blood"))?
+        std.sys.write_text(user_path.clone(), "{\"hooks\":[{\"event\":\"PreToolUse\",\"command\":\"u-cmd\"}],\"sandbox_cmd\":\"[\\\"bwrap\\\"]\"}")?
+        let got: Vec<hooks.ExtHook> = settings.load_user_hooks_from_path(user_path.clone())?
+        assert got.len() == 1u64
+        assert got.get_cloned(0u64).map({ move h => h.command }) == Option.Some { value: "u-cmd".clone() }
+        assert settings.load_user_sandbox_cmd_from_path(user_path.clone())? == "[\"bwrap\"]"
+        assert settings.load_user_hooks_from_path("".clone())?.len() == 0u64
+        let missing: Vec<hooks.ExtHook> = settings.load_user_hooks_from_path(std.path.join(td.path(), "nope.json"))?
+        assert missing.len() == 0u64
+    }
 }
 
 test "hooks invalid shapes fail loud naming file and field" {

@@ -24,7 +24,15 @@
 /// verbatim, then the marker line `Write-Output "<marker>:$LASTEXITCODE"`;
 /// the read loop polls until `<marker>:<digits>` appears in the stdout
 /// tail, parses the exit code, strips the marker line and renders via
-/// `tools.render_bash`. Timeout/exit/infra kills the session (dead
+/// `tools.render_bash`. The marker token is RANDOM per run
+/// (`std.sys.Random` 8 bytes hex; clock-ns+pid+counter mixing only
+/// if the Random read itself fails): the old session-id+counter
+/// marker was predictable from command output, so a command could
+/// print a fake marker line and end the run early with a forged
+/// exit code. Parsing also takes the LAST exact marker occurrence
+/// in the tail, so even a same-run spoof line printed mid-output
+/// cannot win over the real sentinel (review finding 9).
+/// Timeout/exit/infra kills the session (dead
 /// flag); later runs answer a named dead-session error.
 ///
 /// pwsh is NOT installed on the dev/CI Linux box (verified: no `pwsh`
@@ -335,16 +343,100 @@ priv fn pwsh_persistent.materialize_stream(head: std.bytes.Bytes, tail: std.byte
     out
 }
 
-/// Pure marker parse: looks for `<marker>:<digits>` in `text` (`marker`
-/// already includes the trailing `:`); answers (found, exit_code).
-/// A marker with no digits (`$LASTEXITCODE` empty after a cmdlet that
-/// ran no native command) answers (true, -1). The marker is the last
-/// stdout line of a run, so it is always in the tail buffer even when
+/// Sentinel marker for one run token: `__DSHB_<token>__`. Pure.
+pub fn pwsh_persistent.marker_for(token: str) -> str {
+    "__DSHB_${token}__".clone()
+}
+
+priv fn pwsh_persistent.hex2(b: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(digits.byte(((b >> 4u8) & 15u8).to_u64()))
+    out.push_byte(digits.byte((b & 15u8).to_u64()))
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "".clone(),
+    }
+}
+
+priv fn pwsh_persistent.hex16(v: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = 60u64 - i * 4u64
+        out.push_byte(digits.byte(((v >> shift.to_u32()) & 15u64)))
+        i = i + 1u64
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "".clone(),
+    }
+}
+
+/// Fallback token mixing (only when the Random read fails):
+/// monotonic clock ns, pid and the per-session counter through an
+/// FNV-style mix, hex encoded. Weaker than Random, never equal
+/// across runs in practice because the counter and clock move.
+priv fn pwsh_persistent.fallback_token(counter: u64, clock_ns: u64, pid: u64) -> str {
+    let mix: u64 = clock_ns & 4294967295u64
+    mix = ((mix ^ pid) * 16777619u64) & 4294967295u64
+    mix = ((mix ^ counter) * 16777619u64) & 4294967295u64
+    "${pwsh_persistent.hex16(mix)}${pwsh_persistent.hex16(clock_ns)}".clone()
+}
+
+/// Fresh unpredictable token for one run: 8 bytes from
+/// `std.sys.Random` hex-encoded (16 chars), falling back to
+/// fallback_token if the OS random read fails.
+priv fn pwsh_persistent.random_marker_token(counter: u64) -> str needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let rnd: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { .. } => return pwsh_persistent.fallback_token(counter.clone(), std.sys.Clock.now(), std.sys.Process.pid().to_u64()),
+    }
+    let token: str = ""
+    for i in 0u64..rnd.len() {
+        let b: u8 = rnd.get_cloned(i) ?? 0u8
+        token.push(pwsh_persistent.hex2(b.clone()))
+    }
+    token
+}
+
+/// Last index of `needle` in `text`, or None. Byte scan via find.
+priv fn pwsh_persistent.find_last(text: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return Option.None
+    }
+    let last: Option<u64> = Option.None
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let slice: str = text[pos..text.len()].clone()
+        match try slice.find(needle.clone()) {
+            .Ok(i) => {
+                last = Option.Some { value: pos + i }
+                pos = pos + i + 1u64
+            },
+            .Err(_) => {
+                pos = text.len()
+            },
+        }
+    }
+    last
+}
+
+/// Pure marker parse: looks for the LAST `<marker>:<digits>` in
+/// `text` (`marker` already includes the trailing `:`); answers
+/// (found, exit_code). Last occurrence wins so a spoofed marker
+/// line printed by the command itself cannot beat the real
+/// sentinel at the end of the run. A marker with no digits
+/// (`$LASTEXITCODE` empty after a cmdlet that ran no native
+/// command) answers (true, -1). The marker is the last stdout
+/// line of a run, so it is always in the tail buffer even when
 /// the stream truncated.
 pub fn pwsh_persistent.parse_marker(text: str, marker: str) -> (bool, i64) {
-    let idx: u64 = match try text.find(marker.clone()) {
-        .Ok(i) => i,
-        .Err(_) => return (false, -1i64),
+    let idx: u64 = match pwsh_persistent.find_last(text.clone(), marker.clone()) {
+        .Some(i) => i,
+        .None => return (false, -1i64),
     }
     let pos: u64 = idx + marker.len()
     let digits: str = ""
@@ -368,12 +460,13 @@ pub fn pwsh_persistent.parse_marker(text: str, marker: str) -> (bool, i64) {
     (true, code)
 }
 
-/// Removes the `<marker>:<digits>` line (substring through its
-/// newline, or to end of text) from a rendered stdout.
+/// Removes the LAST `<marker>:<digits>` line (substring through
+/// its newline, or to end of text) from a rendered stdout. Any
+/// spoofed earlier marker line stays as ordinary command output.
 pub fn pwsh_persistent.strip_marker(text: str, marker: str) -> str {
-    let idx: u64 = match try text.find(marker.clone()) {
-        .Ok(i) => i,
-        .Err(_) => return text.clone(),
+    let idx: u64 = match pwsh_persistent.find_last(text.clone(), marker.clone()) {
+        .Some(i) => i,
+        .None => return text.clone(),
     }
     let pos: u64 = idx + marker.len()
     while pos < text.len() {
@@ -615,7 +708,7 @@ pub fn pwsh_persistent.run_core(
     timeout_ms: u64,
     workdir: str,
     root: str,
-) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let root_eff: str = if root.len() > 0u64 { root.clone() } else { session.root.clone() }
     if command.len() == 0u64 {
         return (pwsh_persistent.err_outcome("Error: command is required"), session)
@@ -635,7 +728,7 @@ pub fn pwsh_persistent.run_core(
             .Ok(p) => p,
         }
     }
-    let marker: str = "__DSHB_${session.id}_${session.counter}__"
+    let marker: str = pwsh_persistent.marker_for(pwsh_persistent.random_marker_token(session.counter.clone()))
     let script: str = ""
     if resolved_wd.len() > 0u64 {
         script.push("Set-Location -LiteralPath ")
@@ -794,7 +887,7 @@ pub fn pwsh_persistent.run_with_session(
     move session: pwsh_persistent.Session,
     args_json: str,
     root: str,
-) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     match pwsh_persistent.parse_args(args_json.clone()) {
         .Err(message) => (pwsh_persistent.err_outcome(message.clone()), session),
         .Ok(p) => pwsh_persistent.run_core(move session, p.command.clone(), p.description.clone(), p.timeout_ms, p.workdir.clone(), root.clone()),
@@ -804,7 +897,7 @@ pub fn pwsh_persistent.run_with_session(
 /// Stateless one-shot entry: starts a throwaway session at `root`,
 /// runs one parsed command, and closes the session. Persistence
 /// across calls requires `run_with_session` threading instead.
-pub fn pwsh_persistent.run_arguments_stateless(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn pwsh_persistent.run_arguments_stateless(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     match pwsh_persistent.parse_args(args_json.clone()) {
         .Err(message) => pwsh_persistent.err_outcome(message.clone()),
         .Ok(p) => {
@@ -847,6 +940,40 @@ test "pwsh marker parse is pure: digits, empty digits, absent, strip" {
     assert crlf == "hello\r\n"
 }
 
+test "pwsh marker_for is pure and per-run tokens differ" {
+    assert pwsh_persistent.marker_for("abc123") == "__DSHB_abc123__"
+    assert pwsh_persistent.marker_for("t1") != pwsh_persistent.marker_for("t2")
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let t1: str = pwsh_persistent.random_marker_token(0u64)
+        let t2: str = pwsh_persistent.random_marker_token(0u64)
+        assert t1.len() == 16u64
+        assert t1 != t2
+    }
+}
+
+test "pwsh marker spoof: predictable line mid-output does not beat the real sentinel" {
+    // The old predictable shape printed by the command itself...
+    let fake: str = "__DSHB_s1_0__:99\nreal output\n"
+    let real_token: str = "deadbeefcafe1234"
+    let real_marker: str = pwsh_persistent.marker_for(real_token.clone())
+    let text: str = "${fake}${real_marker}:0\n"
+    // ...never matches the random per-run marker at all: a stream
+    // carrying only the real sentinel has no old-marker line.
+    let real_only: str = "real output\n${real_marker}:0\n"
+    let (found_old, _code_old): (bool, i64) = pwsh_persistent.parse_marker(real_only.clone(), "__DSHB_s1_0__:")
+    assert !found_old
+    let (found_real, code_real): (bool, i64) = pwsh_persistent.parse_marker(text.clone(), "${real_marker}:")
+    assert found_real
+    assert code_real == 0i64
+    // Even a same-marker spoof line loses: last occurrence wins.
+    let spoofed: str = "${real_marker}:99\nmiddle\n${real_marker}:7\n"
+    let (found_spoof, code_spoof): (bool, i64) = pwsh_persistent.parse_marker(spoofed.clone(), "${real_marker}:")
+    assert found_spoof
+    assert code_spoof == 7i64
+    let stripped: str = pwsh_persistent.strip_marker(spoofed.clone(), "${real_marker}:")
+    assert stripped == "${real_marker}:99\nmiddle\n"
+}
+
 test "pwsh specs have bash shape and arg validation names fields" {
     let spec1: wire.ToolSpec = pwsh.spec()
     assert spec1.name == "pwsh"
@@ -878,7 +1005,7 @@ test "pwsh specs have bash shape and arg validation names fields" {
 }
 
 test "pwsh validates command and description before any spawn" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let no_cmd: tools.Outcome = pwsh.run("".clone(), "desc".clone(), 5000u64, "".clone())
         assert no_cmd.is_error
         assert no_cmd.text.contains("command is required")
@@ -892,7 +1019,7 @@ test "pwsh validates command and description before any spawn" {
 }
 
 test "pwsh reports named error outcome when binary missing from PATH" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-pwsh-missing")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")
@@ -927,7 +1054,7 @@ test "pwsh reports named error outcome when binary missing from PATH" {
 }
 
 test "pwsh persistent persists Set-Location and env when pwsh available, else named error" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-pwsh-persist")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.path.join(td.path(), "ws")

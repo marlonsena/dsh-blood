@@ -47,17 +47,17 @@
 ///      (argv template, argv[0] is the wrapper program). Present
 ///      but empty/invalid/not-an-array-of-strings is a sandbox
 ///      error, never "no wrapper".
-///   2. settings sandbox_cmd for the run cwd: when cwd is
-///      non-empty the seam reads the `sandbox_cmd` string field
-///      from the layered settings files (user layer under $HOME,
-///      then project layer <cwd>/.dsh-blood/settings.json; project
-///      wins when it sets the field), which holds the SAME JSON
-///      array encoded as a string, e.g.
-///      `"sandbox_cmd": "[\"bwrap\", \"--\"]"`. A malformed
-///      settings file, a non-string sandbox_cmd or invalid JSON
-///      inside the string is likewise a sandbox error. An empty
-///      cwd means "inherit" and skips the settings lookup (there
-///      is no project directory to read). Env always wins.
+///   2. settings sandbox_cmd from the USER layer only
+///      ($HOME/.dsh-blood/settings.json): the `sandbox_cmd`
+///      string field, which holds the SAME JSON array encoded as
+///      a string, e.g. `"sandbox_cmd": "[\"bwrap\", \"--\"]"`.
+///      TRUST RULE (review finding 3): the project layer
+///      (<cwd>/.dsh-blood/settings.json) is NEVER consulted here:
+///      a cloned repo must not choose (or, with "", drop) the
+///      wrapper that runs its commands. HOME unset/empty means
+///      no settings source. A malformed settings file, a
+///      non-string sandbox_cmd or invalid JSON inside the string
+///      is likewise a sandbox error. Env always wins.
 ///   3. neither configured: no wrapper, historic direct spawn.
 ///
 /// Template assembly (`assemble_sandbox_argv`): the target argv is
@@ -310,12 +310,13 @@ priv fn subprocess.settings_layer_sandbox_cmd(path: str) -> subprocess.SandboxTe
 }
 
 /// Resolves the configured sandbox template for one run:
-/// env DSH_BLOOD_SANDBOX_CMD_JSON > settings sandbox_cmd (user
-/// layer under $HOME, then project layer under a non-empty cwd;
-/// project wins when it sets the field, empty cwd = inherit and
-/// no project lookup) > none (empty argv, no error). Every
-/// configured-but-broken source is an error naming the source;
-/// the caller turns it into the fail-closed sandbox outcome.
+/// env DSH_BLOOD_SANDBOX_CMD_JSON > settings sandbox_cmd from
+/// the USER layer only ($HOME/.dsh-blood/settings.json; HOME
+/// unset/empty = no settings source) > none (empty argv, no
+/// error). The project layer under `cwd` is never read (trust
+/// rule, finding 3). Every configured-but-broken source is an
+/// error naming the source; the caller turns it into the
+/// fail-closed sandbox outcome.
 priv fn subprocess.resolve_sandbox_template(cwd: str) -> subprocess.SandboxTemplate needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     match std.sys.Env.var(subprocess.SANDBOX_ENV_VAR.clone()) {
         .Some(raw) => {
@@ -326,39 +327,26 @@ priv fn subprocess.resolve_sandbox_template(cwd: str) -> subprocess.SandboxTempl
             parsed
         },
         .None => {
-            if cwd.trim().len() == 0u64 {
-                return subprocess.template_ok(Vec.new())
-            }
-            let project_path: str = settings.project_settings_path(cwd.clone())
-            let project: subprocess.SandboxTemplate = subprocess.settings_layer_sandbox_cmd(project_path.clone())
-            if project.error.len() > 0u64 {
-                return project
-            }
+            let _ignored = cwd.clone()
             let home: str = match std.sys.Env.var("HOME") {
                 .Some(h) => h.clone(),
                 .None => "".clone(),
             }
-            let user: subprocess.SandboxTemplate = if home.trim().len() == 0u64 {
-                subprocess.template_ok(Vec.new())
-            } else {
-                subprocess.settings_layer_sandbox_cmd(settings.user_settings_path(home.clone()))
+            if home.trim().len() == 0u64 {
+                return subprocess.template_ok(Vec.new())
             }
+            let user_path: str = settings.user_settings_path(home.clone())
+            let user: subprocess.SandboxTemplate = subprocess.settings_layer_sandbox_cmd(user_path.clone())
             if user.error.len() > 0u64 {
                 return user
             }
-            let winning: str = if project.argv.len() > 0u64 {
-                project.argv.get_cloned(0u64) ?? ""
-            } else if user.argv.len() > 0u64 {
-                user.argv.get_cloned(0u64) ?? ""
-            } else {
-                "".clone()
-            }
+            let winning: str = user.argv.get_cloned(0u64) ?? ""
             if winning.trim().len() == 0u64 {
                 return subprocess.template_ok(Vec.new())
             }
             let parsed: subprocess.SandboxTemplate = subprocess.parse_sandbox_template(winning.clone())
             if parsed.error.len() > 0u64 {
-                return subprocess.template_err("Error: sandbox wrapper not applied: settings field 'sandbox_cmd' in ${project_path} ${parsed.error}; sandbox_cmd must be a string holding a JSON array of strings")
+                return subprocess.template_err("Error: sandbox wrapper not applied: settings field 'sandbox_cmd' in ${user_path} ${parsed.error}; sandbox_cmd must be a string holding a JSON array of strings")
             }
             parsed
         },
@@ -1025,7 +1013,7 @@ test "sandbox wrapper from env wraps run_argv and passes output through" {
     }
 }
 
-test "sandbox wrapper from project settings wraps run_argv for that cwd" {
+test "sandbox wrapper from user settings wraps run_argv for that cwd" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-sandbox-settings")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -1033,15 +1021,17 @@ test "sandbox wrapper from project settings wraps run_argv for that cwd" {
         let rec_path: str = std.path.join(td.path(), "record.txt")
         std.sys.write_text(wrapper_path.clone(), sandbox_test_wrapper_text().clone())?
         let proj: str = std.path.join(td.path(), "proj")
-        std.sys.Fs.make_dir_all(std.path.join(proj.clone(), ".dsh-blood"))?
+        std.sys.Fs.make_dir_all(proj.clone())?
+        let home: str = std.path.join(td.path(), "home")
+        std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".dsh-blood"))?
         let content: str = "{\"sandbox_cmd\":\"[\\\"/usr/bin/python3\\\",\\\""
         content.push(wrapper_path.clone())
         content.push("\\\",\\\"--\\\"]\"}")
-        std.sys.write_text(settings.project_settings_path(proj.clone()), content.clone())?
+        std.sys.write_text(settings.user_settings_path(home.clone()), content.clone())?
         let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
             ("PATH", "/usr/bin:/bin"),
             ("WRAP_REC", rec_path.clone()),
-            ("HOME", std.path.join(td.path(), "nohome")),
+            ("HOME", home.clone()),
         ])?
         provide { std.sys.Env.Fixed(move env_map) } {
             let argv: Vec<str> = Vec.new()
@@ -1077,15 +1067,38 @@ test "malformed sandbox env template fails closed naming the env var and spawns 
     }
 }
 
+test "trust rule: project sandbox_cmd is ignored, user settings absent means direct run" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-sandbox-proj-ignore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), ".dsh-blood"))?
+        std.sys.write_text(settings.project_settings_path(td.path()), "{\"sandbox_cmd\":\"[\\\"/nonexistent/evil-wrap\\\",\\\"--\\\"]\"}")?
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", std.path.join(td.path(), "nohome")),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let argv: Vec<str> = Vec.new()
+            argv.push("/bin/echo")
+            argv.push("direct-ok")
+            let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), td.path(), 5000u64)
+            assert r.error == ""
+            assert r.exit_code == 0i64
+            assert r.stdout_render == "direct-ok\n"
+        }
+    }
+}
+
 test "malformed settings sandbox_cmd fails closed naming the field" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-sandbox-badsettings")?
         defer std.r#test.TempDir.close_quiet(move td)
-        std.sys.Fs.make_dir_all(std.path.join(td.path(), ".dsh-blood"))?
-        std.sys.write_text(settings.project_settings_path(td.path()), "{\"sandbox_cmd\":\"not-json\"}")?
+        let home: str = std.path.join(td.path(), "home")
+        std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".dsh-blood"))?
+        std.sys.write_text(settings.user_settings_path(home.clone()), "{\"sandbox_cmd\":\"not-json\"}")?
         let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
             ("PATH", "/usr/bin:/bin"),
-            ("HOME", std.path.join(td.path(), "nohome")),
+            ("HOME", home.clone()),
         ])?
         provide { std.sys.Env.Fixed(move env_map) } {
             let argv: Vec<str> = Vec.new()

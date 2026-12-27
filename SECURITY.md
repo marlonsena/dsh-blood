@@ -48,6 +48,20 @@ report.
   arguments, and only an explicit `selected` + `allow-once` outcome
   executes the tool. Reject, cancel, malformed responses, and EOF all
   deny by default.
+- In gateway (`serve`) mode, tool execution requires GUI approval:
+  the consult parks on a mailbox file under
+  `<session_root>/.approvals/` and only an explicit allow outcome
+  (`$events/result` with a `result` value naming allow) executes the
+  tool; expiry (`DSH_BLOOD_PERMISSION_TIMEOUT_S`), `next`/`rejected`
+  outcomes and malformed answers deny by default. Known limitation:
+  the gateway is single-threaded, so while a prompt run is parked
+  awaiting approval the same process cannot accept the mux socket
+  or the `$events/result` call that would answer it; with a live
+  GUI the consult currently times out and denies (fail-closed)
+  unless the mailbox is answered by another writer. Worker-thread
+  execution is blocked by the toolchain confining `std.sys.Env`
+  (read throughout the agent run path) to a single thread; see the
+  probe note in `src/gateway/gateway.blood`.
 - The CLI `print` mode intentionally runs with an allow-all approval
   policy (named `PRINT_POLICY_MODE` in `src/app/main.blood`) and
   requires `DEEPSEEK_API_KEY` in the environment. It is a local

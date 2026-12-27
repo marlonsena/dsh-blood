@@ -1,6 +1,9 @@
 /// External PreToolUse/PostToolUse command hooks (GAP-MOTOR 2.3,
 /// phase 5): the Claude Code hook protocol subset v1. Hooks are
-/// declared in settings (`settings.hooks`, see settings.blood) as
+/// declared ONLY in the user settings layer
+/// ($HOME/.dsh-blood/settings.json; trust rule in settings.blood:
+/// project-layer settings are untrusted code from a cloned repo
+/// and are never run) as
 /// `{event, matcher, command, timeout_ms?}` records and run as shell
 /// commands (`bash -c <command>`) around every tool execution in
 /// agent dispatch:
@@ -13,13 +16,20 @@
 /// - Each hook receives one JSON payload on stdin:
 ///   PreToolUse:  {tool_name, tool_input: <parsed args object>, cwd}
 ///   PostToolUse: same, plus {tool_result: <result text>, is_error}
-/// - PreToolUse decision is read from stdout JSON when present:
-///   `{"continue": false, "reason": "..."}` denies the call with
-///   that reason; Claude-style `{"decision": "deny", "reason": ...}`
-///   is also honored. `{"continue": true}`, empty stdout and invalid
-///   JSON on stdout all ALLOW (invalid stdout is not a failure: the
-///   hook ran fine, it just did not speak the decision protocol;
-///   stderr on a zero exit is ignored).
+/// - PreToolUse decision is read from the LAST JSON object in
+///   stdout (leading log lines before it are ignored; hooks may
+///   emit text before speaking the protocol). FAIL-CLOSED shapes
+///   (review finding 8): `continue` present but non-bool (e.g.
+///   `"false"`), or `decision` present but unrecognized (unknown
+///   string, wrong case beyond the known vocab, or non-string),
+///   DENY with reason "malformed hook decision". Recognized
+///   vocabulary: `continue:false` or `decision:"block"|"deny"`
+///   (case-insensitive; Claude Code exit-2/`block` shapes) deny;
+///   `continue:true` or `decision:"approve"|"allow"`
+///   (case-insensitive) allow. A JSON object with neither key
+///   allows. NO JSON object at all (empty stdout, plain text)
+///   allows: the hook simply did not speak the decision protocol.
+///   stderr on a zero exit is ignored.
 /// - Fail closed on hook crash: a nonzero exit, a timeout, or a
 ///   spawn failure DENIES the call (PreToolUse), with the hook
 ///   command and a stderr excerpt as the reason. A hook that cannot
@@ -362,46 +372,161 @@ priv fn hooks.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
     }
 }
 
-/// Parses a PreToolUse stdout decision: (deny, reason). Anything
-/// that is not an explicit deny (empty, invalid JSON, continue
-/// true, decision allow/other, non-object) allows.
+priv fn hooks.ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match try out.to_str() {
+        .Ok(v) => v,
+        .Err(_) => s.clone(),
+    }
+}
+
+/// The last decodable JSON object in `stdout`, if any: hooks may
+/// print log lines before the decision JSON, so scan candidate
+/// `{` positions from the last one backwards and take the first
+/// suffix that decodes to an object. Pure text with no decodable
+/// object answers None (the documented allow case).
+priv fn hooks.last_json_object(stdout: str) -> Option<std.json.Value> {
+    let bytes: Vec<u8> = std.bytes.of_str(stdout.clone())
+    let starts: Vec<u64> = Vec.new()
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes.get_cloned(i) ?? 0u8
+        if b == 123u8 {
+            starts.push(i)
+        }
+    }
+    // Among decodable objects pick the one ending latest (ties go
+    // to the outermost start), so nested objects do not shadow
+    // the outer decision object and trailing/next log objects win.
+    let best: Option<std.json.Value> = Option.None
+    let best_end: u64 = 0u64
+    let best_start: u64 = 0u64
+    let have_best: bool = false
+    for si in 0u64..starts.len() {
+        let start: u64 = starts.get_cloned(si) ?? 0u64
+        match hooks.matching_brace_end(bytes.clone(), start) {
+            .Some(end) => {
+                let better: bool = !have_best || end > best_end || (end == best_end && start < best_start)
+                if better {
+                    let candidate: str = stdout[start..end + 1u64].clone()
+                    match hooks.try_decode_object(candidate.clone()) {
+                        .Some(obj) => {
+                            best = Option.Some { value: obj }
+                            best_end = end
+                            best_start = start
+                            have_best = true
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    best
+}
+
+/// Index of the `}` matching the `{` at `start`, skipping braces
+/// inside strings (with escape handling); None when unbalanced.
+priv fn hooks.matching_brace_end(bytes: Vec<u8>, start: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let in_str: bool = false
+    let escaped: bool = false
+    let mut_i: u64 = start
+    while mut_i < bytes.len() {
+        let b: u8 = bytes.get_cloned(mut_i) ?? 0u8
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 {
+            depth = depth + 1u64
+        } else if b == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return Option.Some { value: mut_i }
+            }
+        }
+        mut_i = mut_i + 1u64
+    }
+    Option.None
+}
+
+priv fn hooks.try_decode_object(text: str) -> Option<std.json.Value> {
+    let decoded: std.json.Value = try {
+        std.json.decode<std.json.Value>(text.trim().clone())?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    match decoded.clone() {
+        .Object { .. } => Option.Some { value: decoded.clone() },
+        _ => Option.None,
+    }
+}
+
+/// Parses a PreToolUse stdout decision: (deny, reason).
+/// Fail-closed (finding 8): a JSON object whose `continue` is
+/// present but non-bool, or whose `decision` is present but not
+/// a recognized value, denies with "malformed hook decision".
+/// Recognized: continue:false / decision block|deny (any case)
+/// deny; continue:true / decision approve|allow (any case)
+/// allow. No JSON object at all allows (documented).
 priv fn hooks.pre_stdout_decision(stdout: str) -> (bool, str) {
-    let text: str = stdout.trim().clone()
-    if text.len() == 0u64 {
+    if stdout.trim().len() == 0u64 {
         return (false, "".clone())
     }
-    let v: std.json.Value = try {
-        std.json.decode<std.json.Value>(text.clone())?
-    } catch {
-        std.json.Bad { .. } => return (false, "".clone()),
-    }
-    match v.clone() {
-        .Object { .. } => (),
-        _ => return (false, "".clone()),
+    let v: std.json.Value = match hooks.last_json_object(stdout.clone()) {
+        .Some(obj) => obj,
+        .None => return (false, "".clone()),
     }
     let reason: str = match hooks.jget(v.clone(), "reason") {
         .Some(.Str { value }) => value,
         _ => "".clone(),
     }
-    match hooks.jget(v.clone(), "continue") {
+    let cont: Option<std.json.Value> = hooks.jget(v.clone(), "continue")
+    let dec: Option<std.json.Value> = hooks.jget(v.clone(), "decision")
+    // Fail closed on malformed shapes BEFORE honoring any allow.
+    match cont.clone() {
+        .Some(.Bool { .. }) => (),
+        .Some(_) => return (true, "malformed hook decision".clone()),
+        .None => (),
+    }
+    let dec_lower: str = match dec.clone() {
+        .Some(.Str { value }) => hooks.ascii_lower(value.clone()),
+        .Some(_) => return (true, "malformed hook decision".clone()),
+        .None => "".clone(),
+    }
+    if dec.clone() != Option.None {
+        match dec_lower.clone() {
+            "block" | "deny" | "approve" | "allow" => (),
+            _ => return (true, "malformed hook decision".clone()),
+        }
+    }
+    match cont.clone() {
         .Some(.Bool { value }) => {
-            if value {
-                (false, "".clone())
-            } else {
-                (true, reason.clone())
+            if !value {
+                return (true, reason.clone())
             }
         },
-        .None => match hooks.jget(v.clone(), "decision") {
-            .Some(.Str { value }) => {
-                if value.clone() == "deny" {
-                    (true, reason.clone())
-                } else {
-                    (false, "".clone())
-                }
-            },
-            _ => (false, "".clone()),
-        },
-        .Some(_) => (false, "".clone()),
+        _ => (),
+    }
+    match dec_lower.clone() {
+        "block" | "deny" => (true, reason.clone()),
+        _ => (false, "".clone()),
     }
 }
 
@@ -512,6 +637,49 @@ test "pre_stdout_decision: continue false and decision deny deny, the rest allow
     assert !d5
     let (d6, _r6): (bool, str) = hooks.pre_stdout_decision("[1,2]")
     assert !d6
+}
+
+test "pre_stdout_decision fail-closed: malformed shapes deny, Claude vocab honors case-insensitively" {
+    // continue as a string is the classic fail-open: deny malformed.
+    let (a, ra): (bool, str) = hooks.pre_stdout_decision("{\"continue\":\"false\"}")
+    assert a
+    assert ra == "malformed hook decision"
+    let (b, _rb): (bool, str) = hooks.pre_stdout_decision("{\"continue\":42}")
+    assert b
+    // decision case variants: Deny/BLOCK deny, Allow/APPROVE allow.
+    let (c, _rc): (bool, str) = hooks.pre_stdout_decision("{\"decision\":\"Deny\"}")
+    assert c
+    let (d, _rd): (bool, str) = hooks.pre_stdout_decision("{\"decision\":\"BLOCK\",\"reason\":\"claude\"}")
+    assert d
+    let (e, re): (bool, str) = hooks.pre_stdout_decision("{\"decision\":\"block\",\"reason\":\"claude2\"}")
+    assert e
+    assert re == "claude2"
+    let (f, _rf): (bool, str) = hooks.pre_stdout_decision("{\"decision\":\"Allow\"}")
+    assert !f
+    let (g, _rg): (bool, str) = hooks.pre_stdout_decision("{\"decision\":\"APPROVE\"}")
+    assert !g
+    // Unrecognized / non-string decision values deny malformed.
+    let (h, rh): (bool, str) = hooks.pre_stdout_decision("{\"decision\":\"maybe\"}")
+    assert h
+    assert rh == "malformed hook decision"
+    let (i2, _ri): (bool, str) = hooks.pre_stdout_decision("{\"decision\":42}")
+    assert i2
+    // Object with neither key allows; plain text allows (documented).
+    let (j, _rj): (bool, str) = hooks.pre_stdout_decision("{\"note\":\"hi\"}")
+    assert !j
+}
+
+test "pre_stdout_decision extracts the last JSON object after log lines" {
+    let (d1, r1): (bool, str) = hooks.pre_stdout_decision("hook log line\nanother {not json}\n{\"continue\":false,\"reason\":\"late-nope\"}")
+    assert d1
+    assert r1 == "late-nope"
+    let (d2, _r2): (bool, str) = hooks.pre_stdout_decision("some log {draft}\n{\"decision\":\"allow\"}")
+    assert !d2
+    let (d3, _r3): (bool, str) = hooks.pre_stdout_decision("log only, no json object here")
+    assert !d3
+    let (d4, r4): (bool, str) = hooks.pre_stdout_decision("{\"continue\":\"false\"}\nlog after")
+    assert d4
+    assert r4 == "malformed hook decision"
 }
 
 test "run_pre_hooks feeds the stdin payload and allows a silent hook" {
