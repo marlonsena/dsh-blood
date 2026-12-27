@@ -11,6 +11,57 @@ priv fn err_outcome(message: str) -> tools.Outcome {
     tools.Outcome { text: message.clone(), is_error: true }
 }
 
+/// Hard caps on model-supplied file payloads (review finding 26): a write
+/// body or an edit result past these sizes is refused, not written.
+pub const tools.MAX_WRITE_BYTES: u64 = 4194304u64;
+pub const tools.MAX_EDIT_BYTES: u64 = 8388608u64;
+
+/// Workspace confinement (review finding 2): canonicalize `root` and the
+/// target with `Fs.resolve` (folds `.`/`..` and expands symlinks, keeping
+/// missing trailing components folded after the resolved prefix), then
+/// require the target to be the root or inside it. Absolute targets are
+/// checked the same way, so outside-root absolute paths and symlink escapes
+/// are rejected too. Residual risk: a symlink swapped in after resolution
+/// (TOCTOU between check and open) is not re-checked; the canonical path
+/// is used for the actual I/O, which narrows but does not close that race.
+pub fn tools.resolve_rooted(root: str, file_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let candidate: str = if std.path.is_abs(file_path.clone()) {
+        file_path.clone()
+    } else {
+        std.path.join(root.clone(), file_path.clone())
+    }
+    let root_canon: str = match try std.sys.Fs.resolve(root.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return Result.Err("Error: cannot resolve workspace root ${root}"),
+    }
+    let target: str = match try std.sys.Fs.resolve(candidate.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return Result.Err("Error: cannot resolve path ${file_path}"),
+    }
+    let prefix: str = if root_canon == "/" {
+        "/".clone()
+    } else {
+        let p: str = root_canon.clone()
+        p.push("/")
+        p
+    }
+    if target == root_canon || target.starts_with(prefix.clone()) {
+        Result.Ok(target)
+    } else {
+        Result.Err("Error: path ${file_path} escapes workspace root ${root}")
+    }
+}
+
+/// Legacy unrooted calls pass root "" and skip confinement (their historic
+/// behavior); rooted calls always pass a non-empty root.
+priv fn resolve_maybe(root: str, file_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if root.len() == 0u64 {
+        Result.Ok(file_path.clone())
+    } else {
+        tools.resolve_rooted(root.clone(), file_path.clone())
+    }
+}
+
 priv fn read_file_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
     try {
         Result.Ok(std.sys.Fs.read_text(path)?)
@@ -20,7 +71,11 @@ priv fn read_file_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
-pub fn tools.read(file_path: str, offset: u64, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
+priv fn tools.read_core(root: str, requested: str, offset: u64, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
+    let file_path: str = match tools.resolve_maybe(root.clone(), requested.clone()) {
+        .Err(message) => return tools.err_outcome(message.clone()),
+        .Ok(p) => p,
+    }
     if file_path.trim().len() == 0u64 {
         return tools.err_outcome("Error: file_path is required")
     }
@@ -55,9 +110,29 @@ pub fn tools.read(file_path: str, offset: u64, limit: u64) -> tools.Outcome need
     }
 }
 
-pub fn tools.write(file_path: str, content: str) -> tools.Outcome needs { std.sys.Fs } {
+pub fn tools.read(file_path: str, offset: u64, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
+    tools.read_core("".clone(), file_path.clone(), offset, limit)
+}
+
+/// Confined read: `file_path` (relative or absolute) must resolve inside
+/// `root`. An empty root is refused rather than silently unconfined.
+pub fn tools.read_in_root(root: str, file_path: str, offset: u64, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
+    if root.trim().len() == 0u64 {
+        return tools.err_outcome("Error: workspace root is required")
+    }
+    tools.read_core(root.clone(), file_path.clone(), offset, limit)
+}
+
+priv fn tools.write_core(root: str, requested: str, content: str) -> tools.Outcome needs { std.sys.Fs } {
+    let file_path: str = match tools.resolve_maybe(root.clone(), requested.clone()) {
+        .Err(message) => return tools.err_outcome(message.clone()),
+        .Ok(p) => p,
+    }
     if file_path.trim().len() == 0u64 {
         return tools.err_outcome("Error: file_path is required")
+    }
+    if content.len() > tools.MAX_WRITE_BYTES {
+        return tools.err_outcome("Error: content exceeds maximum write size of ${tools.MAX_WRITE_BYTES} bytes")
     }
     let existed: bool = match try std.sys.Fs.exists(file_path.clone()) {
         .Ok(b) => b,
@@ -81,12 +156,29 @@ pub fn tools.write(file_path: str, content: str) -> tools.Outcome needs { std.sy
     }
 }
 
-pub fn tools.edit(
-    file_path: str,
+pub fn tools.write(file_path: str, content: str) -> tools.Outcome needs { std.sys.Fs } {
+    tools.write_core("".clone(), file_path.clone(), content.clone())
+}
+
+/// Confined write: `file_path` must resolve inside `root`.
+pub fn tools.write_in_root(root: str, file_path: str, content: str) -> tools.Outcome needs { std.sys.Fs } {
+    if root.trim().len() == 0u64 {
+        return tools.err_outcome("Error: workspace root is required")
+    }
+    tools.write_core(root.clone(), file_path.clone(), content.clone())
+}
+
+priv fn tools.edit_core(
+    root: str,
+    requested: str,
     old_string: str,
     new_string: str,
     replace_all: bool,
 ) -> tools.Outcome needs { std.sys.Fs } {
+    let file_path: str = match tools.resolve_maybe(root.clone(), requested.clone()) {
+        .Err(message) => return tools.err_outcome(message.clone()),
+        .Ok(p) => p,
+    }
     if file_path.trim().len() == 0u64 {
         return tools.err_outcome("Error: file_path is required")
     }
@@ -119,6 +211,9 @@ pub fn tools.edit(
                 u.push(text[idx + old_string.len()..text.len()].clone())
                 u
             }
+            if updated.len() > tools.MAX_EDIT_BYTES {
+                return tools.err_outcome("Error: edited content exceeds maximum size of ${tools.MAX_EDIT_BYTES} bytes")
+            }
             let failure: Option<str> = try {
                 std.sys.write_text(file_path.clone(), updated.clone())?
                 Option.None
@@ -138,6 +233,29 @@ pub fn tools.edit(
             }
         },
     }
+}
+
+pub fn tools.edit(
+    file_path: str,
+    old_string: str,
+    new_string: str,
+    replace_all: bool,
+) -> tools.Outcome needs { std.sys.Fs } {
+    tools.edit_core("".clone(), file_path.clone(), old_string.clone(), new_string.clone(), replace_all)
+}
+
+/// Confined edit: `file_path` must resolve inside `root`.
+pub fn tools.edit_in_root(
+    root: str,
+    file_path: str,
+    old_string: str,
+    new_string: str,
+    replace_all: bool,
+) -> tools.Outcome needs { std.sys.Fs } {
+    if root.trim().len() == 0u64 {
+        return tools.err_outcome("Error: workspace root is required")
+    }
+    tools.edit_core(root.clone(), file_path.clone(), old_string.clone(), new_string.clone(), replace_all)
 }
 
 pub fn tools.specs() -> Vec<wire.ToolSpec> {
@@ -230,5 +348,66 @@ test "edit enforces exactly one occurrence and replace_all replaces every one" {
         assert std.sys.Fs.read_text(path.clone())? == "cc dd cc"
         let same: tools.Outcome = tools.edit(path.clone(), "dd", "dd", false)
         assert same.is_error
+    }
+}
+
+test "rooted tools confine read write and edit to the workspace root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-tools-confine")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let inside: str = std.path.join(root.clone(), "a.txt")
+        std.sys.write_text(inside.clone(), "inside-body")?
+        let outside: str = std.path.join(td.path(), "outside.txt")
+        std.sys.write_text(outside.clone(), "outside-body")?
+        // In-root relative and absolute reads pass.
+        let rel: tools.Outcome = tools.read_in_root(root.clone(), "a.txt", 1u64, 10u64)
+        assert !rel.is_error
+        assert rel.text.contains("inside-body")
+        let abs: tools.Outcome = tools.read_in_root(root.clone(), inside.clone(), 1u64, 10u64)
+        assert !abs.is_error
+        // ../ escape and absolute outside path are rejected.
+        let escape_rel: tools.Outcome = tools.read_in_root(root.clone(), "../outside.txt", 1u64, 10u64)
+        assert escape_rel.is_error
+        assert escape_rel.text.contains("escapes workspace root")
+        let escape_abs: tools.Outcome = tools.read_in_root(root.clone(), outside.clone(), 1u64, 10u64)
+        assert escape_abs.is_error
+        // Symlink inside the root pointing outside is rejected.
+        let link: str = std.path.join(root.clone(), "link.txt")
+        std.sys.Fs.symlink(outside.clone(), link.clone())?
+        let via_link: tools.Outcome = tools.read_in_root(root.clone(), link.clone(), 1u64, 10u64)
+        assert via_link.is_error
+        // Write escape is rejected and creates nothing; in-root write passes.
+        let w_escape: tools.Outcome = tools.write_in_root(root.clone(), "../evil.txt", "evil")
+        assert w_escape.is_error
+        assert !std.sys.Fs.exists(std.path.join(td.path(), "evil.txt"))?
+        let w_ok: tools.Outcome = tools.write_in_root(root.clone(), "b.txt", "bee")
+        assert !w_ok.is_error
+        assert std.sys.Fs.read_text(std.path.join(root.clone(), "b.txt"))? == "bee"
+        // Edit escape is rejected; in-root edit passes.
+        let e_escape: tools.Outcome = tools.edit_in_root(root.clone(), "../outside.txt", "outside-body", "pwned", false)
+        assert e_escape.is_error
+        assert std.sys.Fs.read_text(outside.clone())? == "outside-body"
+        let e_ok: tools.Outcome = tools.edit_in_root(root.clone(), "a.txt", "inside-body", "changed", false)
+        assert !e_ok.is_error
+        assert std.sys.Fs.read_text(inside.clone())? == "changed"
+        // Empty root is refused, never silently unconfined.
+        let no_root: tools.Outcome = tools.read_in_root("", "a.txt", 1u64, 10u64)
+        assert no_root.is_error
+    }
+}
+
+test "write rejects absurd content size" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-tools-bigwrite")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let big: str = "x"
+        while big.len() < tools.MAX_WRITE_BYTES + 1u64 {
+            big.push(big.clone())
+        }
+        let out: tools.Outcome = tools.write_in_root(td.path(), "big.txt", big.clone())
+        assert out.is_error
+        assert !std.sys.Fs.exists(std.path.join(td.path(), "big.txt"))?
     }
 }

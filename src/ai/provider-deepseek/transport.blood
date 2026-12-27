@@ -3,7 +3,18 @@
 /// output preserved), credentials and body in 0600 files inside a private
 /// 0700 temp dir (paths in argv only, never the secret), child env reduced
 /// to a whitelist that excludes DEEPSEEK_API_KEY, HTTP status from a
-/// trailing -w marker. Retry lives here as a thin loop over the pure policy.
+/// trailing -w marker, Retry-After from a -D header dump in the same
+/// private dir. Hardening (REVIEW-code-2026-12-26 findings 6-14):
+/// CR/LF/control chars in config values are rejected before any file is
+/// written, base_url must be https (http only for loopback mock servers),
+/// `-q` is the first curl argv and HOME stays out of the child env, secret
+/// files are created 0600 atomically (open_mode_os + CreateNew) before any
+/// secret byte is written, the temp dir carries an OS-random suffix, and
+/// cleanup failures propagate in the attempt error instead of being
+/// swallowed (main prints that error to stderr). Idle timeout
+/// is 300s between chunks (per-read); residual: a slow-drip stream that
+/// sends at least one chunk per 300s window never trips it within one
+/// attempt (no total wall-clock deadline by design here).
 namespace deepseek
 
 pub const deepseek.STATUS_MARKER: str = "__DSH_BLOOD_HTTP__:";
@@ -28,6 +39,83 @@ priv fn config_quote(s: str) -> str {
     }
 }
 
+/// A curl-config value is clean only when it carries no control bytes:
+/// CR/LF would break out of the quoted config string and inject extra
+/// directives (output=, header=, url=, insecure, proxy=). Rejection is
+/// the policy; config_quote escaping alone is not trusted for controls.
+pub fn deepseek.config_value_clean(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when every value that lands in the curl config file is clean.
+pub fn deepseek.curl_config_values_clean(api_key: str, url: str, body_path: str) -> bool {
+    deepseek.config_value_clean(api_key) && deepseek.config_value_clean(url) && deepseek.config_value_clean(body_path)
+}
+
+priv fn host_of(base_url: str, scheme_len: u64) -> str {
+    let rest: str = base_url[scheme_len..base_url.len()].clone()
+    let end: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 58u8 {
+            end = i
+            break
+        }
+    }
+    // Bracketed IPv6 ([::1]): the colon scan above would cut inside the
+    // brackets, so take everything through the closing bracket instead.
+    if rest.starts_with("[") {
+        for i in 0u64..rest.len() {
+            if rest.byte(i) == 93u8 {
+                return rest[0u64..i + 1u64].clone()
+            }
+        }
+        return rest.clone()
+    }
+    rest[0u64..end].clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Scheme policy: https everywhere, except http to a loopback host
+/// (127.0.0.1, localhost, [::1]) so local mock servers keep working.
+/// Anything else (http on a real host, missing/other scheme) is rejected
+/// before spawn: the Authorization header must never ride cleartext to a
+/// non-loopback peer.
+pub fn deepseek.base_url_allowed(base_url: str) -> bool {
+    if !deepseek.config_value_clean(base_url) {
+        return false
+    }
+    if base_url.starts_with("https://") {
+        return deepseek.host_of(base_url, 8u64).len() > 0u64
+    }
+    if base_url.starts_with("http://") {
+        let host: str = deepseek.ascii_lower(deepseek.host_of(base_url, 7u64))
+        return host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+    }
+    false
+}
+
 pub fn deepseek.build_curl_config(api_key: str, url: str, body_path: str) -> str {
     let out: str = "url = \""
     out.push(deepseek.config_quote(url))
@@ -39,12 +127,21 @@ pub fn deepseek.build_curl_config(api_key: str, url: str, body_path: str) -> str
     out
 }
 
-pub fn deepseek.curl_argv(config_path: str) -> Vec<str> {
+/// `-q` is always the FIRST argv: curl must not read ~/.curlrc before the
+/// -K config. HOME is also kept out of the child env (see env_whitelisted),
+/// so -q is defense in depth rather than the only guard; curl still works
+/// without HOME because CA trust comes from the system bundle (plus any
+/// SSL_CERT_FILE/SSL_CERT_DIR the operator deliberately exports).
+/// `-D dump` captures response headers (Retry-After) into the private dir.
+pub fn deepseek.curl_argv(config_path: str, dump_path: str) -> Vec<str> {
     let args: Vec<str> = Vec.new()
+    args.push("-q")
     args.push("-N")
     args.push("-sS")
     args.push("-K")
     args.push(config_path.clone())
+    args.push("-D")
+    args.push(dump_path.clone())
     args.push("-w")
     args.push("\n__DSH_BLOOD_HTTP__:%{http_code}\n")
     args
@@ -53,7 +150,6 @@ pub fn deepseek.curl_argv(config_path: str) -> Vec<str> {
 priv fn env_whitelisted(key: str) -> bool {
     match key {
         "PATH" => true,
-        "HOME" => true,
         "TMPDIR" => true,
         "LANG" => true,
         "LC_ALL" => true,
@@ -93,32 +189,221 @@ pub fn deepseek.minimal_env(pairs: Vec<(str, str)>) -> Vec<str> {
 
 /// Splits the trailing curl -w status marker off the captured stream.
 /// Returns (status, body-before-marker); status 0 means no marker was found.
+/// Byte-based: the scan runs over raw bytes, never str slices at arbitrary
+/// offsets, so multibyte content (CJK, emoji) in the body cannot trap on a
+/// non-char-boundary index. The LAST marker wins (curl appends the real
+/// marker after all body bytes).
 pub fn deepseek.parse_status_marker(text: str) -> (u64, str) {
-    let marker: str = deepseek.STATUS_MARKER
-    let pos: u64 = text.len()
-    let found: bool = false
-    for i in 0u64..text.len() {
-        if text[i..text.len()].starts_with(marker) {
-            pos = i
-            found = true
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let marker: Vec<u8> = std.bytes.of_str(deepseek.STATUS_MARKER)
+    let n: u64 = bytes.len()
+    let mlen: u64 = marker.len()
+    let pos: i64 = -1i64
+    if mlen > 0u64 && n >= mlen {
+        let i: u64 = n - mlen
+        while true {
+            let j: u64 = 0u64
+            let hit: bool = true
+            while j < mlen {
+                if bytes[i + j] != marker[j] {
+                    hit = false
+                    break
+                }
+                j = j + 1u64
+            }
+            if hit {
+                pos = i.to_i64()
+                break
+            }
+            if i == 0u64 {
+                break
+            }
+            i = i - 1u64
         }
     }
-    if !found {
+    if pos < 0i64 {
         return (0u64, text.clone())
     }
-    let start: u64 = pos + marker.len()
+    let start: u64 = pos.to_u64() + mlen
     let end: u64 = start
-    while end < text.len() && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
+    while end < n && bytes[end] >= 48u8 && bytes[end] <= 57u8 {
         end = end + 1u64
     }
-    let digits: str = text[start..end].clone()
+    if end == start {
+        return (0u64, text.clone())
+    }
+    let digits: Vec<u8> = bytes.slice(start, end)
     let status: u64 = try {
-        std.num.parse_u64(digits)?
+        std.num.parse_u64(std.text.from_utf8_lossy(digits.view_of()))?
     } catch {
         std.Malformed { .. } => 0u64,
         std.Overflow { .. } => 0u64,
     }
-    (status, text[0u64..pos].clone())
+    (status, std.text.from_utf8_lossy(bytes.slice(0u64, pos.to_u64()).view_of()))
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm); valid for
+/// the post-1970 four-digit years a real HTTP-date carries.
+priv fn days_from_civil(y0: i64, m0: i64, d0: i64) -> i64 {
+    let y: i64 = if m0 <= 2i64 { y0 - 1i64 } else { y0 }
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m0 > 2i64 { m0 - 3i64 } else { m0 + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d0 - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn digits_at(s: str, start: u64, len: u64) -> i64 {
+    let v: i64 = 0i64
+    for i in start..start + len {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return -1i64
+        }
+        v = v * 10i64 + (b - 48u8).to_i64()
+    }
+    v
+}
+
+priv fn month_at(s: str, start: u64) -> i64 {
+    // IMF-fixdate month names, ASCII case-insensitive on the first letter
+    // canonical form servers actually send (Jan..Dec).
+    let names: Vec<str> = Vec.new()
+    names.push("Jan")
+    names.push("Feb")
+    names.push("Mar")
+    names.push("Apr")
+    names.push("May")
+    names.push("Jun")
+    names.push("Jul")
+    names.push("Aug")
+    names.push("Sep")
+    names.push("Oct")
+    names.push("Nov")
+    names.push("Dec")
+    if start + 3u64 > s.len() {
+        return -1i64
+    }
+    let tri: str = s[start..start + 3u64].clone()
+    for i in 0u64..12u64 {
+        if tri == names[i] {
+            return i.to_i64() + 1i64
+        }
+    }
+    -1i64
+}
+
+/// IMF-fixdate ("Wed, 21 Oct 2015 07:28:00 GMT") to epoch seconds. The
+/// weekday token is not validated (servers vary); field separators are.
+priv fn http_date_epoch_s(s: str) -> i64 {
+    //                     11111111112222222222
+    //           01234567890123456789012345678
+    //           Wed, 21 Oct 2015 07:28:00 GMT
+    if s.len() != 29u64 {
+        return -1i64
+    }
+    if s.byte(3u64) != 44u8 || s.byte(4u64) != 32u8 || s.byte(7u64) != 32u8 || s.byte(11u64) != 32u8 || s.byte(16u64) != 32u8 || s.byte(19u64) != 58u8 || s.byte(22u64) != 58u8 || s.byte(25u64) != 32u8 {
+        return -1i64
+    }
+    let day: i64 = deepseek.digits_at(s, 5u64, 2u64)
+    let mon: i64 = deepseek.month_at(s, 8u64)
+    let year: i64 = deepseek.digits_at(s, 12u64, 4u64)
+    let hh: i64 = deepseek.digits_at(s, 17u64, 2u64)
+    let mm: i64 = deepseek.digits_at(s, 20u64, 2u64)
+    let ss: i64 = deepseek.digits_at(s, 23u64, 2u64)
+    if day < 1i64 || day > 31i64 || mon < 1i64 || mon > 12i64 || year < 1970i64 || hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 60i64 {
+        return -1i64
+    }
+    deepseek.days_from_civil(year, mon, day) * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
+}
+
+/// Retry-After value to delay ms, per SPEC-motor 1.4: an all-digits value
+/// is delta-seconds; anything else is tried as an HTTP-date (IMF-fixdate
+/// form) minus now. Non-positive or unparseable yields None (no provider
+/// delay; local backoff applies in the retry policy).
+pub fn deepseek.parse_retry_after_ms(value: str, now_epoch_s: i64) -> Option<u64> {
+    let v: str = value.trim().clone()
+    if v.len() == 0u64 {
+        return Option.None
+    }
+    let all_digits: bool = true
+    for i in 0u64..v.len() {
+        let b: u8 = v.byte(i)
+        if b < 48u8 || b > 57u8 {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits {
+        let secs: i64 = deepseek.digits_at(v, 0u64, v.len())
+        if secs < 0i64 {
+            return Option.None
+        }
+        if secs > 9007199254740991i64 {
+            return Option.Some { value: 18446744073709551615u64 }
+        }
+        return Option.Some { value: (secs * 1000i64).to_u64() }
+    }
+    let at: i64 = deepseek.http_date_epoch_s(v)
+    if at < 0i64 {
+        return Option.None
+    }
+    let diff: i64 = at - now_epoch_s
+    if diff <= 0i64 {
+        return Option.None
+    }
+    Option.Some { value: (diff * 1000i64).to_u64() }
+}
+
+priv fn header_name_is(line: str, name: str) -> bool {
+    if line.len() < name.len() + 1u64 {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = line.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            b = b + 32u8
+        }
+        if b != name.byte(i) {
+            return false
+        }
+    }
+    line.byte(name.len()) == 58u8
+}
+
+/// Extracts retry-after from a curl -D header dump (may hold several
+/// response blocks; the last retry-after wins). Pure over the dump text.
+pub fn deepseek.retry_after_from_dump(dump: str, now_epoch_s: i64) -> Option<u64> {
+    let out: Option<u64> = Option.None
+    for line in dump.split("\n") {
+        let t: str = line.clone()
+        if deepseek.header_name_is(t, "retry-after") {
+            match deepseek.parse_retry_after_ms(t["retry-after".len() + 1u64..t.len()].clone(), now_epoch_s) {
+                .Some(ms) => out = Option.Some { value: ms },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+/// Reads at most `cap` bytes from the start of `path`; None on any failure.
+/// The dump file is server-influenced (curl wrote the headers), so the read
+/// is capped instead of trusting the file size.
+priv fn read_capped(path: str, cap: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, 0u64, cap, mut buf)
+    std.sys.Fs.close_quiet(move fd)
+    match r {
+        .Ok(_) => Option.Some { value: buf.view_of().to_vec() },
+        .Err(_) => Option.None,
+    }
 }
 
 pub fn deepseek.http_error_kind(status: u64) -> deepseek.ErrKind {
@@ -140,7 +425,11 @@ priv fn transport_fail(message: str) -> deepseek.ProviderError {
 }
 
 priv fn write_private_file(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    // Atomic 0600 at creation (open_mode_os mode bits + O_EXCL via
+    // CreateNew): the file never exists at a looser mode, and no secret
+    // byte is written before the explicit chmod below re-asserts 0600.
+    // The 0700 parent dir is the second layer, not the only one.
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.CreateNew, 384u32)?
     try {
         std.sys.set_file_mode(fd, 384u32)?
         std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
@@ -153,19 +442,38 @@ priv fn write_private_file(path: str, text: str) -> () needs { std.sys.Fs } fail
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
-    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+/// Best-effort removal, retried once. Returns Some(warning) on failure:
+/// the dir holds the API-key config, so the caller must surface it (folded
+/// into the attempt error), never swallow it silently. This layer does not
+/// take a Stdio need just to log: the propagated error is what main prints
+/// to stderr, and taking Stdio here would force a signature change on
+/// agent.run_once outside this cluster's write scope.
+priv fn cleanup_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir.clone())
     match r {
-        .Ok(_) => (),
-        .Err(_) => (),
+        .Ok(_) => Option.None,
+        .Err(_) => {
+            let r2: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir.clone())
+            match r2 {
+                .Ok(_) => Option.None,
+                .Err(e) => Option.Some { value: "cannot remove private temp dir ${dir} (${e.path}); curl config with credentials may remain on disk, remove it manually" },
+            }
+        },
     }
 }
 
+/// Private temp dir: absolute TMPDIR only (a relative/symlinked value is
+/// ignored in favor of /tmp), 0700 at creation, unpredictable name
+/// (pid + wall clock + the OS nonce from Fs.temp_seed, the same entropy
+/// write_atomic seeds sibling temp names with; a std.sys.Random need
+/// would force a signature change on agent.run_once, outside this
+/// cluster). Squatted names fail Exists and the loop redraws instead
+/// of dying across all retries.
 priv fn make_private_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
     let base: str = "/tmp"
     match std.sys.Env.var("TMPDIR") {
         .Some(s) => {
-            if s.len() > 0u64 {
+            if s.len() > 0u64 && s.starts_with("/") {
                 base = s
             }
         },
@@ -174,17 +482,31 @@ priv fn make_private_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     while base.len() > 1u64 && base.ends_with("/") {
         base = base[0u64..base.len() - 1u64].clone()
     }
-    let name: str = "dsh-blood-"
-    name.push_u64(std.sys.Process.pid().to_u64())
-    name.push("-")
-    name.push_u64(std.sys.Clock.now())
-    let dir: str = std.path.join(base, name)
-    try {
-        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
-    } catch {
-        std.sys.IoError { path } => fail transport_fail("cannot create private temp dir: ${path}"),
+    let tries: u64 = 0u64
+    while tries < 16u64 {
+        let name: str = "dsh-blood-"
+        name.push_u64(std.sys.Process.pid().to_u64())
+        name.push("-")
+        name.push_u64(std.sys.Clock.now())
+        name.push("-")
+        let seed: (i32, u64) = std.sys.Fs.temp_seed(name.clone())
+        name.push_u64(seed.1 % 1000000007u64)
+        name.push("-")
+        name.push_u64(tries)
+        let dir: str = std.path.join(base, name)
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
+        match made {
+            .Ok(_) => return dir,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.Exists {
+                    tries = tries + 1u64
+                } else {
+                    fail transport_fail("cannot create private temp dir: ${e.path}")
+                }
+            },
+        }
     }
-    dir
+    fail transport_fail("cannot create private temp dir: name collisions exhausted")
 }
 
 priv fn map_sse_error(e: wire.SseError) -> deepseek.ProviderError {
@@ -192,11 +514,12 @@ priv fn map_sse_error(e: wire.SseError) -> deepseek.ProviderError {
         wire.SseError.StreamClosed => deepseek.ProviderError { kind: deepseek.ErrKind.StreamClosed, message: "SSE stream ended without [DONE]" },
         wire.SseError.Truncated => deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "SSE stream truncated (unterminated event at EOF)" },
         wire.SseError.Malformed { message } => deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: message.clone() },
+        wire.SseError.Oversized { message } => deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: message.clone() },
         wire.SseError.EmptyResponse => deepseek.ProviderError { kind: deepseek.ErrKind.EmptyResponse, message: "empty completion" },
     }
 }
 
-priv fn http_error(status: u64, body: str, stderr: str) -> deepseek.ProviderError {
+priv fn http_error(status: u64, body: str, stderr: str, retry_after_ms: Option<u64>) -> deepseek.ProviderError {
     let message: str = body.clone()
     let parsed: Option<std.json.Value> = try {
         Option.Some { value: std.json.decode<std.json.Value>(body)? }
@@ -233,7 +556,7 @@ priv fn http_error(status: u64, body: str, stderr: str) -> deepseek.ProviderErro
     if message.len() == 0u64 {
         message = "HTTP ${status}"
     }
-    deepseek.ProviderError { kind: deepseek.http_error_kind(status), message, status }
+    deepseek.ProviderError { kind: deepseek.http_error_kind(status), message, status, retry_after_ms }
 }
 
 priv fn attempt_files(
@@ -251,6 +574,7 @@ priv fn attempt_files(
     }
     let body_path: str = std.path.join(dir, "body.json")
     let config_path: str = std.path.join(dir, "curl.conf")
+    let dump_path: str = std.path.join(dir, "headers.dump")
     try {
         deepseek.write_private_file(body_path.clone(), body)?
     } catch {
@@ -261,6 +585,12 @@ priv fn attempt_files(
         url = url[0u64..url.len() - 1u64].clone()
     }
     url.push("/chat/completions")
+    // Last line of defense at the config write: no control bytes may
+    // reach the curl config (base_url/api_key were already checked in
+    // attempt_once; body_path derives from TMPDIR, so check it too).
+    if !deepseek.curl_config_values_clean(api_key.clone(), url.clone(), body_path.clone()) {
+        fail deepseek.ProviderError { kind: deepseek.ErrKind.InvalidRequest, message: "curl config value contains CR/LF/control characters; refusing to write config" }
+    }
     let config: str = deepseek.build_curl_config(api_key, url, body_path.clone())
     try {
         deepseek.write_private_file(config_path.clone(), config)?
@@ -268,7 +598,7 @@ priv fn attempt_files(
         std.sys.IoError { path } => fail transport_fail("cannot write curl config file: ${path}"),
     }
     let cmd: std.sys.Command = std.sys.command(t.curl_path.clone())
-    for a in deepseek.curl_argv(config_path.clone()) {
+    for a in deepseek.curl_argv(config_path.clone(), dump_path.clone()) {
         std.sys.arg(mut cmd, a)
     }
     cmd.env = Option.Some { value: deepseek.minimal_env(std.sys.Env.vars()) }
@@ -284,6 +614,10 @@ priv fn attempt_files(
     let read_err: Option<deepseek.ProviderError> = Option.None
     while true {
         let before: u64 = raw.len()
+        // Idle timeout: 300s between chunks (per read, resets on every
+        // chunk). Residual slow-drip risk is accepted and documented in
+        // the file header: a peer sending tiny chunks inside each window
+        // keeps one attempt alive indefinitely.
         let n: u64 = try {
             child.read_stdout_within(mut raw, 300_000_000_000u64)?
         } catch {
@@ -345,12 +679,18 @@ priv fn attempt_files(
     }
     let raw_text: str = std.text.from_utf8_lossy(raw.view_of())
     let (status, body_text): (u64, str) = deepseek.parse_status_marker(raw_text)
+    // Retry-After from the -D header dump, read capped (server-influenced
+    // size); missing/unreadable dump simply means no provider delay.
+    let retry_after: Option<u64> = match deepseek.read_capped(dump_path.clone(), 65536u64) {
+        .Some(bytes) => deepseek.retry_after_from_dump(std.text.from_utf8_lossy(bytes.view_of()), std.sys.Clock.wall().ns / 1000000000i64),
+        .None => Option.None,
+    }
     if status == 0u64 {
         let detail: str = out.stderr.clone()
         fail transport_fail(if detail.len() > 0u64 { "curl failed without HTTP status: ${detail}" } else { "curl failed without HTTP status" })
     }
     if status >= 400u64 {
-        fail deepseek.http_error(status, body_text, out.stderr.clone())
+        fail deepseek.http_error(status, body_text, out.stderr.clone(), retry_after)
     }
     try {
         wire.SseParser.finish(parser.clone())?
@@ -371,15 +711,34 @@ priv fn attempt_once(
     messages: Vec<wire.WireMessage>,
     tools: Vec<wire.ToolSpec>,
 ) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
+    // Pre-spawn policy gate: scheme allowlist + CR/LF/control rejection
+    // for api key, base_url and model. Runs before any temp file exists,
+    // and fails non-retryable so misconfiguration cannot burn 5 attempts.
+    if !deepseek.base_url_allowed(t.base_url.clone()) {
+        fail deepseek.ProviderError { kind: deepseek.ErrKind.InvalidRequest, message: "base_url must start with https:// (http:// allowed only for loopback hosts 127.0.0.1, localhost, [::1])" }
+    }
+    if !deepseek.config_value_clean(api_key.clone()) || !deepseek.config_value_clean(cfg.model.clone()) {
+        fail deepseek.ProviderError { kind: deepseek.ErrKind.InvalidRequest, message: "api key or model contains CR/LF/control characters; refusing to build curl config" }
+    }
     let dir: str = deepseek.make_private_dir()?
     let done: wire.Assembled = try {
         let d: wire.Assembled = deepseek.attempt_files(t.clone(), api_key.clone(), cfg.clone(), messages.clone(), tools.clone(), dir.clone())?
-        deepseek.cleanup_dir(dir.clone())
+        // Success path: a cleanup failure still fails loudly (the error
+        // reaches stderr via main) instead of silently leaving the
+        // credential config on disk.
+        match deepseek.cleanup_dir(dir.clone()) {
+            .Some(w) => fail transport_fail(w),
+            .None => (),
+        }
         d
     } catch {
         e => {
-            deepseek.cleanup_dir(dir.clone())
-            fail e
+            // Error path: cleanup failure is folded into the propagated
+            // error message, never swallowed.
+            match deepseek.cleanup_dir(dir.clone()) {
+                .Some(w) => fail deepseek.ProviderError { kind: e.kind, message: "${e.message}; ${w}", status: e.status, retry_after_ms: e.retry_after_ms },
+                .None => fail e,
+            }
         },
     }
     done
@@ -419,13 +778,50 @@ pub fn deepseek.complete(
 }
 
 test "curl argv never contains the API key" {
-    let args: Vec<str> = deepseek.curl_argv("/tmp/x/curl.conf")
+    let args: Vec<str> = deepseek.curl_argv("/tmp/x/curl.conf", "/tmp/x/headers.dump")
     for a in args {
         assert !a.contains("sk-test-secret")
     }
     let config: str = deepseek.build_curl_config("sk-test-secret", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json")
     assert config.contains("Authorization: Bearer sk-test-secret")
     assert config.contains("data-binary = \"@/tmp/x/body.json\"")
+}
+
+test "-q is the first curl argv and header dump is requested" {
+    let args: Vec<str> = deepseek.curl_argv("/tmp/x/curl.conf", "/tmp/x/headers.dump")
+    assert args.len() == 9u64
+    assert args[0u64] == "-q"
+    assert args[1u64] == "-N"
+    assert args[3u64] == "-K"
+    assert args[5u64] == "-D"
+    assert args[6u64] == "/tmp/x/headers.dump"
+}
+
+test "CR LF and control chars in config values are rejected" {
+    assert !deepseek.config_value_clean("sk-\ninjected")
+    assert !deepseek.config_value_clean("sk-\rinjected")
+    assert !deepseek.config_value_clean("https://x.test/\nurl = \"evil\"")
+    assert !deepseek.config_value_clean("tab\there")
+    assert deepseek.config_value_clean("sk-test-secret")
+    assert !deepseek.curl_config_values_clean("sk-\nbad", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json")
+    assert !deepseek.curl_config_values_clean("sk-ok", "https://api.deepseek.com/chat/completions\ninsecure", "/tmp/x/body.json")
+    assert !deepseek.curl_config_values_clean("sk-ok", "https://api.deepseek.com/chat/completions", "/tmp/x\n/body.json")
+    assert deepseek.curl_config_values_clean("sk-ok", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json")
+}
+
+test "https enforced with loopback http exception only" {
+    assert deepseek.base_url_allowed("https://api.deepseek.com")
+    assert deepseek.base_url_allowed("https://api.deepseek.com:8443/v1")
+    assert !deepseek.base_url_allowed("http://api.deepseek.com")
+    assert !deepseek.base_url_allowed("http://127.0.0.1.evil.test")
+    assert deepseek.base_url_allowed("http://127.0.0.1:8080")
+    assert deepseek.base_url_allowed("http://localhost:4317")
+    assert deepseek.base_url_allowed("http://[::1]:4317")
+    assert !deepseek.base_url_allowed("http://[::1")
+    assert !deepseek.base_url_allowed("ftp://api.deepseek.com")
+    assert !deepseek.base_url_allowed("https://")
+    assert !deepseek.base_url_allowed("")
+    assert !deepseek.base_url_allowed("https://api.deepseek.com\ninsecure")
 }
 
 test "minimal env keeps whitelist and drops the API key" {
@@ -438,9 +834,12 @@ test "minimal env keeps whitelist and drops the API key" {
     for e in envs {
         assert !e.contains("sk-test-secret")
         assert !e.contains("DEEPSEEK_API_KEY")
+        assert !e.starts_with("HOME=")
         assert !e.contains("nope")
     }
-    assert envs.len() == 2u64
+    // PATH only: HOME deliberately dropped (-q makes curlrc moot, and
+    // curl works without HOME via the system CA bundle / SSL_CERT_*).
+    assert envs.len() == 1u64
 }
 
 test "status marker splits body and code" {
@@ -450,6 +849,46 @@ test "status marker splits body and code" {
     let (none_status, whole): (u64, str) = deepseek.parse_status_marker("plain")
     assert none_status == 0u64
     assert whole == "plain"
+}
+
+test "status marker is byte-safe around emoji and CJK body content" {
+    let text: str = "data: {\"c\":\"café-😀-你好世界-🚀\"}\n\n\n__DSH_BLOOD_HTTP__:200\n"
+    let (status, body): (u64, str) = deepseek.parse_status_marker(text)
+    assert status == 200u64
+    assert body == "data: {\"c\":\"café-😀-你好世界-🚀\"}\n\n\n"
+    let (s2, b2): (u64, str) = deepseek.parse_status_marker("emoji 😀 only, no marker")
+    assert s2 == 0u64
+    assert b2 == "emoji 😀 only, no marker"
+}
+
+test "retry-after parses delta-seconds and HTTP-date" {
+    let now: i64 = 1445412420i64
+    // 1445412420 = Wed, 21 Oct 2015 07:27:00 GMT; 07:28:00 is 60 s later.
+    match deepseek.parse_retry_after_ms("120", now) {
+        .Some(ms) => assert ms == 120000u64,
+        .None => assert false,
+    }
+    match deepseek.parse_retry_after_ms(" 45 ", now) {
+        .Some(ms) => assert ms == 45000u64,
+        .None => assert false,
+    }
+    match deepseek.parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", 1445412420i64) {
+        .Some(ms) => assert ms == 60000u64,
+        .None => assert false,
+    }
+    assert deepseek.parse_retry_after_ms("Wed, 21 Oct 2015 07:27:00 GMT", 1445412420i64) is Option.None
+    assert deepseek.parse_retry_after_ms("garbage", now) is Option.None
+    assert deepseek.parse_retry_after_ms("", now) is Option.None
+    assert deepseek.parse_retry_after_ms("-5", now) is Option.None
+}
+
+test "retry-after extracted from header dump case-insensitively, last wins" {
+    let dump: str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 9\r\ncontent-length: 3\r\n\r\nHTTP/1.1 429 Again\r\nretry-after: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n"
+    match deepseek.retry_after_from_dump(dump, 1445412420i64) {
+        .Some(ms) => assert ms == 60000u64,
+        .None => assert false,
+    }
+    assert deepseek.retry_after_from_dump("HTTP/1.1 200 OK\r\n\r\n", 1445412420i64) is Option.None
 }
 
 test "http error kind mapping follows the spec table" {

@@ -78,15 +78,30 @@ pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
     }
 }
 
-pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+/// Dispatches one tool call confined to `root` (the session workspace):
+/// read/write/edit resolve inside it and bash runs with its cwd inside it.
+/// `run_once` passes its `cwd` parameter here, so the run_once signature
+/// is unchanged for existing callers (acp.blood).
+pub fn agent.dispatch_in_root(root: str, call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let args: agent.ParsedArgs = agent.parse_tool_args(call.arguments.clone())
     match call.name.clone() {
-        "read" => tools.read(args.file_path.clone(), args.offset, args.limit),
-        "write" => tools.write(args.file_path.clone(), args.content.clone()),
-        "edit" => tools.edit(args.file_path.clone(), args.old_string.clone(), args.new_string.clone(), args.replace_all),
-        "bash" => tools.bash(args.command.clone(), args.description.clone(), args.timeout_ms, args.workdir.clone()),
+        "read" => tools.read_in_root(root.clone(), args.file_path.clone(), args.offset, args.limit),
+        "write" => tools.write_in_root(root.clone(), args.file_path.clone(), args.content.clone()),
+        "edit" => tools.edit_in_root(root.clone(), args.file_path.clone(), args.old_string.clone(), args.new_string.clone(), args.replace_all),
+        "bash" => tools.bash_in_root(root.clone(), args.command.clone(), args.description.clone(), args.timeout_ms, args.workdir.clone()),
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
     }
+}
+
+/// Legacy unrooted entry point kept for compatibility: derives the
+/// workspace root from `$PWD`. When PWD is unset the rooted tools refuse
+/// with an error instead of running unconfined.
+pub fn agent.dispatch(call: wire.ToolCall) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let root: str = match std.sys.Env.var("PWD") {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    agent.dispatch_in_root(root.clone(), call.clone())
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -241,9 +256,13 @@ priv fn tool_call_data(step1: u64, call: wire.ToolCall) -> str fails { std.Malfo
 priv fn tool_result_data(step1: u64, call: wire.ToolCall, outcome: tools.Outcome) -> str fails { std.Malformed } {
     let out: str = "{\"turn\":1,\"step\":"
     out.push_u64(step1)
-    out.push(",\"message\":{\"id\":\"msg-tool-")
-    out.push(call.id.clone())
-    out.push("\",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":")
+    // The message id embeds the provider-supplied call id, so it goes
+    // through json_string like every other provider-supplied value here;
+    // a raw interpolation would let a crafted id break out of the string.
+    let msg_id: str = "msg-tool-${call.id}"
+    out.push(",\"message\":{\"id\":")
+    out.push(wire.json_string(msg_id)?)
+    out.push(",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":")
     out.push(wire.json_string(call.id.clone())?)
     out.push("},\"toolCallId\":")
     out.push(wire.json_string(call.id.clone())?)
@@ -280,6 +299,8 @@ priv fn request_header_data(model: str) -> str fails { std.Malformed } {
         out.push(",\"description\":")
         out.push(wire.json_string(s.description)?)
         out.push(",\"parameters\":")
+        // Raw by design: parameters is our own static JSON schema from
+        // tools.specs(), embedded verbatim, never provider-supplied data.
         out.push(s.parameters.clone())
         out.push("}")
         first = false
@@ -346,7 +367,9 @@ pub fn agent.run_once(
             let call: wire.ToolCall = done.calls.get_cloned(ci) ?? wire.ToolCall {}
             let call_seq: u64 = writer.seq
             writer.append("tool/call", agent.now_ms(), agent.tool_call_data(step1, call.clone())?, false, Vec.new())?
-            let outcome: tools.Outcome = agent.dispatch(call.clone())
+            // cwd is the session workspace root: every tool dispatched for
+            // this prompt is confined to it (see dispatch_in_root).
+            let outcome: tools.Outcome = agent.dispatch_in_root(cwd.clone(), call.clone())
             let cites: Vec<u64> = Vec.new()
             cites.push(call_seq)
             writer.append("tool/result", agent.now_ms(), agent.tool_result_data(step1, call.clone(), outcome.clone())?, true, cites)?
@@ -442,5 +465,40 @@ test "compat fixture session writes a v4 zstd session when env root is set" {
         } else {
             assert true
         }
+    }
+}
+
+test "tool_result_data escapes provider supplied call id" {
+    let evil_id: str = "x\",\"injected\":true,\"id\":\"pwn"
+    let call: wire.ToolCall = wire.ToolCall { id: evil_id.clone(), name: "read", arguments: "{}" }
+    let outcome: tools.Outcome = tools.Outcome { text: "body", is_error: false }
+    let result: str = agent.tool_result_data(1u64, call.clone(), outcome)?
+    assert !result.contains("\"injected\":true")
+    let decoded: std.json.Value = std.json.decode<std.json.Value>(result.clone())?
+    let message: str = match agent.aget(decoded.clone(), "message") {
+        .Some(v) => agent.astr(v.clone(), "id"),
+        .None => "",
+    }
+    assert message == "msg-tool-${evil_id}"
+}
+
+test "dispatch_in_root confines read and bash workdir to the root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-confine")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "a.txt"), "inside")?
+        std.sys.write_text(std.path.join(td.path(), "outside.txt"), "outside")?
+        let escape_read: wire.ToolCall = wire.ToolCall { id: "c1", name: "read", arguments: "{\"file_path\":\"../outside.txt\"}" }
+        let out1: tools.Outcome = agent.dispatch_in_root(root.clone(), escape_read.clone())
+        assert out1.is_error
+        let inside_read: wire.ToolCall = wire.ToolCall { id: "c2", name: "read", arguments: "{\"file_path\":\"a.txt\"}" }
+        let out2: tools.Outcome = agent.dispatch_in_root(root.clone(), inside_read.clone())
+        assert !out2.is_error
+        assert out2.text.contains("inside")
+        let escape_bash: wire.ToolCall = wire.ToolCall { id: "c3", name: "bash", arguments: "{\"command\":\"pwd\",\"description\":\"cwd\",\"workdir\":\"/etc\"}" }
+        let out3: tools.Outcome = agent.dispatch_in_root(root.clone(), escape_bash.clone())
+        assert out3.is_error
     }
 }
