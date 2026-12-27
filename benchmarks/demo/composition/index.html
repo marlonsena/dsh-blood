@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1280, height=720" />
+<title>dsh-blood demo (live-measured)</title>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html,body { width:1280px; height:720px; overflow:hidden; background:#0B0E13; }
+body { font-family:"DejaVu Sans", system-ui, sans-serif; color:#E6EDF3; }
+#root { position:relative; width:1280px; height:720px; overflow:hidden; background:#0B0E13; }
+.scene { position:absolute; inset:0; padding:44px 64px 52px; display:flex; flex-direction:column; overflow:hidden; }
+.scene .head { flex:0 0 auto; }
+h1.stitle { font-size:40px; font-weight:700; letter-spacing:-0.01em; line-height:1.15; max-width:1152px; }
+.ssub { font-size:16px; color:#8B98A5; margin-top:8px; max-width:1152px; line-height:1.3; }
+.rule { height:2px; background:#232B38; margin:18px 0 22px; flex:0 0 auto; }
+.footer { margin-top:auto; flex:0 0 auto; display:flex; justify-content:space-between; align-items:baseline;
+  border-top:1px solid #232B38; padding-top:12px; font-size:15px; color:#8B98A5; }
+.cols { display:grid; grid-template-columns:552px 552px; gap:48px; flex:1 1 auto; align-content:stretch; }
+.panel.grow, .grow { flex:1 1 auto; }
+.panel { display:flex; flex-direction:column; background:#12161D; border:1px solid #232B38; border-radius:14px; padding:26px 28px; overflow:hidden; }
+.panel.wide { width:1152px; }
+.clab { font-size:20px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; }
+.clab.off { color:#C65B54; } .clab.blo { color:#3ECF7A; }
+.big { font-size:72px; font-weight:700; line-height:1.05; margin-top:14px; max-width:496px; }
+.big .unit { font-size:30px; font-weight:600; color:#8B98A5; }
+.body { font-size:21px; line-height:1.35; margin-top:12px; max-width:496px; }
+.muted { color:#8B98A5; }
+.note { font-size:15px; line-height:1.35; color:#8B98A5; margin-top:12px; max-width:496px; height:42px; overflow:hidden; }
+.note.wide { max-width:1096px; height:auto; }
+.track { width:496px; height:26px; background:#1C2430; border-radius:8px; margin-top:20px; overflow:hidden; }
+.track.wide { width:1096px; }
+.fill { display:block; width:100%; height:100%; border-radius:8px; }
+.fill.off { background:#C65B54; } .fill.blo { background:#3ECF7A; }
+.chip { display:inline-block; border:1px solid #232B38; background:#12161D; border-radius:10px;
+  padding:14px 20px; font-size:20px; line-height:1.3; margin-right:16px; }
+.chip b { color:#3ECF7A; } .chip .muted { font-size:16px; }
+.mono { font-family:"DejaVu Sans Mono", monospace; font-size:14px; color:#8B98A5;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:496px; }
+.mono.wide { max-width:1096px; }
+.mono.blo { color:#3ECF7A; }
+table.sb { width:1096px; border-collapse:separate; border-spacing:0 6px; }
+table.sb td, table.sb th { font-size:20px; line-height:1.25; padding:6px 12px 6px 0; text-align:left; vertical-align:top; }
+table.sb th { font-size:16px; text-transform:uppercase; letter-spacing:0.06em; color:#8B98A5; }
+table.sb td.o { color:#C65B54; text-align:right; } table.sb td.b { color:#3ECF7A; text-align:right; font-weight:700; }
+table.sb td.r { text-align:right; font-weight:700; width:110px; }
+table.sb td.l { width:420px; max-width:420px; }
+.dots { display:grid; grid-template-columns:repeat(10, 34px); gap:10px; margin-top:18px; width:430px; }
+.dot { width:34px; height:34px; border-radius:50%; background:#3ECF7A; }
+.ratio { font-size:30px; font-weight:700; margin-top:16px; }
+.ratio.blo { color:#3ECF7A; } .ratio.off { color:#C65B54; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="54" data-width="1280" data-height="720">
+<div style="position:absolute; inset:0; background:#0B0E13;"></div>
+
+<section id="title" class="clip scene" data-start="0" data-duration="5" data-track-index="1">
+  <div style="margin-top:96px; max-width:1152px;">
+    <div class="reveal" style="font-size:92px; font-weight:700; color:#3ECF7A; line-height:1.05;">dsh-blood</div>
+    <div class="reveal" style="font-size:38px; margin-top:16px; max-width:900px; line-height:1.25;">DeepSeek Harness motor in Blood</div>
+    <div class="reveal muted" style="font-size:20px; margin-top:14px; max-width:1000px; line-height:1.35;">
+      official DSH (Node) 0.3.0-rc.4 vs dsh-blood 0.1.0 · measured live on this machine</div>
+    <div class="reveal" style="margin-top:36px;">
+      <span class="chip"><b>4.36 MB</b> <span class="muted">single binary</span></span>
+      <span class="chip"><b>435 tests</b> <span class="muted">blood test, live-run</span></span>
+      <span class="chip"><b>best of 5</b> <span class="muted">rounds, disclosed</span></span>
+    </div>
+    <div class="reveal muted" style="font-size:20px; margin-top:36px; max-width:1000px; line-height:1.35;">
+      split-screen benchmark race: startup / memory / kernel counters / density / tools</div>
+  </div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>01 / 08</div></div>
+</section>
+<section id="startup" class="clip scene" data-start="5" data-duration="7" data-track-index="1">
+  <div class="head reveal"><h1 class="stitle">Startup race: --version</h1><div class="ssub">best of 5 rounds · WSL2 · kernel counters where marked</div><div class="rule"></div></div>
+  <div class="cols">
+    <div class="panel reveal">
+      <div class="clab off">Official DSH (Node)</div>
+      <div class="big"><span class="cnt" data-val="177.4" data-dec="1">0.0</span><span class="unit"> ms</span></div>
+      <div class="body muted">median of 10 per round, best round shown</div>
+      <div class="track"><span class="fill off" id="bar-s-off"></span></div>
+      <div class="note">Same job both sides: print the version string and exit.</div>
+    </div>
+    <div class="panel reveal">
+      <div class="clab blo">dsh-blood (Blood)</div>
+      <div class="big" style="color:#3ECF7A;"><span class="cnt" data-val="1.56" data-dec="2">0.00</span><span class="unit"> ms</span></div>
+      <div class="body muted">median of 10 per round, best round shown</div>
+      <div class="track"><span class="fill blo" id="bar-s-blo"></span></div>
+      <div class="ratio blo"><span class="cnt" data-val="114" data-dec="0">0</span>x faster to start</div>
+    </div>
+  </div>
+  <div class="mono" style="margin-top:14px;">best-of-5: min of 5 round-medians per side · wall clock</div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>02 / 08</div></div>
+</section>
+<section id="rss" class="clip scene" data-start="12" data-duration="5" data-track-index="1">
+  <div class="head reveal"><h1 class="stitle">Memory: max RSS printing --version</h1><div class="ssub">best of 5 rounds · WSL2 · kernel counters where marked</div><div class="rule"></div></div>
+  <div class="cols">
+    <div class="panel reveal">
+      <div class="clab off">Official DSH (Node)</div>
+      <div class="big"><span class="cnt" data-val="70.3" data-dec="1">0.0</span><span class="unit"> MB</span></div>
+      <div class="track"><span class="fill off" id="bar-r-off"></span></div>
+      <div class="note">Maximum resident set size via /usr/bin/time -v, median of 3 per round, best of 5.</div>
+    </div>
+    <div class="panel reveal">
+      <div class="clab blo">dsh-blood (Blood)</div>
+      <div class="big" style="color:#3ECF7A;"><span class="cnt" data-val="2.4" data-dec="1">0.0</span><span class="unit"> MB</span></div>
+      <div class="track"><span class="fill blo" id="bar-r-blo"></span></div>
+      <div class="body muted" style="font-size:19px;">doctor: 3.0 MB RSS</div>
+      <div class="ratio blo"><span class="cnt" data-val="29.4" data-dec="1">0.0</span>x less memory</div>
+    </div>
+  </div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>03 / 08</div></div>
+</section>
+<section id="kernel" class="clip scene" data-start="17" data-duration="8" data-track-index="1">
+  <div class="head reveal"><h1 class="stitle">Kernel-grounded counters</h1><div class="ssub">deterministic or kernel-counted · not wall-clock estimates</div><div class="rule"></div></div>
+  <div class="panel wide reveal grow" style="padding:18px 28px;">
+    <table class="sb">
+      <tr><th>Metric</th><th style="text-align:right; color:#C65B54;">Official</th><th style="text-align:right; color:#3ECF7A;">dsh-blood</th><th style="text-align:right;">Ratio</th></tr>
+      <tr style=""><td class="l">syscalls --version (strace -c)</td><td class="o">2,353 (median of 3)</td><td class="b">45</td><td class="r">52x</td></tr>
+      <tr style=""><td class="l">CPU user+sys --version</td><td class="o">210 ms</td><td class="b">0 ms (&lt;10 ms floor)</td><td class="r">≥21x floor</td></tr>
+      <tr style=""><td class="l">on-disk bytes (tree vs binary)</td><td class="o">739,318,962 B</td><td class="b">4,360,584 B</td><td class="r">170x</td></tr>
+      <tr style="border-bottom:none;"><td class="l">20x acp PSS (smaps_rollup)</td><td class="o">2750 MB measured</td><td class="b">6.3 MB</td><td class="r">437x</td></tr>
+    </table>
+    <div class="note wide">Blood identical in 3/3 runs; official median shown. CPU via /usr/bin/time -v: blood 0 ms = &lt;10 ms. PSS fallbacks: 0 pids.</div>
+  </div>
+  <div class="mono wide" style="margin-top:12px;">strace -c totals · /usr/bin/time -v · du -sb installed tree vs stat binary</div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>04 / 08</div></div>
+</section>
+<section id="density" class="clip scene" data-start="25" data-duration="8" data-track-index="1">
+  <div class="head reveal"><h1 class="stitle">Parallel density: 20 servers side by side</h1><div class="ssub">best of 5 rounds · WSL2 · kernel counters where marked</div><div class="rule"></div></div>
+  <div class="cols">
+    <div class="panel reveal">
+      <div class="clab off">Official DSH × 20 (measured)</div>
+      <div class="big" style="font-size:64px;"><span class="cnt" data-val="3971" data-dec="0">0</span><span class="unit"> MB</span></div>
+      <div class="body muted">sum VmRSS, 20 spawned web servers</div>
+      <div class="body">PSS: 2,750 MB</div>
+      <div class="note">Measured, not projected: 20 real web servers spawned and summed from /proc.</div>
+      <div class="mono" style="margin-top:8px;">src: benchmarks/measure_official_density.py</div>
+    </div>
+    <div class="panel reveal">
+      <div class="clab blo">dsh-blood acp × 20 (live)</div>
+      <div class="dots" id="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+      <div class="body" style="margin-top:14px;">VmRSS sum: <b style="color:#3ECF7A;"><span class="cnt" data-val="80.2" data-dec="1">0.0</span> MB</b>
+        · PSS sum: <b style="color:#3ECF7A;"><span class="cnt" data-val="6.3" data-dec="1">0.0</span> MB</b></div>
+      <div class="ratio blo"><span class="cnt" data-val="50" data-dec="0">0</span>x less VmRSS at 20 processes</div>
+      <div class="note">PSS splits shared pages across the set, so it reads far below summed VmRSS.</div>
+    </div>
+  </div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>05 / 08</div></div>
+</section>
+<section id="search" class="clip scene" data-start="33" data-duration="4.5" data-track-index="1">
+  <div class="head reveal"><h1 class="stitle">Tool race: search the repo</h1><div class="ssub">best of 5 rounds · WSL2 · kernel counters where marked</div><div class="rule"></div></div>
+  <div class="cols">
+    <div class="panel reveal">
+      <div class="clab off">GREP -R</div>
+      <div class="big"><span class="cnt" data-val="6.8" data-dec="1">0.0</span><span class="unit"> ms</span></div>
+      <div class="track"><span class="fill off" id="bar-search-l"></span></div>
+      <div class="body muted" style="font-size:19px;">2230 matching lines</div>
+    </div>
+    <div class="panel reveal">
+      <div class="clab blo">bgrep (Blood)</div>
+      <div class="big" style="color:#3ECF7A;"><span class="cnt" data-val="11.8" data-dec="1">0.0</span><span class="unit"> ms</span></div>
+      <div class="track"><span class="fill blo" id="bar-search-r"></span></div>
+      <div class="body muted" style="font-size:19px;">2230 matching lines · match counts equal</div>
+      <div class="ratio off">GREP -R wins this one (0.57x)</div>
+    </div>
+  </div>
+  <div class="mono" style="margin-top:14px;">best of 5 · median of 3/round · small src/ tree</div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>06 / 08</div></div>
+</section>
+<section id="bjq" class="clip scene" data-start="37.5" data-duration="4.5" data-track-index="1">
+  <div class="head reveal"><h1 class="stitle">Tool race: NDJSON filter (80k lines)</h1><div class="ssub">best of 5 rounds · WSL2 · kernel counters where marked</div><div class="rule"></div></div>
+  <div class="cols">
+    <div class="panel reveal">
+      <div class="clab off">jq</div>
+      <div class="big"><span class="cnt" data-val="204.0" data-dec="1">0.0</span><span class="unit"> ms</span></div>
+      <div class="track"><span class="fill off" id="bar-bjq-l"></span></div>
+      <div class="body muted" style="font-size:19px;">39920 records out</div>
+    </div>
+    <div class="panel reveal">
+      <div class="clab blo">bjq (Blood)</div>
+      <div class="big" style="color:#3ECF7A;"><span class="cnt" data-val="21.4" data-dec="1">0.0</span><span class="unit"> ms</span></div>
+      <div class="track"><span class="fill blo" id="bar-bjq-r"></span></div>
+      <div class="body muted" style="font-size:19px;">39920 records out · select(.v&gt;500)</div>
+      <div class="ratio blo">bjq (Blood) 9.55x faster</div>
+    </div>
+  </div>
+  <div class="mono" style="margin-top:14px;">best of 5 · median of 3/round · same NDJSON</div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>06 / 08</div></div>
+</section>
+<section id="score" class="clip scene" data-start="42" data-duration="7" data-track-index="1">
+  <div class="head reveal"><h1 class="stitle">Scoreboard</h1><div class="ssub">best of 5 rounds · WSL2 · kernel counters where marked</div><div class="rule"></div></div>
+  <div class="panel wide reveal grow" style="padding:16px 28px;">
+    <table class="sb">
+      <tr><th>Metric</th><th style="text-align:right; color:#C65B54;">Official</th><th style="text-align:right; color:#3ECF7A;">dsh-blood</th><th style="text-align:right;">Ratio</th></tr>
+      <tr class="srow"><td class="l">startup --version</td><td class="o">177.4 ms</td><td class="b">1.56 ms</td><td class="r">114x</td></tr><tr class="srow"><td class="l">RSS --version</td><td class="o">70.3 MB</td><td class="b">2.4 MB</td><td class="r">29.4x</td></tr><tr class="srow"><td class="l">20x acp VmRSS (measured)</td><td class="o">3,971 MB</td><td class="b">80.2 MB</td><td class="r">50x</td></tr><tr class="srow"><td class="l">20x acp PSS (measured)</td><td class="o">2,750 MB</td><td class="b">6.3 MB</td><td class="r">437x</td></tr><tr class="srow"><td class="l">repo search</td><td class="o">6.8 ms</td><td class="b">11.8 ms</td><td class="r">0.57x</td></tr><tr class="srow"><td class="l">NDJSON filter</td><td class="o">204.0 ms</td><td class="b">21.4 ms</td><td class="r">9.55x</td></tr><tr class="srow"><td class="l">syscalls --version</td><td class="o">2,353</td><td class="b">45</td><td class="r">52x</td></tr><tr class="srow"><td class="l">on-disk bytes (tree vs binary)</td><td class="o">739,318,962 B</td><td class="b">4,360,584 B</td><td class="r">170x</td></tr>
+    </table>
+    <div class="note wide">Official density is measured: 20 spawned web servers, VmRSS+PSS summed from /proc (measure_official_density.py, RESULTS-engine-2026-12-26.md).</div>
+  </div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>07 / 08</div></div>
+</section>
+<section id="end" class="clip scene" data-start="49" data-duration="5" data-track-index="1">
+  <div style="margin-top:120px; max-width:1152px;">
+    <div class="reveal" style="font-size:26px; color:#8B98A5;">dsh-blood · DeepSeek Harness motor in Blood</div>
+    <div class="reveal mono blo wide" style="font-size:44px; font-family:'DejaVu Sans Mono',monospace; margin-top:22px; max-width:1096px;">github.com/marlonsena/dsh-blood</div>
+    <div class="reveal muted" style="font-size:20px; margin-top:26px; max-width:1000px; line-height:1.4;">
+      best of 5 rounds · WSL2 · measured live on this machine · binary 4.36 MB · 435 tests passed</div>
+    <div class="reveal" style="margin-top:40px; border:1px solid #232B38; background:#12161D; border-radius:12px; padding:20px 24px; max-width:820px; overflow:hidden;">
+      <div class="mono" style="font-size:15px; margin-bottom:8px;">re-record (re-measures everything, then re-renders):</div>
+      <div class="mono blo" style="font-size:24px; max-width:760px;">$ bash benchmarks/demo/demo.sh</div>
+    </div>
+  </div>
+  <div class="footer"><div>dsh-blood demo · live-measured</div><div>08 / 08</div></div>
+</section>
+</div>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+function countUp(scope, at) {
+  document.querySelectorAll(scope).forEach(function(el) {
+    const end = parseFloat(el.dataset.val), dec = parseInt(el.dataset.dec, 10);
+    const o = { v: 0 };
+    tl.fromTo(o, { v: 0 }, { v: end, duration: 1.2, ease: "power2.out",
+      onUpdate: function() { el.textContent = o.v.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec }); } }, at);
+  });
+}
+function reveal(scope, at) {
+  tl.fromTo(scope + " .reveal", { y: 20, opacity: 0.3 },
+    { y: 0, opacity: 1, duration: 0.5, ease: "power3.out", stagger: 0.09 }, at);
+}
+reveal("#title", 0.05);
+reveal("#startup", 5.05); countUp("#startup .cnt", 5.7);
+reveal("#rss", 12.05); countUp("#rss .cnt", 12.7);
+reveal("#kernel", 17.05);
+reveal("#density", 25.05); countUp("#density .cnt", 25.8);
+reveal("#search", 33.05); countUp("#search .cnt", 33.6);
+reveal("#bjq", 37.55); countUp("#bjq .cnt", 38.1);
+reveal("#score", 42.05);
+reveal("#end", 49.05);
+  tl.fromTo("#bar-s-off", { scaleX: 0 }, { scaleX: 1.0000, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 5.7);
+  tl.fromTo("#bar-s-blo", { scaleX: 0 }, { scaleX: 0.0088, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 5.85);
+  tl.fromTo("#bar-r-off", { scaleX: 0 }, { scaleX: 1.0000, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 12.7);
+  tl.fromTo("#bar-r-blo", { scaleX: 0 }, { scaleX: 0.0340, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 12.85);
+  tl.fromTo("#bar-search-l", { scaleX: 0 }, { scaleX: 0.5745, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 33.6);
+  tl.fromTo("#bar-search-r", { scaleX: 0 }, { scaleX: 1.0000, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 33.75);
+  tl.fromTo("#bar-bjq-l", { scaleX: 0 }, { scaleX: 1.0000, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 38.1);
+  tl.fromTo("#bar-bjq-r", { scaleX: 0 }, { scaleX: 0.1047, duration: 1.1, ease: "power3.out", transformOrigin: "left center" }, 38.25);
+tl.fromTo("#dots .dot", { scale: 0, opacity: 0 },
+  { scale: 1, opacity: 1, duration: 0.35, ease: "back.out(1.7)", stagger: 0.12 }, 25.7);
+window.__timelines["main"] = tl;
+</script>
+</body>
+</html>

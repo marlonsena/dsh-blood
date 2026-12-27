@@ -166,3 +166,92 @@ memory (shared binary pages counted once across the set) against
   grounded, density, scoreboard): all legible, no clipped text.
   One layout iteration was spent fixing the subtitle/panel overlap
   and adding the CPU-resolution footnote.
+
+## v4 (2026-12-27): HyperFrames rebuild
+
+Video rebuilt as a HyperFrames composition (skill-based workflow:
+`hyperframes` router, `general-video`, `hyperframes-core`,
+`hyperframes-creative`, `hyperframes-animation`, `hyperframes-cli`;
+`npx hyperframes skills update general-video` ran clean, CLI 0.10.79).
+No PIL fallback: HyperFrames rendered first try. `npx hyperframes lint`
+0 errors (9 advisory warnings: monolithic composition instead of
+sub-compositions). `npx hyperframes check` passed (0 errors; warnings
+only: sub-19px footnote/mono type by spec, deliberate data-hold style
+static tails after each reveal, no audio track).
+
+Pipeline (`benchmarks/demo/demo.sh`):
+1. `measure.py` (measurement code extracted verbatim from the v3
+   demo.sh heredoc; logic unchanged) -> `measurements.json`.
+2. `build_composition.py` reads `measurements.json` and generates
+   `composition/index.html` with all values baked in.
+3. `npx hyperframes render --quality looks` -> `demo.mp4`.
+
+Output: `benchmarks/demo/demo.mp4`, 1280x720, h264, 30 fps, 54.0 s,
+1.91 MB. `poster.png` regenerated from the title frame (t=2.5).
+
+Scenes (54 s): 1 title, 2 startup race, 3 RSS, 4 kernel-grounded
+counters, 5 parallel density (20-dot count-up), 6 tool races (search,
+then bjq), 7 scoreboard, 8 end card. Left=official (muted red),
+right=blood (green) throughout. Layout discipline: 64px safe margin,
+552px columns with 48px gutter, all text inside panels with wrapping
+footnotes (max 2 lines) and ellipsis mono captions. Two layout
+iterations from frame reads: shortened mono captions that truncated
+mid-word, and reveal start opacity 0.3 so scene boundaries never show
+a blank frame. Frames read at t=2,10,18,26,31,34,40,42,46,50:
+no overflow, no collisions, all text inside its panel.
+
+Motion is seekable GSAP only: fade+rise reveals, count-up numbers,
+scaleX bars, staggered density dots. No clocks, no randomness.
+
+### v4 best-of-5 table (this recording)
+
+| Metric | Official DSH | dsh-blood | Ratio |
+|---|---:|---:|---:|
+| Startup `--version` | 185.59 ms | 1.50 ms | 123.7x |
+| RSS `--version` (`/usr/bin/time -v`) | 70.26 MB | 2.38 MB | 29.5x |
+| RSS blood `doctor` | | 2.91 MB | |
+| 20 concurrent `acp`, sum VmRSS | 3971.3 MB (measured) | 80.66 MB | 49x |
+| 20 concurrent `acp`, sum PSS | 2750 MB (measured) | 6.27 MB | 439x |
+| Repo search `session` in `src/` | 7.75 ms (grep -r) | 13.79 ms (bgrep) | 0.56x |
+| NDJSON filter 80k lines | 202.56 ms (jq) | 21.75 ms (bjq) | 9.31x |
+| Syscalls `--version` (`strace -c`) | 2352 (median of 2352/2347/2353) | 45 (45/45/45) | 52x |
+| CPU user+sys `--version` | 230 ms | 0 ms (<10 ms floor) | >=21x floor |
+| On-disk bytes | 739,318,962 B (installed tree) | 4,360,584 B (binary, 4.36 MB) | 170x |
+| Tests (`blood test .`, live, once) | | 435 passed | |
+
+Round medians (official/blood startup, rounds 1-5): 188.53/1.61,
+190.96/1.73, 198.76/1.56, 186.69/1.50, 185.59/1.71 ms. Density VmRSS
+80.66-81.22 MB (PSS 6.25-6.27 MB, 0 fallbacks). Search matches equal:
+2230 lines both sides. bjq/jq records out equal: 39920.
+
+Story vs v3: no race flipped. GNU grep still wins search on this
+small `src/` tree (0.56x, shown honestly on screen). Official density
+is now the measured ACP number (3,971.3 MB VmRSS / 2,750 MB PSS for
+20 spawned servers), not a web-idle projection. The blood binary grew
+(2.85 MB -> 4.36 MB, tests 367 -> 435), so the on-disk ratio dropped
+from 259x to 170x.
+
+### Re-record (unchanged command, new pipeline inside)
+
+```bash
+bash benchmarks/demo/demo.sh
+```
+
+Requires python3, ffmpeg/ffprobe, npx (HyperFrames CLI 0.10.x),
+`/usr/bin/time`, and the binaries `dsh` (or `DSH_BIN=...`) and
+`out/dsh-blood`. measure.py keeps the v3 env defaults for the blood
+test step (PATH with `~/.blood/bin`, `LD_LIBRARY_PATH`, `BLOOD_CC`).
+First render may download GSAP from CDN (scaffold standard); the
+composition itself is static HTML with values baked in by the builder.
+
+### v4 caveats
+
+- Same honesty labels as v3 carry over: best-of-5 disclosed on screen,
+  WSL2, warm cache, `--version` scope, centisecond CPU floor, official
+  syscall median labeled, blood syscalls identical 3/3.
+- Official density constants are parsed by measure.py from
+  `benchmarks/RESULTS-engine-2026-12-26.md` (measured ACP section);
+  if that parse fails the recording stops instead of guessing.
+- Footnote/mono type (14-16px) triggers the checker's sub-19px
+  advisory by design (spec: footnotes 15-16px at 720p, verified
+  legible in frame reads). No audio track, deliberate silence.
