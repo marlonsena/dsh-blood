@@ -1,0 +1,466 @@
+/// `todo` tool (GAP-MOTOR 2.2, phase 1): whole-list replacement task list,
+/// mirroring upstream `todo_write` semantics (full snapshot per call, last
+/// write wins) with a stricter single-active rule (at most one in_progress).
+/// Pure core only: validation, render, and re-derivation from prior tool
+/// RESULT texts. Dispatch wiring lives in agent.blood (CTO): see
+/// `todo.run_arguments` for the one-call entry point it should dispatch to.
+///
+/// Render format (v1) is machine-reparseable by construction: a header line
+/// `todo-list:v1`, then per item a human line and a stable machine line
+/// `todo-item|<status>|<priority>|<escaped content>` (content is the last
+/// field, so raw `|` inside it is unambiguous; only `\`, newline, carriage
+/// return and tab are backslash-escaped there). A counts footer closes the
+/// render. An error Outcome carries no header, so `derive_from_results`
+/// naturally ignores failed writes and keeps the last good snapshot.
+namespace todo
+
+pub const todo.MAX_ITEMS: u64 = 100u64;
+pub const todo.RENDER_HEADER: str = "todo-list:v1";
+pub const todo.MACHINE_PREFIX: str = "todo-item|";
+
+pub struct todo.Item {
+    pub content: str = "",
+    pub status: str = "pending",
+    pub priority: str = "",
+}
+
+priv fn todo.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn todo.escape_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn todo.unescape_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            let n: u8 = s.byte(i + 1u64)
+            if n == 110u8 {
+                out.push_byte(10u8)
+            } else if n == 114u8 {
+                out.push_byte(13u8)
+            } else if n == 116u8 {
+                out.push_byte(9u8)
+            } else {
+                out.push_byte(n)
+            }
+            i = i + 2u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn todo.valid_status(status: str) -> bool {
+    status == "pending" || status == "in_progress" || status == "completed"
+}
+
+priv fn todo.valid_priority(priority: str) -> bool {
+    priority == "" || priority == "high" || priority == "medium" || priority == "low"
+}
+
+/// Validates a whole-list snapshot and returns its canonical form
+/// (contents trimmed). Rules, in check order: at most MAX_ITEMS items;
+/// every content non-empty after trim; status in
+/// pending|in_progress|completed; priority "" (absent) or
+/// high|medium|low; at most one item in_progress. Errors name the rule.
+pub fn todo.validate(items: Vec<todo.Item>) -> Result<Vec<todo.Item>, str> {
+    if items.len() > todo.MAX_ITEMS {
+        return Result.Err("Error: invalid todos: at most ${todo.MAX_ITEMS} items allowed (got ${items.len()})")
+    }
+    let canonical: Vec<todo.Item> = Vec.new()
+    let in_progress: u64 = 0u64
+    for item in items.clone() {
+        let content: str = item.content.trim().clone()
+        if content.len() == 0u64 {
+            return Result.Err("Error: invalid todo: `content` must be a non-empty string")
+        }
+        if !todo.valid_status(item.status.clone()) {
+            return Result.Err("Error: invalid todo: `status` must be one of pending|in_progress|completed (got '${item.status}')")
+        }
+        if !todo.valid_priority(item.priority.clone()) {
+            return Result.Err("Error: invalid todo: `priority` must be one of high|medium|low (got '${item.priority}')")
+        }
+        if item.status == "in_progress" {
+            in_progress = in_progress + 1u64
+        }
+        canonical.push(todo.Item { content, status: item.status.clone(), priority: item.priority.clone() })
+    }
+    if in_progress > 1u64 {
+        return Result.Err("Error: invalid todos: at most one task may be in_progress (got ${in_progress})")
+    }
+    Result.Ok(canonical)
+}
+
+/// Fieldwise equality (lists have no derived Eq at this seam; tests and
+/// the dispatch layer compare snapshots through this).
+pub fn todo.equal(a: Vec<todo.Item>, b: Vec<todo.Item>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let x: todo.Item = a.get_cloned(i) ?? todo.Item {}
+        let y: todo.Item = b.get_cloned(i) ?? todo.Item {}
+        if !(x.content == y.content && x.status == y.status && x.priority == y.priority) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn todo.marker(status: str) -> str {
+    if status == "completed" {
+        "[x]".clone()
+    } else if status == "in_progress" {
+        "[>]".clone()
+    } else {
+        "[ ]".clone()
+    }
+}
+
+/// Renders a validated snapshot: header, one human line plus one machine
+/// line per item, counts footer. `derive_from_results` parses it back to
+/// the identical Vec<Item> (round-trip), including contents containing
+/// `|`, newlines or non-ASCII text.
+pub fn todo.render(items: Vec<todo.Item>) -> str {
+    let out: str = ""
+    out.push(todo.RENDER_HEADER.clone())
+    out.push("\n")
+    let pending: u64 = 0u64
+    let in_progress: u64 = 0u64
+    let completed: u64 = 0u64
+    let idx: u64 = 0u64
+    for item in items.clone() {
+        idx = idx + 1u64
+        if item.status == "pending" {
+            pending = pending + 1u64
+        } else if item.status == "in_progress" {
+            in_progress = in_progress + 1u64
+        } else if item.status == "completed" {
+            completed = completed + 1u64
+        }
+        out.push("${idx}. ${todo.marker(item.status.clone())} ")
+        if item.priority.len() > 0u64 {
+            out.push("(${item.priority}) ".clone())
+        }
+        out.push(item.content.clone())
+        out.push("\n")
+        out.push("${todo.MACHINE_PREFIX}${item.status}|${item.priority}|${todo.escape_text(item.content.clone())}\n")
+    }
+    out.push("(${pending} pending, ${in_progress} in progress, ${completed} completed; ${items.len()} total)")
+    out
+}
+
+priv fn todo.parse_machine_line(line: str) -> Option<todo.Item> {
+    if !line.starts_with(todo.MACHINE_PREFIX.clone()) {
+        return Option.None
+    }
+    let rest: str = line[todo.MACHINE_PREFIX.len()..line.len()].clone()
+    let s_end: u64 = match try rest.find("|".clone()) {
+        .Ok(i) => i,
+        .Err(_) => return Option.None,
+    }
+    let status: str = rest[0u64..s_end].clone()
+    let rest2: str = rest[(s_end + 1u64)..rest.len()].clone()
+    let p_end: u64 = match try rest2.find("|".clone()) {
+        .Ok(i) => i,
+        .Err(_) => return Option.None,
+    }
+    let priority: str = rest2[0u64..p_end].clone()
+    let raw_content: str = rest2[(p_end + 1u64)..rest2.len()].clone()
+    Option.Some { value: todo.Item { content: todo.unescape_text(raw_content), status, priority } }
+}
+
+/// Parses ONE result text into a snapshot: Some(items) when the text is a
+/// todo render (carries the header line), None otherwise. An empty-list
+/// render is a valid snapshot with zero items (clears the list).
+priv fn todo.parse_snapshot(text: str) -> Option<Vec<todo.Item>> {
+    let items: Vec<todo.Item> = Vec.new()
+    let found: bool = false
+    for line in text.lines().clone() {
+        if line == todo.RENDER_HEADER {
+            found = true
+        }
+        match todo.parse_machine_line(line.clone()) {
+            .Some(item) => items.push(item),
+            .None => (),
+        }
+    }
+    if found {
+        Option.Some { value: items }
+    } else {
+        Option.None
+    }
+}
+
+/// Folds a sequence of tool RESULT texts (whole session history, any tool)
+/// into the current todo list: the last todo render wins whole-value;
+/// non-todo results and todo error results (no header) are ignored.
+/// Empty when no successful todo write appears in the sequence.
+pub fn todo.derive_from_results(results: Vec<str>) -> Vec<todo.Item> {
+    let current: Vec<todo.Item> = Vec.new()
+    for result in results.clone() {
+        match todo.parse_snapshot(result.clone()) {
+            .Some(items) => current = items,
+            .None => (),
+        }
+    }
+    current
+}
+
+/// Tool entry point for dispatch: validate, then render. Errors are
+/// model-visible isError Outcomes, never crashes (tools house rule).
+pub fn todo.run(items: Vec<todo.Item>) -> tools.Outcome {
+    match todo.validate(items.clone()) {
+        .Err(message) => todo.err_outcome(message),
+        .Ok(valid) => tools.Outcome { text: todo.render(valid), is_error: false },
+    }
+}
+
+priv fn todo.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn todo.jat(v: std.json.Value, i: u64) -> std.json.Value {
+    try {
+        v.at(i)?
+    } catch {
+        NotFound { .. } => std.json.Value.Null,
+    }
+}
+
+/// Parses raw tool-call arguments JSON `{"todos":[{content,status,
+/// priority?}]}` into a validated canonical snapshot. This is the seam
+/// the dispatch layer calls (agent.blood has no todos field in
+/// ParsedArgs today); type/shape errors name the offending field and
+/// item index, semantic errors come from `todo.validate`.
+pub fn todo.parse_items(arguments: str) -> Result<Vec<todo.Item>, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for todo must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: tool arguments for todo must be a JSON object"),
+    }
+    let todos_v: std.json.Value = match todo.jget(root.clone(), "todos") {
+        .Some(v) => v,
+        .None => return Result.Err("Error: tool arguments: missing required field 'todos'"),
+    }
+    let count: u64 = match todos_v.clone() {
+        .List { items } => items.len(),
+        _ => return Result.Err("Error: tool arguments: field 'todos' must be an array"),
+    }
+    let items: Vec<todo.Item> = Vec.new()
+    let idx: u64 = 0u64
+    while idx < count {
+        let entry: std.json.Value = todo.jat(todos_v.clone(), idx)
+        let content: str = match todo.jget(entry.clone(), "content") {
+            .Some(.Str { value }) => value,
+            .Some(_) => return Result.Err("Error: tool arguments: todos[${idx}].content must be a string"),
+            .None => return Result.Err("Error: tool arguments: todos[${idx}].content is required"),
+        }
+        let status: str = match todo.jget(entry.clone(), "status") {
+            .Some(.Str { value }) => value,
+            .Some(_) => return Result.Err("Error: tool arguments: todos[${idx}].status must be a string"),
+            .None => return Result.Err("Error: tool arguments: todos[${idx}].status is required"),
+        }
+        let priority: str = match todo.jget(entry.clone(), "priority") {
+            .Some(.Str { value }) => value,
+            .Some(_) => return Result.Err("Error: tool arguments: todos[${idx}].priority must be a string"),
+            .None => "".clone(),
+        }
+        items.push(todo.Item { content, status, priority })
+        idx = idx + 1u64
+    }
+    todo.validate(items)
+}
+
+/// One-call dispatch entry: parse raw arguments JSON, validate, render.
+pub fn todo.run_arguments(arguments: str) -> tools.Outcome {
+    match todo.parse_items(arguments.clone()) {
+        .Err(message) => todo.err_outcome(message),
+        .Ok(valid) => tools.Outcome { text: todo.render(valid), is_error: false },
+    }
+}
+
+/// Model-visible spec for the `todo` tool. Registered (appended last in
+/// tools.specs) by tools.specs(); dispatch is wired in agent.blood.
+pub fn todo.spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "todo",
+        description: "Record and update a structured task list for the current work. Send the ENTIRE list every call; it REPLACES the previous list (no partial updates, no per-item edits). Keep at most one todo in_progress at a time. Statuses: pending (not started), in_progress (now), completed (done). priority is optional: high, medium, low.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"todos\":{\"type\":\"array\",\"description\":\"The COMPLETE task list, replacing any previous list.\",\"items\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"]},\"priority\":{\"type\":\"string\",\"enum\":[\"high\",\"medium\",\"low\"]}},\"required\":[\"content\",\"status\"],\"additionalProperties\":false}}},\"required\":[\"todos\"],\"additionalProperties\":false}",
+    }
+}
+
+test "todo validation errors name each rule" {
+    // Empty / blank content.
+    let blank: Vec<todo.Item> = Vec.new()
+    blank.push(todo.Item { content: "   ".clone(), status: "pending".clone(), priority: "".clone() })
+    match todo.validate(blank.clone()) {
+        .Err(message) => assert message.contains("must be a non-empty string"),
+        .Ok(_) => assert false,
+    }
+    // Two in_progress items.
+    let two_active: Vec<todo.Item> = Vec.new()
+    two_active.push(todo.Item { content: "one".clone(), status: "in_progress".clone(), priority: "".clone() })
+    two_active.push(todo.Item { content: "two".clone(), status: "in_progress".clone(), priority: "".clone() })
+    match todo.validate(two_active.clone()) {
+        .Err(message) => {
+            assert message.contains("at most one task may be in_progress")
+            assert message.contains("(got 2)")
+        },
+        .Ok(_) => assert false,
+    }
+    // Over the 100-item cap.
+    let many: Vec<todo.Item> = Vec.new()
+    let i: u64 = 0u64
+    while i < 101u64 {
+        many.push(todo.Item { content: "item ${i}".clone(), status: "pending".clone(), priority: "".clone() })
+        i = i + 1u64
+    }
+    match todo.validate(many.clone()) {
+        .Err(message) => assert message.contains("at most 100 items allowed (got 101)"),
+        .Ok(_) => assert false,
+    }
+    // Bad status and priority enums.
+    let bad_status: Vec<todo.Item> = Vec.new()
+    bad_status.push(todo.Item { content: "x".clone(), status: "doing".clone(), priority: "".clone() })
+    match todo.validate(bad_status.clone()) {
+        .Err(message) => assert message.contains("`status` must be one of pending|in_progress|completed"),
+        .Ok(_) => assert false,
+    }
+    let bad_priority: Vec<todo.Item> = Vec.new()
+    bad_priority.push(todo.Item { content: "x".clone(), status: "pending".clone(), priority: "urgent".clone() })
+    match todo.validate(bad_priority.clone()) {
+        .Err(message) => assert message.contains("`priority` must be one of high|medium|low"),
+        .Ok(_) => assert false,
+    }
+    // Exactly 100 valid items pass; contents come back trimmed.
+    let hundred: Vec<todo.Item> = Vec.new()
+    let j: u64 = 0u64
+    while j < 100u64 {
+        hundred.push(todo.Item { content: "  item ${j}  ".clone(), status: "pending".clone(), priority: "".clone() })
+        j = j + 1u64
+    }
+    match todo.validate(hundred.clone()) {
+        .Ok(valid) => {
+            assert valid.len() == 100u64
+            let first: todo.Item = valid.get_cloned(0u64) ?? todo.Item {}
+            assert first.content == "item 0"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "todo render and derive round-trip through result history" {
+    let first: Vec<todo.Item> = Vec.new()
+    first.push(todo.Item { content: "draft plan".clone(), status: "completed".clone(), priority: "low".clone() })
+    let first_out: tools.Outcome = todo.run(first.clone())
+    assert !first_out.is_error
+    assert first_out.text.contains("todo-list:v1")
+    assert first_out.text.contains("1. [x] (low) draft plan")
+    assert first_out.text.contains("(0 pending, 0 in progress, 1 completed; 1 total)")
+    let second: Vec<todo.Item> = Vec.new()
+    second.push(todo.Item { content: "fix a|b pipe".clone(), status: "in_progress".clone(), priority: "high".clone() })
+    second.push(todo.Item { content: "multi\nline relatório".clone(), status: "pending".clone(), priority: "".clone() })
+    let second_out: tools.Outcome = todo.run(second.clone())
+    assert !second_out.is_error
+    // Fold: first snapshot, unrelated noise, an error text, then second.
+    let history: Vec<str> = Vec.new()
+    history.push(first_out.text.clone())
+    history.push("some other tool result".clone())
+    history.push("Error: invalid todos: at most one task may be in_progress (got 2)".clone())
+    history.push(second_out.text.clone())
+    let derived: Vec<todo.Item> = todo.derive_from_results(history.clone())
+    match todo.validate(second.clone()) {
+        .Ok(canonical) => assert todo.equal(derived.clone(), canonical),
+        .Err(_) => assert false,
+    }
+    // Empty list render clears the derived state.
+    let empty_out: tools.Outcome = todo.run(Vec.new())
+    assert !empty_out.is_error
+    let cleared_history: Vec<str> = Vec.new()
+    cleared_history.push(second_out.text.clone())
+    cleared_history.push(empty_out.text.clone())
+    assert todo.derive_from_results(cleared_history.clone()).len() == 0u64
+    // No todo results at all derives the empty list.
+    let noise: Vec<str> = Vec.new()
+    noise.push("hello".clone())
+    assert todo.derive_from_results(noise.clone()).len() == 0u64
+}
+
+test "todo parse_items validates raw JSON arguments" {
+    let ok: Result<Vec<todo.Item>, str> = todo.parse_items("{\"todos\":[{\"content\":\"ship it\",\"status\":\"in_progress\",\"priority\":\"high\"},{\"content\":\"docs\",\"status\":\"pending\"}]}".clone())
+    match ok {
+        .Ok(items) => {
+            assert items.len() == 2u64
+            let first: todo.Item = items.get_cloned(0u64) ?? todo.Item {}
+            assert first.content == "ship it"
+            assert first.priority == "high"
+            let second: todo.Item = items.get_cloned(1u64) ?? todo.Item {}
+            assert second.priority == ""
+        },
+        .Err(message) => assert false,
+    }
+    match todo.parse_items("{}".clone()) {
+        .Err(message) => assert message.contains("missing required field 'todos'"),
+        .Ok(_) => assert false,
+    }
+    match todo.parse_items("{\"todos\":{\"content\":\"x\"}}".clone()) {
+        .Err(message) => assert message.contains("field 'todos' must be an array"),
+        .Ok(_) => assert false,
+    }
+    match todo.parse_items("{\"todos\":[{\"content\":\"x\",\"status\":3}]}".clone()) {
+        .Err(message) => assert message.contains("todos[0].status must be a string"),
+        .Ok(_) => assert false,
+    }
+    match todo.parse_items("not json".clone()) {
+        .Err(message) => assert message.contains("must be a JSON object"),
+        .Ok(_) => assert false,
+    }
+    // run_arguments surfaces validation as an error Outcome, not a crash.
+    let out: tools.Outcome = todo.run_arguments("{\"todos\":[{\"content\":\" \",\"status\":\"pending\"}]}".clone())
+    assert out.is_error
+    assert out.text.contains("non-empty")
+}
+
+test "todo spec is appended after the original six specs" {
+    let names: str = ""
+    for spec in tools.specs().clone() {
+        names.push(spec.name.clone())
+        names.push(",")
+    }
+    assert names == "read,write,edit,bash,grep,glob,todo,enter_plan,propose_plan,exit_plan,"
+}

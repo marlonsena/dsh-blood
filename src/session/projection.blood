@@ -1,0 +1,474 @@
+/// Shared projection fold (GAP-MOTOR 2.16 motor part, 2.1): pure fold of
+/// parsed session lines/values into a DerivedHistory. Every future
+/// subsystem (compaction, todo, goal, skills) derives model-visible
+/// state from the log; this is THE shared fold so they do not invent
+/// five incompatible ones.
+///
+/// Input shapes are exactly what our v4 writer emits (agent.blood
+/// builders + session.event_line): an envelope
+/// `{type, seq, time, data}` per event line, plus the header line
+/// `{type:"session", version:4, ...}` which carries no seq and is
+/// skipped (it is not an event). Known message shapes:
+/// - system/message:  data.message.content[] text blocks
+/// - user/message:    data.message.content[] text blocks
+/// - assistant/message: data.message.content[] blocks (text, reasoning,
+///   tool-call) mirroring the compact stream records; when content is
+///   absent/incomplete the `stream` records are read instead
+///   (text-chunks/reasoning-chunks texts, tool-call-chunks id/name/args)
+/// - tool/call:       data.{callId,name,arguments(raw JSON string)}
+/// - tool/result:     data.message.{toolCallId,content[],isError} or
+///   data.message.source.callId; a data.error/message.error also marks
+///   is_error
+/// - request/header:  structural snapshot, normalized as kind "other"
+/// Unknown event types are NOT interpreted: they fold to a kind "other"
+/// entry (raw_type preserved) and bump unknown_count, so future
+/// subsystems counting on entries still see the log's shape while no
+/// semantics are guessed. Malformed lines (unparseable, not an object,
+/// no string type) are skipped and bump malformed_count; blank lines
+/// are ignored entirely. Pure: no Fs, no env.
+namespace session
+
+/// One normalized log entry. `kind` is one of
+/// system|user|assistant|tool_call|tool_result|other. `text` is the
+/// concatenated text content (for tool_call it is the raw arguments
+/// string, mirrored in `arguments`). `reasoning` carries assistant
+/// reasoning text separately so token estimates can count it without
+/// polluting replay text.
+pub struct session.Entry {
+    pub kind: str = "other",
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub tool_name: str = "",
+    pub tool_call_id: str = "",
+    pub arguments: str = "",
+    pub tool_call_count: u64 = 0u64,
+    pub is_error: bool = false,
+    pub seq: u64 = 0u64,
+    pub raw_type: str = "",
+}
+
+/// Fold result. `entries` holds one entry per parsed event (header
+/// excluded), in log order. `event_count` counts those entries;
+/// `unknown_count`/`malformed_count` split out the uninterpreted and
+/// unparseable inputs. first_seq/last_seq are the envelope seq bounds
+/// (0 when no event carried a seq). last_*_text are convenience
+/// projections for titles/compaction prompts; the full history for
+/// replay/todo raw results is `entries` (filter by kind).
+pub struct session.DerivedHistory {
+    pub entries: Vec<session.Entry> = Vec.new(),
+    pub event_count: u64 = 0u64,
+    pub unknown_count: u64 = 0u64,
+    pub malformed_count: u64 = 0u64,
+    pub first_seq: u64 = 0u64,
+    pub last_seq: u64 = 0u64,
+    pub has_seq: bool = false,
+    pub last_system_text: str = "",
+    pub last_user_text: str = "",
+    pub last_assistant_text: str = "",
+}
+
+priv fn session.pget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn session.pstr(v: std.json.Value, key: str) -> str {
+    match session.pget(v.clone(), key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn session.pbool(v: std.json.Value, key: str) -> bool {
+    match session.pget(v.clone(), key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn session.pseq(v: std.json.Value) -> (bool, u64) {
+    match session.pget(v.clone(), "seq") {
+        .Some(.Number { value }) => {
+            let parsed: u64 = try {
+                std.num.parse_u64(value.text)?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if parsed == 0u64 && value.text != "0" {
+                (false, 0u64)
+            } else {
+                (true, parsed)
+            }
+        },
+        _ => (false, 0u64),
+    }
+}
+
+priv fn session.is_known_type(t: str) -> bool {
+    match t.clone() {
+        "system/message" => true,
+        "user/message" => true,
+        "assistant/message" => true,
+        "tool/call" => true,
+        "tool/result" => true,
+        "request/header" => true,
+        "turn/start" => true,
+        "turn/end" => true,
+        "step/start" => true,
+        "step/end" => true,
+        "session/end-seed" => true,
+        _ => false,
+    }
+}
+
+/// Concatenated `type` blocks of a message content list. With
+/// include_reasoning, reasoning blocks go to the returned reasoning
+/// text instead of the main text.
+priv fn session.content_texts(message: std.json.Value, include_reasoning: bool) -> (str, str) {
+    let text: str = ""
+    let reasoning: str = ""
+    match session.pget(message.clone(), "content") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let block: std.json.Value = items.get(i).clone()
+                let btype: str = session.pstr(block.clone(), "type")
+                let btext: str = session.pstr(block.clone(), "text")
+                if btype == "reasoning" && include_reasoning {
+                    if reasoning.len() > 0u64 {
+                        reasoning.push("\n")
+                    }
+                    reasoning.push(btext.clone())
+                } else if btype == "text" || btype == "" {
+                    if btext.len() > 0u64 {
+                        if text.len() > 0u64 {
+                            text.push("\n")
+                        }
+                        text.push(btext.clone())
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    (text, reasoning)
+}
+
+priv fn session.list_texts(v: std.json.Value) -> str {
+    let out: str = ""
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items.get(i).clone() {
+                    .Str { value } => out.push(value.clone()),
+                    _ => (),
+                }
+            }
+        },
+        .Str { value } => out.push(value.clone()),
+        _ => (),
+    }
+    out
+}
+
+/// Folds one parsed envelope value. Returns (entry, counted): counted
+/// false means "skip entirely" (session header line).
+priv fn session.fold_one(v: std.json.Value) -> (session.Entry, bool, bool) {
+    let raw_type: str = session.pstr(v.clone(), "type")
+    let e: session.Entry = session.Entry { raw_type: raw_type.clone() }
+    if raw_type.len() == 0u64 {
+        return (e, false, true)
+    }
+    if raw_type == "session" {
+        return (e, false, false)
+    }
+    let (has_seq, seq): (bool, u64) = session.pseq(v.clone())
+    e.seq = seq
+    let data: std.json.Value = match session.pget(v.clone(), "data") {
+        .Some(d) => d,
+        .None => v.clone(),
+    }
+    let message: std.json.Value = match session.pget(data.clone(), "message") {
+        .Some(m) => m,
+        .None => data.clone(),
+    }
+    let unknown: bool = !session.is_known_type(raw_type.clone())
+    match raw_type.clone() {
+        "system/message" => {
+            e.kind = "system"
+            let (t, _r): (str, str) = session.content_texts(message.clone(), false)
+            e.text = t.clone()
+        },
+        "user/message" => {
+            e.kind = "user"
+            let (t, _r): (str, str) = session.content_texts(message.clone(), false)
+            e.text = t.clone()
+        },
+        "assistant/message" => {
+            e.kind = "assistant"
+            let (t, r): (str, str) = session.content_texts(message.clone(), true)
+            e.text = t.clone()
+            e.reasoning = r.clone()
+            // Tool-call content blocks (first call names the entry,
+            // all arguments concatenate for token accounting).
+            match session.pget(message.clone(), "content") {
+                .Some(.List { items }) => {
+                    for i in 0u64..items.len() {
+                        let block: std.json.Value = items.get(i).clone()
+                        if session.pstr(block.clone(), "type") == "tool-call" {
+                            if e.tool_call_count == 0u64 {
+                                e.tool_call_id = session.pstr(block.clone(), "id")
+                                e.tool_name = session.pstr(block.clone(), "name")
+                            }
+                            if e.tool_call_count > 0u64 {
+                                e.arguments.push("\n")
+                            }
+                            e.arguments.push(session.pstr(block.clone(), "arguments"))
+                            e.tool_call_count = e.tool_call_count + 1u64
+                        }
+                    }
+                },
+                _ => (),
+            }
+            // Stream fallback: only when content carried nothing, read
+            // the compact records we also embed in the event.
+            if e.text.len() == 0u64 && e.reasoning.len() == 0u64 && e.tool_call_count == 0u64 {
+                match session.pget(data.clone(), "stream") {
+                    .Some(.List { items }) => {
+                        for i in 0u64..items.len() {
+                            let rec: std.json.Value = items.get(i).clone()
+                            let rtype: str = session.pstr(rec.clone(), "type")
+                            match session.pget(rec.clone(), "texts") {
+                                .Some(tv) => {
+                                    let joined: str = session.list_texts(tv.clone())
+                                    if rtype == "reasoning-chunks" {
+                                        e.reasoning.push(joined.clone())
+                                    } else if rtype == "text-chunks" || rtype == "chunk" {
+                                        e.text.push(joined.clone())
+                                    }
+                                },
+                                .None => (),
+                            }
+                            if rtype == "tool-call-chunks" {
+                                if e.tool_call_count == 0u64 {
+                                    e.tool_call_id = session.pstr(rec.clone(), "id")
+                                    e.tool_name = session.pstr(rec.clone(), "name")
+                                }
+                                match session.pget(rec.clone(), "args") {
+                                    .Some(av) => {
+                                        if e.tool_call_count > 0u64 {
+                                            e.arguments.push("\n")
+                                        }
+                                        e.arguments.push(session.list_texts(av.clone()))
+                                    },
+                                    .None => (),
+                                }
+                                e.tool_call_count = e.tool_call_count + 1u64
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        "tool/call" => {
+            e.kind = "tool_call"
+            e.tool_call_id = session.pstr(data.clone(), "callId")
+            if e.tool_call_id.len() == 0u64 {
+                e.tool_call_id = session.pstr(data.clone(), "toolCallId")
+            }
+            e.tool_name = session.pstr(data.clone(), "name")
+            e.arguments = session.pstr(data.clone(), "arguments")
+            e.text = e.arguments.clone()
+            e.tool_call_count = 1u64
+        },
+        "tool/result" => {
+            e.kind = "tool_result"
+            e.tool_call_id = session.pstr(message.clone(), "toolCallId")
+            if e.tool_call_id.len() == 0u64 {
+                match session.pget(message.clone(), "source") {
+                    .Some(src) => e.tool_call_id = session.pstr(src.clone(), "callId"),
+                    .None => (),
+                }
+            }
+            let (t, _r): (str, str) = session.content_texts(message.clone(), false)
+            e.text = t.clone()
+            let err_present: bool = match session.pget(data.clone(), "error") {
+                .Some(_) => true,
+                .None => match session.pget(message.clone(), "error") {
+                    .Some(_) => true,
+                    .None => false,
+                },
+            }
+            e.is_error = session.pbool(message.clone(), "isError") || err_present
+        },
+        _ => {
+            e.kind = "other"
+        },
+    }
+    let _ = has_seq
+    (e, true, unknown)
+}
+
+/// Core fold over parsed envelope values. Pure.
+pub fn session.fold_values(values: Vec<std.json.Value>) -> session.DerivedHistory {
+    let h: session.DerivedHistory = session.DerivedHistory {}
+    for v in values.clone() {
+        let (e, counted, unknown): (session.Entry, bool, bool) = session.fold_one(v.clone())
+        if unknown && counted {
+            h.unknown_count = h.unknown_count + 1u64
+        }
+        if !counted {
+            continue
+        }
+        h.entries.push(e.clone())
+        h.event_count = h.event_count + 1u64
+        match session.pseq(v.clone()) {
+            (true, s) => {
+                if !h.has_seq {
+                    h.has_seq = true
+                    h.first_seq = s
+                }
+                h.last_seq = s
+            },
+            (false, _) => (),
+        }
+        match e.kind.clone() {
+            "system" => h.last_system_text = e.text.clone(),
+            "user" => h.last_user_text = e.text.clone(),
+            "assistant" => h.last_assistant_text = e.text.clone(),
+            _ => (),
+        }
+    }
+    h
+}
+
+/// Folds raw session lines (JSONL text, header first). Blank lines are
+/// ignored; unparseable lines bump malformed_count. Pure.
+pub fn session.fold_lines(lines: Vec<str>) -> session.DerivedHistory {
+    let values: Vec<std.json.Value> = Vec.new()
+    let malformed: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let line: str = lines.get_cloned(i) ?? ""
+        if line.trim().len() == 0u64 {
+            continue
+        }
+        match try std.json.decode<std.json.Value>(line.clone()) {
+            .Ok(v) => match v.clone() {
+                .Object { .. } => values.push(v.clone()),
+                _ => malformed = malformed + 1u64,
+            },
+            .Err(_) => malformed = malformed + 1u64,
+        }
+    }
+    let h: session.DerivedHistory = session.fold_values(values.clone())
+    h.malformed_count = h.malformed_count + malformed
+    h
+}
+
+/// Convenience: fold raw session file text (whole file content).
+/// Pure.
+pub fn session.fold_text(text: str) -> session.DerivedHistory {
+    session.fold_lines(text.lines())
+}
+
+/// Replay-visible entries only (system/user/assistant/tool_call/
+/// tool_result), in log order. Pure.
+pub fn session.replay_entries(h: session.DerivedHistory) -> Vec<session.Entry> {
+    let out: Vec<session.Entry> = Vec.new()
+    for e in h.entries.clone() {
+        match e.kind.clone() {
+            "system" => out.push(e.clone()),
+            "user" => out.push(e.clone()),
+            "assistant" => out.push(e.clone()),
+            "tool_call" => out.push(e.clone()),
+            "tool_result" => out.push(e.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+test "fold_lines normalizes every writer shape and counts unknowns" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"session\",\"version\":4,\"id\":\"s1\",\"createdAt\":1}")
+    lines.push("{\"type\":\"turn/start\",\"seq\":0,\"time\":10,\"data\":{\"turn\":1}}")
+    lines.push("{\"type\":\"system/message\",\"seq\":1,\"time\":11,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"m-sys\",\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"SYS TEXT\"}],\"source\":{\"kind\":\"system-prompt\",\"complete\":true}}},\"surfaceOp\":\"append\"}")
+    lines.push("{\"type\":\"user/message\",\"seq\":2,\"time\":12,\"data\":{\"id\":\"m-u\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello user\"}],\"source\":{\"kind\":\"user\"}},\"surfaceOp\":\"append\"}")
+    lines.push("{\"type\":\"request/header\",\"seq\":3,\"time\":13,\"data\":{\"header\":{\"config\":{\"provider\":\"deepseek\",\"model\":\"m\"}},\"reason\":\"initial\"}}")
+    lines.push("{\"type\":\"assistant/message\",\"seq\":4,\"time\":14,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"m-a\",\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"think\"},{\"type\":\"text\",\"text\":\"hi there\"},{\"type\":\"tool-call\",\"id\":\"call-1\",\"name\":\"read\",\"arguments\":\"{\\\"file_path\\\":\\\"a.txt\\\"}\"}],\"source\":{\"kind\":\"model\",\"provider\":\"deepseek\",\"model\":\"m\"}},\"stream\":[{\"type\":\"text-chunks\",\"time0\":0,\"index\":1,\"dt\":[0],\"texts\":[\"hi there\"]}]}}")
+    lines.push("{\"type\":\"tool/call\",\"seq\":5,\"time\":15,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"call-1\",\"name\":\"read\",\"arguments\":\"{\\\"file_path\\\":\\\"a.txt\\\"}\"}}")
+    lines.push("{\"type\":\"tool/result\",\"seq\":6,\"time\":16,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"msg-tool-call-1\",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":\"call-1\"},\"toolCallId\":\"call-1\",\"content\":[{\"type\":\"text\",\"text\":\"file body\"}],\"isError\":false}},\"surfaceOp\":\"append\",\"sourceEventSeqs\":[5]}")
+    lines.push("{\"type\":\"tool/result\",\"seq\":7,\"time\":17,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"msg-tool-call-2\",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":\"call-2\"},\"toolCallId\":\"call-2\",\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}}}")
+    lines.push("{\"type\":\"todo/write\",\"seq\":8,\"time\":18,\"data\":{\"todos\":[]}}")
+    lines.push("{\"type\":\"future/thing\",\"seq\":9,\"time\":19,\"data\":{}}")
+    lines.push("not json at all")
+    lines.push("")
+    let h: session.DerivedHistory = session.fold_lines(lines.clone())
+    // Header skipped, blank ignored, malformed counted separately.
+    assert h.malformed_count == 1u64
+    assert h.event_count == 10u64
+    assert h.unknown_count == 2u64
+    assert h.first_seq == 0u64
+    assert h.last_seq == 9u64
+    assert h.has_seq
+    assert h.last_system_text == "SYS TEXT"
+    assert h.last_user_text == "hello user"
+    assert h.last_assistant_text == "hi there"
+    let replay: Vec<session.Entry> = session.replay_entries(h.clone())
+    assert replay.len() == 6u64
+    assert replay[0].kind == "system"
+    assert replay[1].kind == "user"
+    assert replay[2].kind == "assistant"
+    assert replay[2].reasoning == "think"
+    assert replay[2].tool_name == "read"
+    assert replay[2].tool_call_id == "call-1"
+    assert replay[2].tool_call_count == 1u64
+    assert replay[2].arguments.contains("a.txt")
+    assert replay[3].kind == "tool_call"
+    assert replay[3].text.contains("a.txt")
+    assert replay[4].kind == "tool_result"
+    assert replay[4].text == "file body"
+    assert !replay[4].is_error
+    assert replay[5].text == "boom"
+    assert replay[5].is_error
+    // Unknowns fold to other with raw_type preserved, still in entries.
+    let mut_unknowns: u64 = 0u64
+    for e in h.entries.clone() {
+        if e.kind == "other" && e.raw_type == "future/thing" {
+            mut_unknowns = mut_unknowns + 1u64
+        }
+    }
+    assert mut_unknowns == 1u64
+}
+
+test "fold assistant falls back to compact stream records" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"assistant/message\",\"seq\":0,\"time\":1,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"source\":{\"kind\":\"model\",\"provider\":\"deepseek\",\"model\":\"m\"}},\"stream\":[{\"type\":\"reasoning-chunks\",\"time0\":0,\"index\":0,\"dt\":[0],\"texts\":[\"deep \"]},{\"type\":\"text-chunks\",\"time0\":0,\"index\":1,\"dt\":[0],\"texts\":[\"streamed \",\"text\"]},{\"type\":\"tool-call-chunks\",\"time0\":0,\"index\":2,\"dt\":[0],\"id\":\"c9\",\"name\":\"bash\",\"args\":[\"{\\\"command\\\":\\\"ls\\\"}\"]}]}}")
+    let h: session.DerivedHistory = session.fold_lines(lines.clone())
+    assert h.event_count == 1u64
+    assert h.entries[0].kind == "assistant"
+    assert h.entries[0].text == "streamed text"
+    assert h.entries[0].reasoning == "deep "
+    assert h.entries[0].tool_name == "bash"
+    assert h.entries[0].tool_call_id == "c9"
+    assert h.entries[0].arguments.contains("ls")
+    assert h.last_assistant_text == "streamed text"
+}
+
+test "fold empty and header-only inputs are zeroed" {
+    let empty: session.DerivedHistory = session.fold_lines(Vec.new())
+    assert empty.event_count == 0u64
+    assert !empty.has_seq
+    assert empty.first_seq == 0u64
+    assert empty.last_seq == 0u64
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"session\",\"version\":4,\"id\":\"s1\"}")
+    let head: session.DerivedHistory = session.fold_lines(lines.clone())
+    assert head.event_count == 0u64
+    assert head.entries.len() == 0u64
+    assert head.unknown_count == 0u64
+}

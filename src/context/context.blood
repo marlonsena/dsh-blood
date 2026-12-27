@@ -1,0 +1,407 @@
+/// Context assembly v1 (GAP-MOTOR 2.1): project instruction files
+/// discovered from the cwd upward, rendered into the system prompt
+/// (model-visible, therefore logged verbatim in the system/message
+/// event by the loop), plus a deliberately crude token estimator and
+/// the v1 in-memory budget guard.
+///
+/// Estimator: estimate_tokens(text) = ceil(byte_len / 4). English/code
+/// averages roughly 4 bytes per token; this is an order-of-magnitude
+/// budget guard, NOT a tokenizer. It can be off by ~2x on dense text;
+/// the 200k-token guard below leaves large headroom under real
+/// windows for that reason.
+namespace context
+
+pub const context.MAX_TOTAL_BYTES: u64 = 32768u64;
+pub const context.MAX_FILE_BYTES: u64 = 8388608u64;
+pub const context.TOKEN_BUDGET: u64 = 200000u64;
+pub const context.TRUNCATION_MARKER: str = "\n[... instructions truncated: context cap reached ...]\n";
+
+/// One discovered instruction file: absolute path + content (already
+/// capped by load_instructions' total budget).
+pub struct context.InstructionFile {
+    pub path: str = "",
+    pub content: str = "",
+}
+
+pub fn context.estimate_tokens(text: str) -> u64 {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    (n + 3u64) / 4u64
+}
+
+/// Estimate over a folded history: every entry's text + arguments +
+/// reasoning, plus tool name/id bytes, at 4 tokens of per-entry
+/// overhead (role markers, framing). Pure.
+pub fn context.estimate_messages_tokens(h: session.DerivedHistory) -> u64 {
+    let total: u64 = 0u64
+    for e in h.entries.clone() {
+        total = total + context.estimate_tokens(e.text.clone())
+        total = total + context.estimate_tokens(e.arguments.clone())
+        total = total + context.estimate_tokens(e.reasoning.clone())
+        total = total + context.estimate_tokens(e.tool_name.clone())
+        total = total + 4u64
+    }
+    total
+}
+
+/// Estimate over live wire messages (the loop's replay list): content
+/// + reasoning + each tool call's id/name/arguments, plus 4 tokens of
+/// per-message overhead. Pure.
+pub fn context.estimate_wire_messages(messages: Vec<wire.WireMessage>) -> u64 {
+    let total: u64 = 0u64
+    for m in messages.clone() {
+        total = total + context.estimate_tokens(m.content.clone())
+        total = total + context.estimate_tokens(m.tool_call_id.clone())
+        match m.reasoning.clone() {
+            .Some(r) => total = total + context.estimate_tokens(r.clone()),
+            .None => (),
+        }
+        for c in m.tool_calls.clone() {
+            total = total + context.estimate_tokens(c.arguments.clone())
+            total = total + context.estimate_tokens(c.name.clone())
+            total = total + context.estimate_tokens(c.id.clone())
+        }
+        total = total + 4u64
+    }
+    total
+}
+
+priv fn context.byte_prefix(text: str, n: u64) -> str {
+    let take: u64 = if text.len() < n { text.len() } else { n }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..take {
+        bytes.push_byte(text.byte(i))
+    }
+    // Lossy on purpose: a byte cut can split a multi-byte char at the
+    // boundary; instructions are advisory text, a replacement char at
+    // the truncation edge is acceptable and never panics.
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// v1 context-management guard (pure): while the wire estimate exceeds
+/// `budget_tokens`, replace the OLDEST not-yet-truncated tool message
+/// content with a byte prefix shortened by roughly the excess, plus a
+/// visible marker. System/user/assistant messages are never touched;
+/// logged originals are untouched (this only rewrites the in-memory
+/// replay list about to be sent). Terminates even when the budget is
+/// unreachable: once every tool message is truncated, return as-is.
+pub fn context.apply_token_budget(messages: Vec<wire.WireMessage>, budget_tokens: u64) -> Vec<wire.WireMessage> {
+    let out: Vec<wire.WireMessage> = messages.clone()
+    let guard: u64 = 0u64
+    loop {
+        if guard > 10000u64 {
+            break
+        }
+        guard = guard + 1u64
+        let est: u64 = context.estimate_wire_messages(out.clone())
+        if est <= budget_tokens {
+            break
+        }
+        let excess_chars: u64 = (est - budget_tokens) * 4u64
+        let idx_found: u64 = out.len()
+        for i in 0u64..out.len() {
+            let m: wire.WireMessage = out.get_cloned(i) ?? wire.WireMessage {}
+            // Already-truncated messages stay candidates: the marker
+            // costs bytes, so one pass can land slightly over budget
+            // and needs a second, smaller cut. Termination is via the
+            // no-progress break below plus the iteration guard.
+            if m.role.clone() == "tool" && m.content.len() > 80u64 {
+                idx_found = i
+                break
+            }
+        }
+        if idx_found >= out.len() {
+            break
+        }
+        let idx: u64 = idx_found
+        let orig: wire.WireMessage = out.get_cloned(idx) ?? wire.WireMessage {}
+        let marker_len: u64 = 44u64
+        let keep: u64 = if orig.content.len() > excess_chars + marker_len {
+            let k: u64 = orig.content.len() - excess_chars - marker_len
+            if k < 16u64 { 16u64 } else { k }
+        } else {
+            16u64
+        }
+        let shortened: str = context.byte_prefix(orig.content.clone(), keep)
+        shortened.push("\n[tool result truncated: context budget v1]")
+        if shortened.len() >= orig.content.len() {
+            break
+        }
+        // Rebuild: Vec has no set-by-index in our usage so far, so
+        // splice by reconstruction at the target index.
+        let rebuilt: Vec<wire.WireMessage> = Vec.new()
+        for i in 0u64..out.len() {
+            if i == idx {
+                let repl: wire.WireMessage = wire.WireMessage {
+                    role: orig.role.clone(),
+                    content: shortened.clone(),
+                    reasoning: orig.reasoning.clone(),
+                    tool_calls: orig.tool_calls.clone(),
+                    tool_call_id: orig.tool_call_id.clone(),
+                }
+                rebuilt.push(repl)
+            } else {
+                rebuilt.push(out.get_cloned(i) ?? wire.WireMessage {})
+            }
+        }
+        out = rebuilt.clone()
+    }
+    out
+}
+
+/// Directory chain from the filesystem root down to `cwd` (root
+/// first, cwd last), so nearer instructions render LAST and get the
+/// emphasis of final position. Pure string work; relative cwds walk
+/// to "" and still terminate.
+pub fn context.dir_chain(cwd: str) -> Vec<str> {
+    let rev: Vec<str> = Vec.new()
+    let cur: str = cwd.clone()
+    loop {
+        if cur.len() == 0u64 {
+            break
+        }
+        rev.push(cur.clone())
+        match try std.path.parent(cur.clone()) {
+            .Ok(p) => {
+                if p == cur.clone() {
+                    break
+                }
+                cur = p.clone()
+            },
+            .Err(_) => break,
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    let i: u64 = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(rev.get_cloned(i) ?? "")
+    }
+    out
+}
+
+priv fn context.try_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.File) {
+                return Option.None
+            }
+            if st.len > context.MAX_FILE_BYTES {
+                return Option.None
+            }
+        },
+        .Err(_) => return Option.None,
+    }
+    let read_opt: Option<str> = try {
+        Option.Some { value: std.sys.Fs.read_text(path.clone())? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    read_opt
+}
+
+/// Discovers instruction files: for each directory from the root down
+/// to `cwd`, AGENTS.md, CLAUDE.md and .dsh-blood/instructions.md in
+/// that order, so the nearest directory's files come last. Missing,
+/// non-regular, unreadable, non-UTF-8 and >8MiB files are skipped
+/// (instructions are trusted local files by design; discovery is
+/// best-effort and never fails a turn). Total content is capped at
+/// 32KB: the file that crosses the cap is cut with a truncation
+/// marker and discovery stops there.
+pub fn context.load_instructions(cwd: str) -> Vec<context.InstructionFile> needs { std.sys.Fs } {
+    let out: Vec<context.InstructionFile> = Vec.new()
+    if cwd.len() == 0u64 {
+        return out
+    }
+    let names: Vec<str> = Vec.new()
+    names.push("AGENTS.md")
+    names.push("CLAUDE.md")
+    names.push(std.path.join(".dsh-blood", "instructions.md"))
+    let budget_left: u64 = context.MAX_TOTAL_BYTES
+    for dir in context.dir_chain(cwd.clone()) {
+        for name in names.clone() {
+            let path: str = if dir == "/" {
+                std.path.join("/", name.clone())
+            } else {
+                std.path.join(dir.clone(), name.clone())
+            }
+            match context.try_read(path.clone()) {
+                .Some(content) => {
+                    if content.len() > budget_left {
+                        let keep: u64 = if budget_left > context.TRUNCATION_MARKER.len() + 64u64 {
+                            budget_left - context.TRUNCATION_MARKER.len()
+                        } else {
+                            0u64
+                        }
+                        let cut: str = context.byte_prefix(content.clone(), keep)
+                        cut.push(context.TRUNCATION_MARKER.clone())
+                        out.push(context.InstructionFile { path: path.clone(), content: cut.clone() })
+                        return out
+                    }
+                    budget_left = budget_left - content.len()
+                    out.push(context.InstructionFile { path: path.clone(), content: content.clone() })
+                    if budget_left == 0u64 {
+                        return out
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+/// Renders discovered files under a `# Project instructions` header,
+/// each with its path as a `##` heading. Pure.
+pub fn context.render_instructions(files: Vec<context.InstructionFile>) -> str {
+    let out: str = "# Project instructions\n"
+    for f in files.clone() {
+        out.push("\n## ")
+        out.push(f.path.clone())
+        out.push("\n")
+        out.push(f.content.clone())
+        if !f.content.ends_with("\n") {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// base system prompt + rendered instructions (base unchanged when no
+/// files were discovered). Pure.
+pub fn context.assemble_system_context(base: str, files: Vec<context.InstructionFile>) -> str {
+    if files.len() == 0u64 {
+        return base.clone()
+    }
+    let out: str = base.clone()
+    out.push("\n\n")
+    out.push(context.render_instructions(files.clone()))
+    out
+}
+
+/// Full built system text for a turn: base prompt plus every
+/// instruction file visible from `cwd`. The loop logs this exact text
+/// in system/message (model-visible implies logged).
+pub fn context.build_system_context(cwd: str, base_system_prompt: str) -> str needs { std.sys.Fs } {
+    context.assemble_system_context(base_system_prompt.clone(), context.load_instructions(cwd.clone()))
+}
+
+test "estimate_tokens heuristic bounds" {
+    assert context.estimate_tokens("") == 0u64
+    assert context.estimate_tokens("a") == 1u64
+    assert context.estimate_tokens("abcd") == 1u64
+    assert context.estimate_tokens("abcde") == 2u64
+    assert context.estimate_tokens("abcdefgh") == 2u64
+    let big: str = ""
+    for _i in 0u64..400u64 {
+        big.push("a")
+    }
+    assert context.estimate_tokens(big.clone()) == 100u64
+}
+
+test "estimate_messages_tokens sums fold texts and overhead" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"user/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"abcd\"}]}}}")
+    lines.push("{\"type\":\"tool/call\",\"seq\":1,\"time\":2,\"data\":{\"callId\":\"c1\",\"name\":\"read\",\"arguments\":\"12345678\"}}")
+    let h: session.DerivedHistory = session.fold_lines(lines.clone())
+    // user: 1 + 4 overhead; tool_call: text(=args) 2 + args 2 + name 1 + 4
+    assert context.estimate_messages_tokens(h.clone()) == 14u64
+}
+
+test "dir_chain walks root-first to cwd" {
+    let chain: Vec<str> = context.dir_chain("/a/b/c")
+    assert chain.len() == 4u64
+    assert chain[0] == "/"
+    assert chain[3] == "/a/b/c"
+    assert context.dir_chain("").len() == 0u64
+}
+
+test "load_instructions order nearest-last, missing skipped, cap truncates" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-context")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let inner: str = std.path.join(std.path.join(root, "proj"), "sub")
+        std.sys.Fs.make_dir_all(inner.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "AGENTS.md"), "root agents")?
+        std.sys.write_text(std.path.join(inner.clone(), "CLAUDE.md"), "inner claude")?
+        std.sys.write_text(std.path.join(inner.clone(), "AGENTS.md"), "inner agents")?
+        let dshdir: str = std.path.join(inner.clone(), ".dsh-blood")
+        std.sys.Fs.make_dir_all(dshdir.clone())?
+        std.sys.write_text(std.path.join(dshdir.clone(), "instructions.md"), "inner dsh")?
+        let files: Vec<context.InstructionFile> = context.load_instructions(inner.clone())
+        // Root file first, then inner AGENTS, CLAUDE, .dsh-blood (name
+        // order within a dir), nearest last overall.
+        assert files.len() == 4u64
+        assert files[0].content == "root agents"
+        assert files[1].content == "inner agents"
+        assert files[2].content == "inner claude"
+        assert files[3].content == "inner dsh"
+        assert files[3].path.ends_with(".dsh-blood/instructions.md")
+        // Missing cwd content yields nothing extra beyond ancestors
+        // already present: loading from root finds only root's file.
+        let from_root: Vec<context.InstructionFile> = context.load_instructions(root.clone())
+        assert from_root.len() == 1u64
+        assert context.load_instructions("".clone()).len() == 0u64
+        // Cap: a >32KB file is cut with the marker and discovery stops.
+        let bigdir: str = std.path.join(root.clone(), "bigproj")
+        std.sys.Fs.make_dir_all(bigdir.clone())?
+        let big: str = ""
+        for _i in 0u64..40000u64 {
+            big.push("x")
+        }
+        std.sys.write_text(std.path.join(bigdir.clone(), "AGENTS.md"), big.clone())?
+        std.sys.write_text(std.path.join(bigdir.clone(), "CLAUDE.md"), "never reached")?
+        let capped: Vec<context.InstructionFile> = context.load_instructions(bigdir.clone())
+        // Root AGENTS.md (ancestor) precedes, then the capped file.
+        assert capped.len() == 2u64
+        assert capped[1].content.contains("[... instructions truncated")
+        assert capped[1].content.len() <= context.MAX_TOTAL_BYTES + 16u64
+        let total: u64 = 0u64
+        for f in capped.clone() {
+            total = total + f.content.len()
+        }
+        assert total <= context.MAX_TOTAL_BYTES + 16u64
+    }
+}
+
+test "assemble_system_context appends header and paths, empty keeps base" {
+    assert context.assemble_system_context("BASE", Vec.new()) == "BASE"
+    let files: Vec<context.InstructionFile> = Vec.new()
+    files.push(context.InstructionFile { path: "/p/AGENTS.md", content: "rules here" })
+    let built: str = context.assemble_system_context("BASE", files.clone())
+    assert built.starts_with("BASE\n\n# Project instructions\n")
+    assert built.contains("## /p/AGENTS.md\nrules here\n")
+    let rendered: str = context.render_instructions(files.clone())
+    assert rendered.contains("# Project instructions")
+}
+
+test "apply_token_budget truncates oldest tool result only until under budget" {
+    let long_tool: str = ""
+    for _i in 0u64..4000u64 {
+        long_tool.push("t")
+    }
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "sys".clone() })
+    msgs.push(wire.WireMessage { role: "user", content: "question".clone() })
+    msgs.push(wire.WireMessage { role: "tool", content: long_tool.clone(), tool_call_id: "c1".clone() })
+    let under: Vec<wire.WireMessage> = context.apply_token_budget(msgs.clone(), 200000u64)
+    assert under.len() == 3u64
+    assert under[2].content.len() == 4000u64
+    let cut: Vec<wire.WireMessage> = context.apply_token_budget(msgs.clone(), 100u64)
+    assert cut.len() == 3u64
+    assert cut[0].content == "sys"
+    assert cut[1].content == "question"
+    assert cut[2].content.contains("[tool result truncated: context budget v1]")
+    assert context.estimate_wire_messages(cut.clone()) <= 100u64
+    // Idempotent: a second pass does not re-truncate its own output.
+    let again: Vec<wire.WireMessage> = context.apply_token_budget(cut.clone(), 100u64)
+    assert again[2].content == cut[2].content.clone()
+    // Unreachable budget still terminates with system/user intact.
+    let tiny: Vec<wire.WireMessage> = context.apply_token_budget(msgs.clone(), 1u64)
+    assert tiny[0].content == "sys"
+    assert tiny[1].content == "question"
+}

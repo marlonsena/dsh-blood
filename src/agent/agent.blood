@@ -328,6 +328,10 @@ pub struct agent.ApprovalPolicy {
     /// dispatched call keys (`name` + newline + raw arguments JSON),
     /// oldest first. Empty by default; threaded through dispatch.
     pub recent_calls: Vec<str> = Vec.new(),
+    /// Plan-mode state (phase 1): derived from prior tool results in
+    /// the session log at the start of an appended turn, then threaded
+    /// through dispatch as enter/propose/exit calls mutate it.
+    pub plan_state: plan.PlanState = plan.PlanState {},
 }
 
 /// One internal hook rule. Matching is data-only: a hook matches a
@@ -782,13 +786,20 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
     if call.id.len() == 0u64 {
         return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob"
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan"
     if !known {
         return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy)
     }
     match agent.validate_args(call.name.clone(), call.arguments.clone()) {
         .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
         .Ok(_) => (),
+    }
+    // Plan-mode gate (phase 1): in plan mode only read-only and
+    // planning tools run; anything else is a tool error before the
+    // approval consult (no round-trip spent on a denied-by-plan call).
+    // todo/plan tools validate their own arguments in their runners.
+    if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan. Use exit_plan to leave plan mode.", is_error: true }, policy)
     }
     // Approval hook (phase 4): consulted after validation, before any
     // execution. A reject (or a cancel consumed earlier) becomes a tool
@@ -840,6 +851,26 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
         // guard table value 30s is consulted/recorded for parity
         // with grep and future async walks.
         "glob" => tools.glob_in_root(root.clone(), args.pattern.clone(), args.path.clone()),
+        "todo" => todo.run_arguments(call.arguments.clone()),
+        "enter_plan" => {
+            let r: (tools.Outcome, plan.PlanState) = plan.run_enter(policy.plan_state.clone())
+            policy.plan_state = r.1.clone()
+            r.0
+        },
+        "propose_plan" => {
+            let text: str = match plan.parse_plan_text(call.arguments.clone()) {
+                .Ok(t) => t,
+                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy),
+            }
+            let r: (tools.Outcome, plan.PlanState) = plan.run_propose(policy.plan_state.clone(), text)
+            policy.plan_state = r.1.clone()
+            r.0
+        },
+        "exit_plan" => {
+            let r: (tools.Outcome, plan.PlanState) = plan.run_exit(policy.plan_state.clone())
+            policy.plan_state = r.1.clone()
+            r.0
+        },
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
     }
     if streak >= 2u64 {
@@ -1172,10 +1203,23 @@ priv fn agent.run_once_impl(
     policy.cancelled = false
     let result: Result<str, agent.RunError> = Result.Ok("")
     try {
+    // Context v1 (GAP-MOTOR 2.1): the wire system text is the static
+    // base prompt plus every instruction file visible from cwd
+    // (AGENTS.md/CLAUDE.md/.dsh-blood/instructions.md, nearest last,
+    // 32KB cap). system_text is logged verbatim in the system/message
+    // surface event below (model-visible implies logged; session
+    // shapes are unchanged, only the content grows). On appended
+    // turns (turn_no > 1) the turn-1 system head already tops the
+    // file and is not re-emitted, as before; the wire still sends the
+    // current built text. No extra fields are added to request/header:
+    // the estimate is an internal counter only (inventing header
+    // fields risks the v4 reader rejecting unknown keys), used by the
+    // in-memory budget guard before each provider call.
+    let system_text: str = context.build_system_context(cwd.clone(), SYSTEM_PROMPT.clone())
     let messages: Vec<wire.WireMessage> = Vec.new()
     messages.push(wire.WireMessage {
         role: "system",
-        content: SYSTEM_PROMPT.clone(),
+        content: system_text.clone(),
     })
     messages.push(wire.WireMessage { role: "user", content: user_prompt.clone() })
     let writer: session.Writer = if append {
@@ -1184,6 +1228,24 @@ priv fn agent.run_once_impl(
         session.open(session_root, cwd.clone(), session_id, agent.now_ms())?
     }
     defer writer.close_quiet()
+    // Plan-state derivation (phase 1): on appended turns, fold the
+    // prior log and re-derive plan mode from tool results so a resumed
+    // session keeps its mode (model-visible implies logged: the state
+    // comes only from already-logged tool results).
+    if append {
+        let prior_lines: Vec<str> = session.read_lines(writer.path.clone())?
+        let folded: session.DerivedHistory = session.fold_lines(prior_lines)
+        let results: Vec<str> = Vec.new()
+        let idx: u64 = 0u64
+        while idx < folded.entries.len() {
+            let entry: session.Entry = folded.entries.get_cloned(idx) ?? session.Entry {}
+            if entry.kind.clone() == "tool_result" && !entry.is_error {
+                results.push(entry.text.clone())
+            }
+            idx = idx + 1u64
+        }
+        policy.plan_state = plan.derive_from_results(results)
+    }
     writer.append("turn/start", agent.now_ms(), "{\"turn\":${turn_no}}", false, Vec.new())?
     let transport: deepseek.CurlTransport = deepseek.CurlTransport { base_url: base_url.clone() }
     // Wire flavor: DeepSeek-native fields (thinking/reasoning_effort)
@@ -1223,7 +1285,7 @@ priv fn agent.run_once_impl(
             // already at the top of the shared file; only the user
             // message is claimed again.
             if turn_no == 1u64 {
-                writer.append("system/message", agent.now_ms(), agent.system_data(turn_no, "msg-system-${session_id}", SYSTEM_PROMPT.clone())?, true, Vec.new())?
+                writer.append("system/message", agent.now_ms(), agent.system_data(turn_no, "msg-system-${session_id}", system_text.clone())?, true, Vec.new())?
             }
             writer.append("user/message", agent.now_ms(), agent.user_data("msg-user-${session_id}-t${turn_no}", user_prompt.clone())?, true, Vec.new())?
         }
@@ -1240,6 +1302,12 @@ priv fn agent.run_once_impl(
         // exactly what was attempted.
         let header_reason: str = if step == 0u64 && turn_no == 1u64 { "initial" } else if step == 0u64 { "resume" } else { "series" }
         writer.append("request/header", agent.now_ms(), agent.request_header_data(model.clone(), header_reason.clone(), effort_str.clone())?, false, Vec.new())?
+        // Context budget guard v1 (internal counter only, never
+        // logged): estimate this turn's replay list and, over the
+        // 200k-token constant, truncate the oldest tool results in
+        // the in-memory messages sent below. Logged originals in the
+        // session file are untouched.
+        messages = context.apply_token_budget(messages.clone(), context.TOKEN_BUDGET)
         let done: wire.Assembled = deepseek.complete_cancellable(
             transport.clone(),
             api_key.clone(),
@@ -1535,6 +1603,44 @@ priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
     match try std.sys.Fs.exists(p.clone()) {
         .Ok(b) => b,
         .Err(_) => false,
+    }
+}
+
+test "dispatch plan gate blocks mutating tools in plan mode and todo records state" {
+    provide { std.sys.Host } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-plan")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = td.path()
+    let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+    let enter: wire.ToolCall = wire.ToolCall { id: "p1", name: "enter_plan", arguments: "{}" }
+    let (o1, pol1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), enter.clone(), policy.clone())
+    assert !o1.is_error
+    policy = pol1.clone()
+    assert policy.plan_state.mode == "plan"
+    let bash: wire.ToolCall = wire.ToolCall { id: "p2", name: "bash", arguments: "{\"command\":\"echo nope\",\"description\":\"run\"}" }
+    let (o2, pol2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bash.clone(), policy.clone())
+    assert o2.is_error
+    assert o2.text.contains("plan mode")
+    policy = pol2.clone()
+    let todo: wire.ToolCall = wire.ToolCall { id: "p3", name: "todo", arguments: "{\"todos\":[{\"content\":\"step one\",\"status\":\"in_progress\"}]}" }
+    let (o3, pol3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), todo.clone(), policy.clone())
+    assert !o3.is_error
+    assert o3.text.contains("step one")
+    policy = pol3.clone()
+    let propose: wire.ToolCall = wire.ToolCall { id: "p4", name: "propose_plan", arguments: "{\"plan\":\"do the thing\"}" }
+    let (o4, pol4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), propose.clone(), policy.clone())
+    assert !o4.is_error
+    policy = pol4.clone()
+    assert policy.plan_state.plan_text == "do the thing"
+    let derived: plan.PlanState = plan.derive_from_results([o1.text.clone(), o4.text.clone()].to_vec())
+    assert derived.mode == "plan"
+    assert derived.plan_text == "do the thing"
+    let exit: wire.ToolCall = wire.ToolCall { id: "p5", name: "exit_plan", arguments: "{}" }
+    let (o5, pol5): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), exit.clone(), policy.clone())
+    assert !o5.is_error
+    assert pol5.plan_state.mode == "build"
+    let (o6, _pol6): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bash.clone(), pol5.clone())
+    assert !o6.is_error
     }
 }
 
@@ -1900,6 +2006,21 @@ test "dispatch repeat detection appends guard reminder on third identical call" 
         let ring: Vec<str> = agent.push_recent_call(Vec.new(), "k")
         assert agent.repeat_streak(ring.clone(), "k") == 1u64
     }
+}
+
+test "context budget guard constant and pure helper wired for the loop" {
+    assert context.TOKEN_BUDGET == 200000u64
+    let long_tool: str = ""
+    for _i in 0u64..4000u64 {
+        long_tool.push("z")
+    }
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "s".clone() })
+    msgs.push(wire.WireMessage { role: "tool", content: long_tool.clone(), tool_call_id: "c1".clone() })
+    let cut: Vec<wire.WireMessage> = context.apply_token_budget(msgs.clone(), 50u64)
+    assert cut[0].content == "s"
+    assert cut[1].content.contains("truncated: context budget v1")
+    assert context.estimate_wire_messages(cut.clone()) <= 50u64
 }
 
 test "dispatch grep and glob tools through policy" {

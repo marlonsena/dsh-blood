@@ -1,0 +1,436 @@
+/// Plan-mode pure core (GAP-MOTOR 2.2, phase 1): a logged-state machine in
+/// the spirit of upstream plan-mode (plan state folded from the session
+/// log), reduced to a pure core with no dispatch wiring. CTO wires the
+/// tools in agent.blood later; this module owns the state, transitions,
+/// renders, re-derivation from tool RESULT texts, and the read-only
+/// policy gate (`plan.allows`).
+///
+/// Render format (v1): a machine line `plan-state|<mode>|<step>|<escaped
+/// plan text>` (plan text is the last field, backslash-escaped for `\`,
+/// newline, carriage return, tab, so it stays on one line), then a human
+/// block whose plan lines are indented two spaces (so plan text can never
+/// be mistaken for a machine line). `derive_from_results` folds a result
+/// history back to the last recorded state; results without a machine
+/// line (including plan error Outcomes) leave the state untouched.
+namespace plan
+
+pub const plan.MODE_BUILD: str = "build";
+pub const plan.MODE_PLAN: str = "plan";
+pub const plan.MACHINE_PREFIX: str = "plan-state|";
+
+pub struct plan.PlanState {
+    pub mode: str = "build",
+    pub plan_text: str = "",
+    pub step: u64 = 0u64,
+}
+
+priv fn plan.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn plan.ok_outcome(state: plan.PlanState) -> tools.Outcome {
+    tools.Outcome { text: plan.render(state.clone()), is_error: false }
+}
+
+priv fn plan.escape_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn plan.unescape_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            let n: u8 = s.byte(i + 1u64)
+            if n == 110u8 {
+                out.push_byte(10u8)
+            } else if n == 114u8 {
+                out.push_byte(13u8)
+            } else if n == 116u8 {
+                out.push_byte(9u8)
+            } else {
+                out.push_byte(n)
+            }
+            i = i + 2u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn plan.parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+/// Fieldwise equality for states and round-trip tests.
+pub fn plan.equal(a: plan.PlanState, b: plan.PlanState) -> bool {
+    a.mode == b.mode && a.plan_text == b.plan_text && a.step == b.step
+}
+
+/// build -> plan. Any existing plan text is kept (re-planning revises it).
+/// Errors when already in plan mode.
+pub fn plan.enter_plan(state: plan.PlanState) -> Result<plan.PlanState, str> {
+    if state.mode != plan.MODE_BUILD {
+        return Result.Err("Error: invalid plan transition: enter_plan requires mode 'build' (got '${state.mode}')")
+    }
+    Result.Ok(plan.PlanState { mode: plan.MODE_PLAN.clone(), plan_text: state.plan_text.clone(), step: state.step + 1u64 })
+}
+
+/// Records (or replaces) the proposed plan text. Plan mode only; text
+/// must be non-empty after trim. Stored verbatim as proposed.
+pub fn plan.propose_plan(state: plan.PlanState, text: str) -> Result<plan.PlanState, str> {
+    if state.mode != plan.MODE_PLAN {
+        return Result.Err("Error: invalid plan transition: propose_plan requires mode 'plan' (got '${state.mode}')")
+    }
+    if text.trim().len() == 0u64 {
+        return Result.Err("Error: invalid plan proposal: `plan` must be a non-empty string")
+    }
+    Result.Ok(plan.PlanState { mode: plan.MODE_PLAN.clone(), plan_text: text.clone(), step: state.step + 1u64 })
+}
+
+/// Leaves plan mode. `reject=false` approves the recorded plan: requires
+/// plan mode with a proposed text, lands in build (text kept as the last
+/// approved plan). `reject=true` discards the proposal and stays in plan
+/// mode (keep-planning path). Errors name the violated precondition.
+pub fn plan.exit_plan(state: plan.PlanState, reject: bool) -> Result<plan.PlanState, str> {
+    if state.mode != plan.MODE_PLAN {
+        return Result.Err("Error: invalid plan transition: exit_plan requires mode 'plan' (got '${state.mode}')")
+    }
+    if reject {
+        return Result.Ok(plan.PlanState { mode: plan.MODE_PLAN.clone(), plan_text: "".clone(), step: state.step + 1u64 })
+    }
+    if state.plan_text.trim().len() == 0u64 {
+        return Result.Err("Error: invalid plan transition: exit_plan requires a proposed plan (call propose_plan first)")
+    }
+    Result.Ok(plan.PlanState { mode: plan.MODE_BUILD.clone(), plan_text: state.plan_text.clone(), step: state.step + 1u64 })
+}
+
+/// Approves the recorded plan and leaves plan mode (exit_plan, reject=false).
+pub fn plan.approve_plan(state: plan.PlanState) -> Result<plan.PlanState, str> {
+    plan.exit_plan(state.clone(), false)
+}
+
+/// Renders a state: machine line first, then human-readable mode and the
+/// plan text (indented). Parseable back by `derive_from_results`.
+pub fn plan.render(state: plan.PlanState) -> str {
+    let out: str = ""
+    out.push("${plan.MACHINE_PREFIX}${state.mode}|${state.step}|${plan.escape_text(state.plan_text.clone())}\n")
+    out.push("Plan mode: ${state.mode} (step ${state.step})")
+    if state.mode == plan.MODE_PLAN {
+        out.push("\nPlan proposal:")
+        if state.plan_text.trim().len() == 0u64 {
+            out.push("\n  (no plan proposed yet)")
+        } else {
+            for line in state.plan_text.lines().clone() {
+                out.push("\n  ${line}")
+            }
+        }
+    } else if state.plan_text.trim().len() > 0u64 {
+        out.push("\nLast plan:")
+        for line in state.plan_text.lines().clone() {
+            out.push("\n  ${line}")
+        }
+    }
+    out
+}
+
+priv fn plan.parse_machine_line(line: str) -> Option<plan.PlanState> {
+    if !line.starts_with(plan.MACHINE_PREFIX.clone()) {
+        return Option.None
+    }
+    let rest: str = line[plan.MACHINE_PREFIX.len()..line.len()].clone()
+    let m_end: u64 = match try rest.find("|".clone()) {
+        .Ok(i) => i,
+        .Err(_) => return Option.None,
+    }
+    let mode: str = rest[0u64..m_end].clone()
+    if !(mode == plan.MODE_BUILD || mode == plan.MODE_PLAN) {
+        return Option.None
+    }
+    let rest2: str = rest[(m_end + 1u64)..rest.len()].clone()
+    let s_end: u64 = match try rest2.find("|".clone()) {
+        .Ok(i) => i,
+        .Err(_) => return Option.None,
+    }
+    let step: u64 = plan.parse_u64_or(rest2[0u64..s_end].clone(), 0u64)
+    let raw_text: str = rest2[(s_end + 1u64)..rest2.len()].clone()
+    Option.Some { value: plan.PlanState { mode, plan_text: plan.unescape_text(raw_text), step } }
+}
+
+/// Folds a sequence of tool RESULT texts into the current plan state: the
+/// last machine line wins; results without one are ignored. Defaults to
+/// build mode, empty plan, step 0 before any plan tool ran.
+pub fn plan.derive_from_results(results: Vec<str>) -> plan.PlanState {
+    let current: plan.PlanState = plan.PlanState {}
+    for result in results.clone() {
+        for line in result.lines().clone() {
+            match plan.parse_machine_line(line.clone()) {
+                .Some(state) => current = state,
+                .None => (),
+            }
+        }
+    }
+    current
+}
+
+/// Read-only policy gate for dispatch. Build mode allows every tool. Plan
+/// mode is an allowlist: read/grep/glob, the todo tool, and the plan
+/// tools themselves; mutating tools (write/edit/bash) and unknown names
+/// are denied. Any non-build mode is treated restrictively.
+pub fn plan.allows(tool_name: str, state: plan.PlanState) -> bool {
+    if state.mode == plan.MODE_BUILD {
+        return true
+    }
+    tool_name == "read"
+        || tool_name == "grep"
+        || tool_name == "glob"
+        || tool_name == "todo"
+        || tool_name == "enter_plan"
+        || tool_name == "propose_plan"
+        || tool_name == "exit_plan"
+}
+
+/// Tool wrapper for `enter_plan`: (Outcome, next state). On a rejected
+/// transition the Outcome is an error and the state passes through
+/// unchanged, so dispatch can append the Outcome and keep the old state.
+pub fn plan.run_enter(state: plan.PlanState) -> (tools.Outcome, plan.PlanState) {
+    match plan.enter_plan(state.clone()) {
+        .Err(message) => (plan.err_outcome(message), state.clone()),
+        .Ok(next) => (plan.ok_outcome(next.clone()), next),
+    }
+}
+
+/// Tool wrapper for `propose_plan` with the raw plan text argument.
+pub fn plan.run_propose(state: plan.PlanState, text: str) -> (tools.Outcome, plan.PlanState) {
+    match plan.propose_plan(state.clone(), text.clone()) {
+        .Err(message) => (plan.err_outcome(message), state.clone()),
+        .Ok(next) => (plan.ok_outcome(next.clone()), next),
+    }
+}
+
+/// Tool wrapper for `exit_plan` ({} args): approves the recorded plan and
+/// leaves plan mode. The reject path is `plan.exit_plan(state, true)`,
+/// for a future review-answer wiring; the tool itself never rejects.
+pub fn plan.run_exit(state: plan.PlanState) -> (tools.Outcome, plan.PlanState) {
+    match plan.exit_plan(state.clone(), false) {
+        .Err(message) => (plan.err_outcome(message), state.clone()),
+        .Ok(next) => (plan.ok_outcome(next.clone()), next),
+    }
+}
+
+priv fn plan.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+/// Parses raw `propose_plan` arguments JSON `{"plan": "..."}`. Non-empty
+/// validation belongs to the transition; this only checks presence/type.
+pub fn plan.parse_plan_text(arguments: str) -> Result<str, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for propose_plan must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: tool arguments for propose_plan must be a JSON object"),
+    }
+    match plan.jget(root.clone(), "plan") {
+        .Some(.Str { value }) => Result.Ok(value),
+        .Some(_) => Result.Err("Error: tool arguments: field 'plan' must be a string"),
+        .None => Result.Err("Error: tool arguments: missing required field 'plan'"),
+    }
+}
+
+/// Model-visible spec for `enter_plan`. Registered (appended) by tools.specs().
+pub fn plan.enter_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "enter_plan",
+        description: "Enter plan mode: read-only planning. While in plan mode, mutating tools (write, edit, bash) are denied; use read, grep, glob, todo and propose_plan, then exit_plan when the plan is ready.",
+        parameters: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for `propose_plan`. Registered (appended) by tools.specs().
+pub fn plan.propose_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "propose_plan",
+        description: "Record the complete proposed plan as markdown while in plan mode. Replaces any previous proposal. Does not leave plan mode; call exit_plan to present the recorded plan for approval.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\"}},\"required\":[\"plan\"],\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for `exit_plan`. Registered (appended) by tools.specs().
+pub fn plan.exit_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "exit_plan",
+        description: "Only in plan mode, after propose_plan. Present the recorded plan for approval and leave plan mode; carry out the plan starting with the next step.",
+        parameters: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+    }
+}
+
+test "plan transitions enforce the state machine" {
+    let start: plan.PlanState = plan.PlanState {}
+    assert start.mode == "build"
+    assert start.step == 0u64
+    // propose / approve / exit are invalid from build.
+    match plan.propose_plan(start.clone(), "# P\nbody".clone()) {
+        .Err(message) => assert message.contains("propose_plan requires mode 'plan' (got 'build')"),
+        .Ok(_) => assert false,
+    }
+    match plan.approve_plan(start.clone()) {
+        .Err(message) => assert message.contains("exit_plan requires mode 'plan' (got 'build')"),
+        .Ok(_) => assert false,
+    }
+    match plan.exit_plan(start.clone(), true) {
+        .Err(message) => assert message.contains("exit_plan requires mode 'plan'"),
+        .Ok(_) => assert false,
+    }
+    // enter: build -> plan, step bumps; re-enter errors.
+    let entered: plan.PlanState = match plan.enter_plan(start.clone()) {
+        .Ok(s) => s,
+        .Err(_) => plan.PlanState {},
+    }
+    assert entered.mode == "plan"
+    assert entered.step == 1u64
+    match plan.enter_plan(entered.clone()) {
+        .Err(message) => assert message.contains("enter_plan requires mode 'build' (got 'plan')"),
+        .Ok(_) => assert false,
+    }
+    // exit without a proposal errors; blank proposal errors.
+    match plan.approve_plan(entered.clone()) {
+        .Err(message) => assert message.contains("requires a proposed plan"),
+        .Ok(_) => assert false,
+    }
+    match plan.propose_plan(entered.clone(), "   ".clone()) {
+        .Err(message) => assert message.contains("must be a non-empty string"),
+        .Ok(_) => assert false,
+    }
+    // propose -> approve: back to build, text kept, step bumps each time.
+    let proposed: plan.PlanState = match plan.propose_plan(entered.clone(), "# Ship it\n1. do x".clone()) {
+        .Ok(s) => s,
+        .Err(_) => plan.PlanState {},
+    }
+    assert proposed.mode == "plan"
+    assert proposed.plan_text == "# Ship it\n1. do x"
+    assert proposed.step == 2u64
+    let approved: plan.PlanState = match plan.approve_plan(proposed.clone()) {
+        .Ok(s) => s,
+        .Err(_) => plan.PlanState {},
+    }
+    assert approved.mode == "build"
+    assert approved.plan_text == "# Ship it\n1. do x"
+    assert approved.step == 3u64
+    // exit_plan(reject=true): stays in plan, proposal discarded.
+    let rejected: plan.PlanState = match plan.exit_plan(proposed.clone(), true) {
+        .Ok(s) => s,
+        .Err(_) => plan.PlanState {},
+    }
+    assert rejected.mode == "plan"
+    assert rejected.plan_text == ""
+    assert rejected.step == 3u64
+}
+
+test "plan render and derive round-trip through result history" {
+    let start: plan.PlanState = plan.PlanState {}
+    let (out1, entered): (tools.Outcome, plan.PlanState) = plan.run_enter(start.clone())
+    assert !out1.is_error
+    assert out1.text.contains("plan-state|plan|1|")
+    assert out1.text.contains("Plan mode: plan (step 1)")
+    let (bad, unchanged): (tools.Outcome, plan.PlanState) = plan.run_propose(start.clone(), "# Nope".clone())
+    assert bad.is_error
+    assert plan.equal(unchanged.clone(), start.clone())
+    let text: str = "# Relatório | pipes\nsecond line\nplan-state|build|99|fake".clone()
+    let (out2, proposed): (tools.Outcome, plan.PlanState) = plan.run_propose(entered.clone(), text.clone())
+    assert !out2.is_error
+    // The indented human copy must not be mistaken for a machine line.
+    let history: Vec<str> = Vec.new()
+    history.push(out1.text.clone())
+    history.push("unrelated tool result".clone())
+    history.push(bad.text.clone())
+    history.push(out2.text.clone())
+    let derived: plan.PlanState = plan.derive_from_results(history.clone())
+    assert plan.equal(derived.clone(), proposed.clone())
+    assert derived.plan_text == text
+    // No plan results derives the default build state.
+    let noise: Vec<str> = Vec.new()
+    noise.push("nothing here".clone())
+    assert plan.equal(plan.derive_from_results(noise.clone()), plan.PlanState {})
+    // run_exit approves and lands in build with the text kept.
+    let (out3, exited): (tools.Outcome, plan.PlanState) = plan.run_exit(proposed.clone())
+    assert !out3.is_error
+    assert exited.mode == "build"
+    assert exited.plan_text == text
+    assert out3.text.contains("Last plan:")
+}
+
+test "plan allows matrix differs between plan and build mode" {
+    let build: plan.PlanState = plan.PlanState {}
+    let planning: plan.PlanState = plan.PlanState { mode: "plan".clone(), plan_text: "".clone(), step: 1u64 }
+    // Build mode allows everything, named or not.
+    assert plan.allows("write", build.clone())
+    assert plan.allows("edit", build.clone())
+    assert plan.allows("bash", build.clone())
+    assert plan.allows("read", build.clone())
+    assert plan.allows("todo", build.clone())
+    assert plan.allows("anything_else", build.clone())
+    // Plan mode: read-only + todo + plan tools only.
+    assert plan.allows("read", planning.clone())
+    assert plan.allows("grep", planning.clone())
+    assert plan.allows("glob", planning.clone())
+    assert plan.allows("todo", planning.clone())
+    assert plan.allows("enter_plan", planning.clone())
+    assert plan.allows("propose_plan", planning.clone())
+    assert plan.allows("exit_plan", planning.clone())
+    assert !plan.allows("write", planning.clone())
+    assert !plan.allows("edit", planning.clone())
+    assert !plan.allows("bash", planning.clone())
+    assert !plan.allows("anything_else", planning.clone())
+}
+
+test "plan parse_plan_text checks presence and type" {
+    match plan.parse_plan_text("{\"plan\":\"# P\"}".clone()) {
+        .Ok(text) => assert text == "# P",
+        .Err(_) => assert false,
+    }
+    match plan.parse_plan_text("{}".clone()) {
+        .Err(message) => assert message.contains("missing required field 'plan'"),
+        .Ok(_) => assert false,
+    }
+    match plan.parse_plan_text("{\"plan\":7}".clone()) {
+        .Err(message) => assert message.contains("field 'plan' must be a string"),
+        .Ok(_) => assert false,
+    }
+    match plan.parse_plan_text("nope".clone()) {
+        .Err(message) => assert message.contains("must be a JSON object"),
+        .Ok(_) => assert false,
+    }
+}

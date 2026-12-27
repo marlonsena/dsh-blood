@@ -844,6 +844,14 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
         description: "List files under the workspace matching a glob pattern (*, **, ?), as sorted relative paths.",
         parameters: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}",
     })
+    // Phase 1 (GAP-MOTOR 2.2): todo + plan-mode specs, appended at the end
+    // (specs live here; the spec bodies live in todo.blood / plan.blood).
+    // Dispatch wiring is in agent.blood and lands separately; until then
+    // these names have specs but no dispatch arm.
+    specs.push(todo.spec())
+    specs.push(plan.enter_spec())
+    specs.push(plan.propose_spec())
+    specs.push(plan.exit_spec())
     specs
 }
 
