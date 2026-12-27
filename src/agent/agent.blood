@@ -420,18 +420,27 @@ priv fn tool_result_data(step1: u64, call: wire.ToolCall, outcome: tools.Outcome
 /// Tools MUST be announced here before any tool/call, or the official
 /// reader refuses the tool lifecycle. `parameters` embeds the raw JSON
 /// schema string. Per SPEC-motor 2.1 the snapshot carries the exact
-/// config sent (reasoningEffort mirrors cfg.effort in run_once); the
+/// config sent: the caller passes the same effort string it put in
+/// `deepseek.RequestConfig.effort` for the request built below this
+/// header (run_once derives it from cfg.effort, no second source of
+/// truth, no env lookup); the
 /// system prompt is NOT stored here because the installed v4 reader
 /// rejects retired header.system and carries system text in the
 /// system/message surface event instead (see system_data below).
 /// Reason vocabulary per SPEC-motor 2.1: initial (first header only),
 /// resume, change, or series.
-priv fn request_header_data(model: str, reason: str) -> str fails { std.Malformed } {
+/// Known simplification: when the config carries no effort the header
+/// records "" rather than mirroring a wire reasoning_effort that was
+/// never sent; run_once always sets effort today, so production headers
+/// keep carrying the value actually sent on the request.
+priv fn request_header_data(model: str, reason: str, effort: str) -> str fails { std.Malformed } {
     let out: str = "{\"header\":{\"config\":{\"provider\":"
     out.push(wire.json_string(PROVIDER.clone())?)
     out.push(",\"model\":")
     out.push(wire.json_string(model)?)
-    out.push(",\"reasoningEffort\":\"high\"}")
+    out.push(",\"reasoningEffort\":")
+    out.push(wire.json_string(effort)?)
+    out.push("}")
     out.push(",\"tools\":[")
     let specs: Vec<wire.ToolSpec> = tools.specs()
     let first: bool = true
@@ -498,6 +507,13 @@ pub fn agent.run_once(
         thinking: Option.Some { value: "enabled" },
         effort: Option.Some { value: "high" },
     }
+    // The header snapshot must mirror the cfg actually sent (review 3,
+    // #29 partial): derive the recorded reasoningEffort from cfg.effort
+    // itself instead of restating a literal that could drift from it.
+    let effort_str: str = match cfg.effort.clone() {
+        .Some(e) => e,
+        .None => "",
+    }
     let final_text: str = ""
     let finished: bool = false
     for step in 0u64..agent.MAX_TURNS {
@@ -514,8 +530,15 @@ pub fn agent.run_once(
         // only. Later steps restate the unchanged config (model, effort,
         // system and tools never switch inside run_once) as "series";
         // "change"/"resume" are reserved for actual switches.
+        // The header is emitted before the provider call by spec
+        // snapshot semantics (the config must be announced before the
+        // attempt it describes), so a failed attempt leaves this header
+        // and its step/start unpaired. That orphan-on-failure is the
+        // spec-consistent snapshot shape, not a bug: the next run/step
+        // restates a fresh header, and the recorded sequence stays
+        // exactly what was attempted.
         let header_reason: str = if step == 0u64 { "initial" } else { "series" }
-        writer.append("request/header", agent.now_ms(), agent.request_header_data(model.clone(), header_reason.clone())?, false, Vec.new())?
+        writer.append("request/header", agent.now_ms(), agent.request_header_data(model.clone(), header_reason.clone(), effort_str.clone())?, false, Vec.new())?
         let done: wire.Assembled = deepseek.complete(
             transport.clone(),
             api_key.clone(),
@@ -579,12 +602,17 @@ test "v4 event payload builders pin the official shapes" {
     assert user == "{\"id\":\"msg-user-1\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello compat\"}],\"source\":{\"kind\":\"user\"}}"
     let sys: str = agent.system_data("msg-system-1", "sys prompt")?
     assert sys == "{\"turn\":1,\"step\":1,\"message\":{\"id\":\"msg-system-1\",\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"sys prompt\"}],\"source\":{\"kind\":\"system-prompt\",\"complete\":true}}}"
-    let header: str = agent.request_header_data("deepseek-v4-flash", "initial")?
+    let header: str = agent.request_header_data("deepseek-v4-flash", "initial", "high")?
     assert header.contains("\"config\":{\"provider\":\"deepseek\",\"model\":\"deepseek-v4-flash\",\"reasoningEffort\":\"high\"}")
     assert header.contains("\"name\":\"read\"")
     assert header.contains("\"name\":\"bash\"")
     assert header.contains("\"reason\":\"initial\"")
-    let series: str = agent.request_header_data("deepseek-v4-flash", "series")?
+    // reasoningEffort mirrors the effort the caller put in the request
+    // config (run_once passes cfg.effort); it is not a fixed literal.
+    let low: str = agent.request_header_data("deepseek-v4-flash", "initial", "low")?
+    assert low.contains("\"reasoningEffort\":\"low\"")
+    assert !low.contains("\"reasoningEffort\":\"high\"")
+    let series: str = agent.request_header_data("deepseek-v4-flash", "series", "high")?
     assert series.contains("\"reason\":\"series\"")
     assert !series.contains("\"reason\":\"initial\"")
     let call: wire.ToolCall = wire.ToolCall { id: "call-compat-1", name: "read", arguments: "{\"file_path\":\"x\"}" }
@@ -625,7 +653,7 @@ test "compat fixture session writes a v4 zstd session when env root is set" {
             w.append("step/start", 1700000000002u64, "{\"turn\":1,\"step\":1}", false, Vec.new())?
             w.append("system/message", 1700000000003u64, agent.system_data("msg-system-compat-fixture-1", SYSTEM_PROMPT.clone())?, true, Vec.new())?
             w.append("user/message", 1700000000004u64, agent.user_data("msg-user-compat-fixture-1", "hello compat")?, true, Vec.new())?
-            w.append("request/header", 1700000000005u64, agent.request_header_data("deepseek-v4-flash", "initial")?, false, Vec.new())?
+            w.append("request/header", 1700000000005u64, agent.request_header_data("deepseek-v4-flash", "initial", "high")?, false, Vec.new())?
             let call: wire.ToolCall = wire.ToolCall { id: "call-compat-1", name: "read", arguments: "{\"file_path\":\"/tmp/dsh-blood-compat-cwd/a.txt\"}" }
             let done: wire.Assembled = wire.Assembled {}
             done.text = "hi compat"

@@ -66,26 +66,10 @@ priv fn resolve_maybe(root: str, file_path: str) -> Result<str, str> needs { std
     }
 }
 
-priv fn read_file_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
-    // Kind check before open-read (finding 26): Fs.stat follows links, so
-    // a symlink to a regular file still reads, but a FIFO, device, socket
-    // or directory is refused here instead of blocking on open/read.
-    let st: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) {
-        .Ok(s) => s,
-        .Err(_) => return Result.Err("Error: cannot read ${path}"),
-    }
-    if !(st.kind is std.sys.FileKind.File) {
-        return Result.Err("Error: cannot read ${path}: not a regular file")
-    }
-    try {
-        Result.Ok(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } => Result.Err("Error: cannot read ${path}"),
-        std.Malformed { .. } => Result.Err("Error: cannot read ${path} as UTF-8 text"),
-    }
-}
-
-/// Bounded read for the `read` tool (finding 26). Blood std has no
+/// Bounded read shared by the `read` and `edit` tools (findings 26 and
+/// N2 of REVIEW-code-3: edit previously went through an unbounded
+/// whole-file load, so a huge/sparse in-root file was read entirely into
+/// memory before any cap was consulted). Blood std has no
 /// line-iteration API, so instead of loading the whole file and only then
 /// applying the line cap: (1) stat (following links) refuses non-regular
 /// files (FIFO/device/socket/dir, kind != File) and regular files over
@@ -232,7 +216,9 @@ priv fn tools.edit_core(
     if old_string == new_string {
         return tools.err_outcome("Error: old_string and new_string must differ")
     }
-    match tools.read_file_text(file_path.clone()) {
+    // Bounded read (finding N2): oversized or non-regular targets are
+    // refused by name before anything is loaded, exactly like `read`.
+    match tools.read_file_bounded(file_path.clone()) {
         .Err(message) => tools.err_outcome(message),
         .Ok(text) => {
             let parts: Vec<str> = text.split(old_string.clone())
@@ -515,5 +501,36 @@ test "edit publishes atomically preserving mode and leaves no temp file" {
             assert !entry.name.contains("blood-tmp")
             assert !entry.name.contains(".tmp")
         }
+    }
+}
+
+/// Finding N2: edit must go through the same bounded reader as read, so
+/// an oversized sparse file is refused by one stat (never loaded) and a
+/// FIFO by the kind check, while a normal small edit is unchanged.
+test "edit rejects oversized sparse file and FIFO via bounded read" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-tools-editguard")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sparse: str = std.path.join(td.path(), "sparse.txt")
+        std.sys.write_text(sparse.clone(), "")?
+        let tr: tools.Outcome = tools.bash("truncate -s 16M ${sparse}", "create sparse fixture", 5000u64, "")
+        assert !tr.is_error
+        let big_out: tools.Outcome = tools.edit(sparse.clone(), "x", "y", false)
+        assert big_out.is_error
+        assert big_out.text.contains("read limit")
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sparse.clone()))?
+        assert st.len == 16777216u64
+        let fifo: str = std.path.join(td.path(), "pipe")
+        let mk: tools.Outcome = tools.bash("mkfifo ${fifo}", "create fifo fixture", 5000u64, "")
+        assert !mk.is_error
+        let fifo_out: tools.Outcome = tools.edit(fifo.clone(), "x", "y", false)
+        assert fifo_out.is_error
+        assert fifo_out.text.contains("not a regular file")
+        // A normal small edit still works exactly as before.
+        let small: str = std.path.join(td.path(), "small.txt")
+        std.sys.write_text(small.clone(), "hello world")?
+        let done: tools.Outcome = tools.edit(small.clone(), "world", "blood", false)
+        assert !done.is_error
+        assert std.sys.Fs.read_text(small.clone())? == "hello blood"
     }
 }

@@ -5,10 +5,12 @@
 /// Hardening (review findings 1, 3, 4, 5):
 /// - Child env is a deny-list scrubbed copy of the inherited env (see
 ///   `scrubbed_child_env`): names containing KEY/TOKEN/SECRET/PASSWORD/
-///   PASSWD/CREDENTIAL, dynamic-linker injection vars (LD_PRELOAD,
-///   LD_LIBRARY_PATH, LD_DEBUG*, DYLD_*) and shell startup hooks
-///   (BASH_ENV, ENV, PROMPT_COMMAND) never reach the shell, so
-///   `printenv` cannot exfiltrate conventionally named API keys.
+///   PASSWD/CREDENTIAL/AUTH/BEARER/JWT/SESSION, the exact handles
+///   KUBECONFIG and SSH_AUTH_SOCK, GNUPG* names, dynamic-linker
+///   injection vars (LD_PRELOAD, LD_LIBRARY_PATH, LD_DEBUG*, DYLD_*)
+///   and shell startup hooks (BASH_ENV, ENV, PROMPT_COMMAND) never
+///   reach the shell, so `printenv` cannot exfiltrate conventionally
+///   named API keys or credential/session handles (finding N4).
 ///   Residual risk, stated plainly: a deny-list is not a whitelist, and
 ///   this is NOT a sandbox (finding #3, partial). Bash runs with cwd
 ///   rooted in the workspace, but the command text itself is
@@ -46,10 +48,17 @@ pub fn tools.clamp_timeout_ms(timeout_ms: u64) -> u64 {
 /// child, either because it looks like a secret carrier or because it is
 /// an injection hook:
 /// - Secret carriers: the name CONTAINS KEY, TOKEN, SECRET, PASSWORD,
-///   PASSWD or CREDENTIAL. The broad KEY substring is deliberate: it
-///   catches DEEPSEEK_KEY, APIKEY and CUSTOM_TOKEN-style variants that
-///   an exact-API_KEY rule misses (it also drops harmless names like
-///   MONKEY; that false positive is accepted).
+///   PASSWD, CREDENTIAL, AUTH, BEARER, JWT or SESSION (finding N4: bare
+///   AUTH/BEARER/JWT/SESSION previously passed, and SSH_AUTH_SOCK is
+///   covered by the AUTH substring). The broad substrings are
+///   deliberate: they catch DEEPSEEK_KEY, APIKEY, CUSTOM_TOKEN and
+///   MY_SESSION_ID-style variants that exact-name rules miss. The
+///   false-positive tradeoff is accepted for agent bash children:
+///   harmless names like MONKEY (KEY) or SESSION_TYPE (SESSION) are
+///   dropped too, which is fine because a bash child does not need
+///   this process's auth/session handles to do useful work.
+/// - Credential infrastructure handles: exactly KUBECONFIG or
+///   SSH_AUTH_SOCK, and any GNUPG* name (GNUPG_*, GNUPGHOME).
 /// - Dynamic-linker injection: LD_PRELOAD, LD_LIBRARY_PATH, any
 ///   LD_DEBUG* name, any DYLD_* name.
 /// - Shell startup hooks: BASH_ENV, ENV, PROMPT_COMMAND.
@@ -73,10 +82,22 @@ pub fn tools.env_name_denied(name: str) -> bool {
     if up.contains("CREDENTIAL") {
         return true
     }
-    if up == "LD_PRELOAD" || up == "LD_LIBRARY_PATH" || up == "BASH_ENV" || up == "ENV" || up == "PROMPT_COMMAND" {
+    if up.contains("AUTH") {
         return true
     }
-    if up.starts_with("LD_DEBUG") || up.starts_with("DYLD_") {
+    if up.contains("BEARER") {
+        return true
+    }
+    if up.contains("JWT") {
+        return true
+    }
+    if up.contains("SESSION") {
+        return true
+    }
+    if up == "LD_PRELOAD" || up == "LD_LIBRARY_PATH" || up == "BASH_ENV" || up == "ENV" || up == "PROMPT_COMMAND" || up == "KUBECONFIG" || up == "SSH_AUTH_SOCK" {
+        return true
+    }
+    if up.starts_with("LD_DEBUG") || up.starts_with("DYLD_") || up.starts_with("GNUPG") {
         return true
     }
     false
@@ -418,6 +439,14 @@ test "env scrub drops secret names case-insensitively and keeps the rest" {
     pairs.push(("PROMPT_COMMAND", "evil-cmd"))
     pairs.push(("NORMAL_VAR", "normal-value"))
     pairs.push(("LANG", "C.UTF-8"))
+    pairs.push(("AUTH_TOKEN_X", "fake-auth-x"))
+    pairs.push(("BEARER", "fake-bearer"))
+    pairs.push(("JWT_SECRET", "fake-jwt"))
+    pairs.push(("MY_SESSION_ID", "fake-session-id"))
+    pairs.push(("SESSION_TYPE", "tty"))
+    pairs.push(("KUBECONFIG", "/home/tester/.kube/config"))
+    pairs.push(("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock"))
+    pairs.push(("GNUPG_AGENT_INFO", "/tmp/gpg.sock"))
     let envv: Vec<str> = tools.scrubbed_child_env(pairs.clone())
     let joined: str = ""
     for entry in envv.clone() {
@@ -455,6 +484,23 @@ test "env scrub drops secret names case-insensitively and keeps the rest" {
     assert !joined.contains("/tmp/evil.sh")
     assert !joined.contains("PROMPT_COMMAND")
     assert !joined.contains("evil-cmd")
+    assert !joined.contains("AUTH_TOKEN_X")
+    assert !joined.contains("fake-auth-x")
+    assert !joined.contains("BEARER")
+    assert !joined.contains("fake-bearer")
+    assert !joined.contains("JWT_SECRET")
+    assert !joined.contains("fake-jwt")
+    assert !joined.contains("MY_SESSION_ID")
+    assert !joined.contains("fake-session-id")
+    // Documented false positive (finding N4): SESSION_TYPE is dropped
+    // by the SESSION substring; acceptable for agent bash children.
+    assert !joined.contains("SESSION_TYPE")
+    assert !joined.contains("KUBECONFIG")
+    assert !joined.contains(".kube/config")
+    assert !joined.contains("SSH_AUTH_SOCK")
+    assert !joined.contains("ssh-agent.sock")
+    assert !joined.contains("GNUPG_AGENT_INFO")
+    assert !joined.contains("gpg.sock")
 }
 
 test "bash child env does not leak inherited secrets but keeps PATH" {

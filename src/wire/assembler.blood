@@ -4,6 +4,14 @@
 /// stop with zero opened blocks is EmptyResponse.
 namespace wire
 
+/// Hardening caps (review 3, N1): the transport byte cap bounds decoded
+/// content but not the *count* of chunks or tool calls a hostile stream can
+/// pack under it, and the assembler runs synchronously in the transport
+/// read loop, so an uncapped count is unbounded CPU. Exceeding either cap
+/// fails Malformed and stops the response.
+pub const wire.MAX_TOOL_CALLS: u64 = 256u64;
+pub const wire.MAX_CHUNKS: u64 = 1_000_000u64;
+
 @derive(std.Eq)
 pub struct wire.ToolCall {
     pub index: u64 = 0u64,
@@ -46,6 +54,13 @@ pub struct wire.Assembler {
     pub acc: wire.Assembled = wire.Assembled {},
     pub pending_finish: Option<wire.FinishKind> = Option.None,
     pub pending_usage: Option<wire.Usage> = Option.None,
+    pub chunks_seen: u64 = 0u64,
+    // Parallel to acc.calls (same length, same order): the merge key of the
+    // call at each position. Keeping the keys in a plain Vec<u64> lets the
+    // index lookup compare u64s instead of cloning a full ToolCall (three
+    // strings) per comparison, which was O(k^2) string copies for k
+    // distinct-index deltas (review 3, N1).
+    pub call_indexes: Vec<u64> = Vec.new(),
 }
 
 pub fn wire.Assembler.new() -> wire.Assembler {
@@ -146,6 +161,10 @@ priv fn clone_call(c: wire.ToolCall) -> wire.ToolCall {
 /// Applies one SSE data payload (not [DONE]). Finish and usage are recorded
 /// as pending and only surface from `finish`.
 pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Delta> fails { wire.SseError } {
+    a.chunks_seen = a.chunks_seen + 1u64
+    if a.chunks_seen > wire.MAX_CHUNKS {
+        fail wire.SseError.Malformed { message: "assembler chunk cap exceeded (1000000 chunks per response)" }
+    }
     let deltas: Vec<wire.Delta> = Vec.new()
     let root: std.json.Value = try {
         std.json.decode<std.json.Value>(payload)?
@@ -244,16 +263,28 @@ pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Del
                     },
                     .None => (),
                 }
+                // Merge lookup by index (review 3, N1): fast path is the
+                // call sitting at position idx (the normal provider shape:
+                // dense indexes in first-appearance order), verified
+                // against the parallel key vec; otherwise a linear scan of
+                // the u64 keys only. No ToolCall is cloned per comparison,
+                // so a delta costs O(1) key compares in the normal shape
+                // and the scan is bounded by MAX_TOOL_CALLS regardless.
                 let pos: u64 = a.acc.calls.len()
-                for j in 0u64..a.acc.calls.len() {
-                    // Clone-free index read goes through a snapshot below.
-                    let snap: wire.ToolCall = clone_call(a.acc.calls.get_cloned(j) ?? wire.ToolCall {})
-                    if snap.index == idx {
-                        pos = j
-                        break
+                if idx < a.call_indexes.len() && (a.call_indexes.get_cloned(idx) ?? 18446744073709551615u64) == idx {
+                    pos = idx
+                } else {
+                    for j in 0u64..a.acc.calls.len() {
+                        if (a.call_indexes.get_cloned(j) ?? 18446744073709551615u64) == idx {
+                            pos = j
+                            break
+                        }
                     }
                 }
                 if pos == a.acc.calls.len() {
+                    if a.acc.calls.len() >= wire.MAX_TOOL_CALLS {
+                        fail wire.SseError.Malformed { message: "tool call cap exceeded (256 calls per response)" }
+                    }
                     let fresh: wire.ToolCall = wire.ToolCall {
                         index: idx,
                         id: match id_opt {
@@ -267,6 +298,7 @@ pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Del
                         arguments: args_frag.clone(),
                     }
                     a.acc.calls.push(fresh)
+                    a.call_indexes.push(idx)
                     a.acc.opened_any = true
                 } else {
                     let cur: wire.ToolCall = a.acc.calls.get_cloned(pos) ?? wire.ToolCall {}
@@ -293,7 +325,7 @@ pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Del
 
 /// Terminal assembly at [DONE]: deferred finish/usage surface here.
 pub fn wire.Assembler.finish(move a: wire.Assembler) -> wire.Assembled fails { wire.SseError } {
-    let wire.Assembler { acc, pending_finish, pending_usage } = move a
+    let wire.Assembler { acc, pending_finish, pending_usage, chunks_seen: _, call_indexes: _ } = move a
     if !acc.opened_any {
         fail wire.SseError.EmptyResponse
     }
@@ -404,4 +436,51 @@ test "finish_reason cross-check rejects tool_calls without calls and stop with c
     let _ = pending.apply("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")?
     let r2: Result<wire.Assembled, wire.SseError> = try pending.finish()
     assert r2 is .Err(wire.SseError.Malformed { .. })
+}
+
+test "many small deltas merge by index out of order without positional confusion" {
+    // First appearances arrive out of order (3, 1, 2, 0); 2000 further
+    // one-char fragments then cycle the same four indexes. Correctness
+    // only (no timing assert): every fragment must land on the call whose
+    // index it carries, and call order stays first-appearance order.
+    let a: wire.Assembler = wire.Assembler.new()
+    for idx in [3u64, 1u64, 2u64, 0u64] {
+        let _ = a.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":${idx},\"id\":\"c${idx}\",\"function\":{\"name\":\"n${idx}\",\"arguments\":\"\"}}]}}]}")?
+    }
+    for i in 0u64..2000u64 {
+        let idx: u64 = i % 4u64
+        let _ = a.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":${idx},\"function\":{\"arguments\":\"x\"}}]}}]}")?
+    }
+    let _ = a.apply("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")?
+    let done: wire.Assembled = a.finish()?
+    assert done.calls.len() == 4u64
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).index == 3u64
+    assert (done.calls.get_cloned(1u64) ?? wire.ToolCall {}).index == 1u64
+    assert (done.calls.get_cloned(2u64) ?? wire.ToolCall {}).index == 2u64
+    assert (done.calls.get_cloned(3u64) ?? wire.ToolCall {}).index == 0u64
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "c3"
+    assert (done.calls.get_cloned(3u64) ?? wire.ToolCall {}).id == "c0"
+    assert (done.calls.get_cloned(1u64) ?? wire.ToolCall {}).name == "n1"
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).arguments.len() == 500u64
+    assert (done.calls.get_cloned(1u64) ?? wire.ToolCall {}).arguments.len() == 500u64
+    assert (done.calls.get_cloned(2u64) ?? wire.ToolCall {}).arguments.len() == 500u64
+    assert (done.calls.get_cloned(3u64) ?? wire.ToolCall {}).arguments.len() == 500u64
+}
+
+test "tool call cap rejects the call past MAX_TOOL_CALLS" {
+    let a: wire.Assembler = wire.Assembler.new()
+    for idx in 0u64..wire.MAX_TOOL_CALLS {
+        let _ = a.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":${idx},\"id\":\"c\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")?
+    }
+    let r: Result<Vec<wire.Delta>, wire.SseError> = try a.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":256,\"id\":\"c\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")
+    assert r is .Err(wire.SseError.Malformed { .. })
+}
+
+test "chunk cap rejects the chunk past MAX_CHUNKS" {
+    let a: wire.Assembler = wire.Assembler.new()
+    for _i in 0u64..wire.MAX_CHUNKS {
+        let _ = a.apply("{}")?
+    }
+    let r: Result<Vec<wire.Delta>, wire.SseError> = try a.apply("{}")
+    assert r is .Err(wire.SseError.Malformed { .. })
 }

@@ -675,7 +675,7 @@ priv fn run_prompt(
 pub fn acp.Server.handle_line(
     mut s: acp.Server,
     line: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let out: Vec<str> = Vec.new()
     if line.len() == 0u64 {
         return out
@@ -723,6 +723,11 @@ pub fn acp.Server.handle_line(
                     } else {
                         s.counter = s.counter + 1u64
                         let session_id: str = "acp-${s.counter}"
+                        try {
+                            session_id = session.new_session_id()?
+                        } catch {
+                            std.os.Errno { .. } => (),
+                        }
                         s.sessions.push(acp.SessionRec {
                             session_id: session_id.clone(),
                             cwd: cwd.clone(),
@@ -930,7 +935,7 @@ priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
 /// Stdio NDJSON loop: reads stdin lines until EOF, writes only protocol
 /// lines to stdout, diagnostics to stderr. EOF (the driver's dispose tier 1)
 /// exits cleanly with 0; SIGTERM default disposition terminates.
-pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let api_key: str = match std.sys.Env.var("DEEPSEEK_API_KEY") {
         .Some(s) => s,
         .None => "",
@@ -981,6 +986,54 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
     }
 }
 
+/// Extracts `result.sessionId` from a `session/new` response line ("" when
+/// absent or malformed). Test-only helper for the dynamic ids minted by
+/// [[session.new_session_id]].
+priv fn result_session_id(line: str) -> str {
+    let root_v: Option<std.json.Value> = try {
+        Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match root_v {
+        .None => "",
+        .Some(root) => {
+            match acp.jget(root, "result") {
+                .Some(result) => acp.jstr(result, "sessionId"),
+                .None => "",
+            }
+        },
+    }
+}
+
+/// `s-<pid>-<ns>-<16 lowercase hex>` shape of [[session.new_session_id]].
+priv fn is_new_session_id_format(id: str) -> bool {
+    let parts: Vec<str> = id.split("-")
+    if parts.len() != 4u64 {
+        return false
+    }
+    if (parts.get_cloned(0u64) ?? "") != "s" {
+        return false
+    }
+    if acp.parse_failed(parts.get_cloned(1u64) ?? "") {
+        return false
+    }
+    if acp.parse_failed(parts.get_cloned(2u64) ?? "") {
+        return false
+    }
+    let hexpart: str = parts.get_cloned(3u64) ?? ""
+    if hexpart.len() != 16u64 {
+        return false
+    }
+    for cp in hexpart.chars() {
+        let ok: bool = (cp >= 48u32 && cp <= 57u32) || (cp >= 97u32 && cp <= 102u32)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 test "drain_lines splits complete lines and keeps the partial tail" {
     let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move std.bytes.of_str("one\ntwo\r\npartial"))
     let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(buf)
@@ -1019,25 +1072,53 @@ test "session lifecycle: new, list, resume, set_config_option, close" {
         let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/proj\",\"mcpServers\":[]}}")
         assert created.len() == 1u64
         let created_line: str = created.get_cloned(0u64) ?? ""
-        assert created_line.contains("\"sessionId\":\"acp-1\"")
+        let sid: str = acp.result_session_id(created_line.clone())
+        assert sid.len() > 0u64
+        assert acp.is_new_session_id_format(sid.clone())
+        assert !created_line.contains("\"acp-1\"")
         assert created_line.contains("\"configOptions\"")
         assert created_line.contains("deepseek-v4-flash")
         let listed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}")
-        assert (listed.get_cloned(0u64) ?? "").contains("\"sessionId\":\"acp-1\"")
-        let resumed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"acp-1\",\"cwd\":\"/work/proj\"}}")
+        assert (listed.get_cloned(0u64) ?? "").contains("\"sessionId\":\"${sid}\"")
+        let resumed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"/work/proj\"}}")
         assert (resumed.get_cloned(0u64) ?? "").contains("\"configOptions\"")
         let resume_bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"acp-99\",\"cwd\":\"/work\"}}")
         assert (resume_bad.get_cloned(0u64) ?? "").contains("\"code\":-32602")
-        let set_ok: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"acp-1\",\"configId\":\"model\",\"value\":\"deepseek-v4-pro\"}}")
+        let set_ok: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"model\",\"value\":\"deepseek-v4-pro\"}}")
         assert (set_ok.get_cloned(0u64) ?? "").contains("deepseek-v4-pro")
-        let set_bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"acp-1\",\"configId\":\"nope\",\"value\":\"x\"}}")
+        let set_bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"nope\",\"value\":\"x\"}}")
         assert (set_bad.get_cloned(0u64) ?? "").contains("\"code\":-32602")
         let set_unknown: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"acp-99\",\"configId\":\"model\",\"value\":\"m\"}}")
         assert (set_unknown.get_cloned(0u64) ?? "").contains("\"code\":-32602")
-        let closed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/close\",\"params\":{\"sessionId\":\"acp-1\"}}")
+        let closed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/close\",\"params\":{\"sessionId\":\"${sid}\"}}")
         assert (closed.get_cloned(0u64) ?? "").contains("\"result\":{}")
         let listed_after: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/list\",\"params\":{}}")
         assert (listed_after.get_cloned(0u64) ?? "") == "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"sessions\":[]}}"
+    }
+}
+
+test "session/new twice mints distinct s-<pid>-<ns>-<16hex> ids; list and resume keep working" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
+        let first: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/a\",\"mcpServers\":[]}}")
+        let sid1: str = acp.result_session_id(first.get_cloned(0u64) ?? "")
+        let second: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work/b\",\"mcpServers\":[]}}")
+        let sid2: str = acp.result_session_id(second.get_cloned(0u64) ?? "")
+        assert sid1.len() > 0u64
+        assert sid2.len() > 0u64
+        assert sid1 != sid2
+        assert acp.is_new_session_id_format(sid1.clone())
+        assert acp.is_new_session_id_format(sid2.clone())
+        assert !sid1.starts_with("acp-")
+        assert !sid2.starts_with("acp-")
+        let listed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}")
+        let listed_line: str = listed.get_cloned(0u64) ?? ""
+        assert listed_line.contains("\"sessionId\":\"${sid1}\"")
+        assert listed_line.contains("\"sessionId\":\"${sid2}\"")
+        let resumed1: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid1}\",\"cwd\":\"/work/a\"}}")
+        assert (resumed1.get_cloned(0u64) ?? "").contains("\"configOptions\"")
+        let resumed2: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid2}\",\"cwd\":\"/work/b\"}}")
+        assert (resumed2.get_cloned(0u64) ?? "").contains("\"configOptions\"")
     }
 }
 
@@ -1046,8 +1127,10 @@ test "prompt dispatch validates session and API key without network" {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
         let unknown: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"acp-9\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
         assert (unknown.get_cloned(0u64) ?? "").contains("\"code\":-32602")
-        let _created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
-        let no_key: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"acp-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert acp.is_new_session_id_format(sid.clone())
+        let no_key: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
         assert no_key.len() == 1u64
         assert (no_key.get_cloned(0u64) ?? "").contains("\"code\":-32603")
         assert (no_key.get_cloned(0u64) ?? "").contains("DEEPSEEK_API_KEY is not set")
@@ -1057,8 +1140,10 @@ test "prompt dispatch validates session and API key without network" {
 test "cancel is a silent notification; unknown methods and bad JSON answer errors" {
     provide { std.sys.Host } {
         let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", "/tmp/acp-test-root")
-        let _created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
-        let cancelled: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"acp-1\"}}")
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert acp.is_new_session_id_format(sid.clone())
+        let cancelled: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${sid}\"}}")
         assert cancelled.len() == 0u64
         let unknown_method: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"bogus/method\",\"params\":{}}")
         assert (unknown_method.get_cloned(0u64) ?? "").contains("\"code\":-32601")
