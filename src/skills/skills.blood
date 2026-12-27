@@ -1,0 +1,594 @@
+/// Skills loader (Phase 2): discovers SKILL.md skills under
+/// `<dir>/.dsh-blood/skills/<name>/SKILL.md` walking UP from the cwd
+/// (nearest wins on name conflict), plus `~/.dsh-blood/skills/` as the
+/// lowest-priority root. Discovery is best-effort and never fails a turn:
+/// unreadable, non-regular, non-UTF-8 and >256KiB SKILL.md files are
+/// skipped. Frontmatter is a simple leading `---` block with `name:` /
+/// `description:` lines (quoted values unquoted); a missing name falls
+/// back to the directory name, a missing description to the first
+/// non-empty body line truncated to 200 bytes.
+///
+/// Tool surface is ready for dispatch wiring (agent.blood, CTO): the
+/// model-visible tool name will be `skill` with args `{"name": "..."}`.
+/// `skills.run_arguments(arguments)` reads cwd from $PWD and home from
+/// $HOME; `skills.run_arguments_at(cwd, home, arguments)` is the
+/// explicit-roots core (and what tests use). `skills.spec()` returns
+/// the same `wire.ToolSpec` shape as the entries in `tools.specs()`.
+namespace skills
+
+pub const skills.MAX_SKILLS: u64 = 64u64;
+pub const skills.MAX_SKILL_FILE_BYTES: u64 = 262144u64;
+pub const skills.MAX_BODY_BYTES: u64 = 65536u64;
+pub const skills.MAX_DESCRIPTION_FALLBACK: u64 = 200u64;
+pub const skills.BODY_TRUNCATION_MARKER: str = "\n[... skill truncated: 64KB cap reached ...]\n";
+
+pub struct skills.Skill {
+    pub name: str = "",
+    pub description: str = "",
+    pub path: str = "",
+    pub body_chars: u64 = 0u64,
+}
+
+priv fn skills.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn skills.byte_prefix(text: str, n: u64) -> str {
+    let take: u64 = if text.len() < n { text.len() } else { n }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..take {
+        bytes.push_byte(text.byte(i))
+    }
+    // Lossy on purpose (same rule as context.byte_prefix): a byte cut
+    // can split a multi-byte char at the boundary; skills are advisory
+    // text and a replacement char at the edge never panics.
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Unquotes one frontmatter scalar: surrounding double quotes are
+/// stripped with simple backslash escapes resolved (`\n`, `\t`, `\"`,
+/// `\\`, any other escaped byte kept literally); surrounding single
+/// quotes are stripped with `''` folded to `'`. Anything else (including
+/// an unbalanced quote) is returned trimmed, unchanged.
+priv fn skills.unquote(value: str) -> str {
+    let v: str = value.trim().clone()
+    if v.len() >= 2u64 && v.byte(0u64) == 34u8 && v.byte(v.len() - 1u64) == 34u8 {
+        let inner: str = v[1u64..(v.len() - 1u64)].clone()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < inner.len() {
+            let b: u8 = inner.byte(i)
+            if b == 92u8 && i + 1u64 < inner.len() {
+                let n: u8 = inner.byte(i + 1u64)
+                if n == 110u8 {
+                    out.push_byte(10u8)
+                } else if n == 116u8 {
+                    out.push_byte(9u8)
+                } else {
+                    out.push_byte(n)
+                }
+                i = i + 2u64
+            } else {
+                out.push_byte(b)
+                i = i + 1u64
+            }
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    if v.len() >= 2u64 && v.byte(0u64) == 39u8 && v.byte(v.len() - 1u64) == 39u8 {
+        let inner: str = v[1u64..(v.len() - 1u64)].clone()
+        return std.text.join(inner.split("''".clone()), "'".clone())
+    }
+    v
+}
+
+/// Parses SKILL.md text into (name, description, body). `dir_name` is
+/// the fallback name. The body is the text after the closing `---`
+/// (or the whole text when there is no complete frontmatter block),
+/// rejoined with `\n` line endings. Pure.
+pub fn skills.parse_skill_text(text: str, dir_name: str) -> (str, str, str) {
+    let lines: Vec<str> = text.lines()
+    let name_val: str = ""
+    let desc_val: str = ""
+    let body_start: u64 = 0u64
+    if lines.len() > 0u64 && (lines.get_cloned(0u64) ?? "").trim() == "---" {
+        let close: u64 = lines.len()
+        let found: bool = false
+        let i: u64 = 1u64
+        while i < lines.len() {
+            if (lines.get_cloned(i) ?? "").trim() == "---" {
+                close = i
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if found {
+            let j: u64 = 1u64
+            while j < close {
+                let line: str = (lines.get_cloned(j) ?? "").trim().clone()
+                let colon: u64 = match try line.find(":".clone()) {
+                    .Ok(idx) => idx,
+                    .Err(_) => lines.len(),
+                }
+                if colon < line.len() {
+                    let key: str = line[0u64..colon].trim().clone()
+                    let value: str = skills.unquote(line[(colon + 1u64)..line.len()].clone())
+                    if key == "name" {
+                        name_val = value.clone()
+                    } else if key == "description" {
+                        desc_val = value.clone()
+                    }
+                }
+                j = j + 1u64
+            }
+            body_start = close + 1u64
+        }
+    }
+    let body: str = ""
+    let k: u64 = body_start
+    while k < lines.len() {
+        if k > body_start {
+            body.push("\n")
+        }
+        body.push(lines.get_cloned(k) ?? "")
+        k = k + 1u64
+    }
+    if lines.len() > body_start && text.ends_with("\n") {
+        body.push("\n")
+    }
+    let name: str = if name_val.len() > 0u64 { name_val.clone() } else { dir_name.clone() }
+    let description: str = desc_val.clone()
+    if description.len() == 0u64 {
+        let m: u64 = body_start
+        while m < lines.len() {
+            let trimmed: str = (lines.get_cloned(m) ?? "").trim().clone()
+            if trimmed.len() > 0u64 {
+                description = skills.byte_prefix(trimmed.clone(), skills.MAX_DESCRIPTION_FALLBACK)
+                break
+            }
+            m = m + 1u64
+        }
+    }
+    (name, description, body)
+}
+
+priv fn skills.try_read_skill(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.File) {
+                return Option.None
+            }
+            if st.len > skills.MAX_SKILL_FILE_BYTES {
+                return Option.None
+            }
+        },
+        .Err(_) => return Option.None,
+    }
+    let read_opt: Option<str> = try {
+        Option.Some { value: std.sys.Fs.read_text(path.clone())? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    read_opt
+}
+
+priv fn skills.already_seen(list: Vec<skills.Skill>, name: str) -> bool {
+    for s in list.clone() {
+        if s.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Scans one skills root (`<base>/.dsh-blood/skills`): each immediate
+/// subdirectory holding a readable regular SKILL.md at most
+/// MAX_SKILL_FILE_BYTES contributes one candidate, in directory-name
+/// order. Candidates whose effective name is already in `out` are
+/// skipped (first wins: callers scan nearer roots first), as is
+/// anything past the MAX_SKILLS cap.
+priv fn skills.scan_root(root: str, mut out: Vec<skills.Skill>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(root.clone()) {
+        .Ok(e) => e,
+        .Err(_) => return,
+    }
+    let dir_names: Vec<str> = Vec.new()
+    for entry in entries.clone() {
+        if entry.kind is std.sys.FileKind.Dir {
+            dir_names.push(entry.name.clone())
+        }
+    }
+    dir_names.sort()
+    for dir_name in dir_names.clone() {
+        if out.len() >= skills.MAX_SKILLS {
+            return
+        }
+        let path: str = std.path.join(std.path.join(root.clone(), dir_name.clone()), "SKILL.md")
+        match skills.try_read_skill(path.clone()) {
+            .Some(text) => {
+                let parsed: (str, str, str) = skills.parse_skill_text(text.clone(), dir_name.clone())
+                let (name, description, body): (str, str, str) = parsed
+                if !skills.already_seen(out.clone(), name.clone()) {
+                    out.push(skills.Skill {
+                        name: name.clone(),
+                        description: description.clone(),
+                        path: path.clone(),
+                        body_chars: body.len(),
+                    })
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+/// Reorders `list` by name ascending (bytewise). Names are unique after
+/// dedup, so a sorted name list plus first-match lookup is exact.
+priv fn skills.sort_by_name(list: Vec<skills.Skill>) -> Vec<skills.Skill> {
+    let names: Vec<str> = Vec.new()
+    for s in list.clone() {
+        names.push(s.name.clone())
+    }
+    names.sort()
+    let out: Vec<skills.Skill> = Vec.new()
+    for name in names.clone() {
+        for s in list.clone() {
+            if s.name == name {
+                out.push(s.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Core discovery with explicit roots: walks UP from `cwd` (nearest
+/// first, nearest wins on name conflict) through
+/// `<dir>/.dsh-blood/skills/`, then `<home>/.dsh-blood/skills/` last
+/// (skipped when `home` is empty). Returns at most MAX_SKILLS skills
+/// sorted by name. Pure-paths: the only effects are Fs reads.
+pub fn skills.discover_from(cwd: str, home: str) -> Vec<skills.Skill> needs { std.sys.Fs } {
+    let out: Vec<skills.Skill> = Vec.new()
+    let cur: str = cwd.clone()
+    loop {
+        if cur.len() == 0u64 {
+            break
+        }
+        let root: str = std.path.join(std.path.join(cur.clone(), ".dsh-blood"), "skills")
+        skills.scan_root(root.clone(), mut out)
+        if out.len() >= skills.MAX_SKILLS {
+            break
+        }
+        match try std.path.parent(cur.clone()) {
+            .Ok(p) => {
+                if p == cur.clone() {
+                    break
+                }
+                cur = p.clone()
+            },
+            .Err(_) => break,
+        }
+    }
+    if home.len() > 0u64 && out.len() < skills.MAX_SKILLS {
+        let home_root: str = std.path.join(std.path.join(home.clone(), ".dsh-blood"), "skills")
+        skills.scan_root(home_root.clone(), mut out)
+    }
+    skills.sort_by_name(out.clone())
+}
+
+/// Discovery from the process cwd roots: home is $HOME (empty when
+/// unset, which simply drops the home root).
+pub fn skills.discover(cwd: str) -> Vec<skills.Skill> needs { std.sys.Fs, std.sys.Env } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    skills.discover_from(cwd.clone(), home.clone())
+}
+
+priv fn skills.available_names(list: Vec<skills.Skill>) -> str {
+    if list.len() == 0u64 {
+        return "none".clone()
+    }
+    let names: Vec<str> = Vec.new()
+    for s in list.clone() {
+        names.push(s.name.clone())
+    }
+    std.text.join(names, ", ".clone())
+}
+
+/// Loads one skill body (frontmatter stripped) by effective name:
+/// re-discovers from explicit roots, matches `name` exactly, re-reads
+/// the file and caps the body at MAX_BODY_BYTES with a truncation
+/// marker. An unknown name errors listing every available name.
+pub fn skills.load_skill_from(name: str, cwd: str, home: str) -> Result<str, str> needs { std.sys.Fs } {
+    let want: str = name.trim().clone()
+    let list: Vec<skills.Skill> = skills.discover_from(cwd.clone(), home.clone())
+    let found: Option<skills.Skill> = Option.None
+    for s in list.clone() {
+        if s.name == want {
+            found = Option.Some { value: s.clone() }
+            break
+        }
+    }
+    let skill: skills.Skill = match found.clone() {
+        .Some(s) => s,
+        .None => return Result.Err("Error: unknown skill '${want}' (available: ${skills.available_names(list.clone())})"),
+    }
+    let text: str = match skills.try_read_skill(skill.path.clone()) {
+        .Some(t) => t,
+        .None => return Result.Err("Error: cannot read skill '${want}' at ${skill.path}"),
+    }
+    let parsed: (str, str, str) = skills.parse_skill_text(text.clone(), want.clone())
+    let (_pname, _pdesc, body): (str, str, str) = parsed
+    if body.len() > skills.MAX_BODY_BYTES {
+        let keep: u64 = skills.MAX_BODY_BYTES - skills.BODY_TRUNCATION_MARKER.len()
+        let cut: str = skills.byte_prefix(body.clone(), keep)
+        let out: str = cut.clone()
+        out.push(skills.BODY_TRUNCATION_MARKER.clone())
+        return Result.Ok(out)
+    }
+    Result.Ok(body.clone())
+}
+
+/// Loads one skill body by name with home roots from $HOME.
+pub fn skills.load_skill(name: str, cwd: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    skills.load_skill_from(name.clone(), cwd.clone(), home.clone())
+}
+
+priv fn skills.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+/// Tool entry (explicit roots): parses raw `skill` arguments JSON
+/// `{"name": "..."}`, loads that skill's body and returns it as a
+/// non-error Outcome; bad JSON/shape and unknown names are model-visible
+/// isError Outcomes, never crashes (tools house rule).
+pub fn skills.run_arguments_at(cwd: str, home: str, arguments: str) -> tools.Outcome needs { std.sys.Fs } {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return skills.err_outcome("Error: tool arguments for skill must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return skills.err_outcome("Error: tool arguments for skill must be a JSON object"),
+    }
+    let name: str = match skills.jget(root.clone(), "name") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return skills.err_outcome("Error: tool arguments: field 'name' must be a string"),
+        .None => return skills.err_outcome("Error: tool arguments: missing required field 'name'"),
+    }
+    if name.trim().len() == 0u64 {
+        return skills.err_outcome("Error: tool arguments: field 'name' must be a non-empty string")
+    }
+    match skills.load_skill_from(name.clone(), cwd.clone(), home.clone()) {
+        .Err(message) => skills.err_outcome(message.clone()),
+        .Ok(body) => tools.Outcome { text: body.clone(), is_error: false },
+    }
+}
+
+/// One-call dispatch entry (same shape as `todo.run_arguments`): cwd
+/// from $PWD, home from $HOME. Dispatch wiring lives in agent.blood
+/// (CTO); prefer `run_arguments_at` there when the workspace root is
+/// already resolved.
+pub fn skills.run_arguments(arguments: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env } {
+    let cwd: str = match std.sys.Env.var("PWD") {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "".clone(),
+    }
+    skills.run_arguments_at(cwd.clone(), home.clone(), arguments.clone())
+}
+
+/// Model-visible spec for the `skill` tool. Not yet registered in
+/// tools.specs() (CTO wires dispatch + registration together).
+pub fn skills.spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "skill",
+        description: "Load the full instructions of an available skill by name. The Available skills list in the system context gives names and descriptions; call this to get the complete body before following a skill. Unknown names return an error listing the available skills.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Name of the skill to load, exactly as listed in Available skills.\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
+    }
+}
+
+// --- tests ---------------------------------------------------------------
+
+priv fn skills.fixture_skill(skills_root: str, dir_name: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir: str = std.path.join(skills_root.clone(), dir_name.clone())
+    std.sys.Fs.make_dir_all(dir.clone())?
+    let path: str = std.path.join(dir.clone(), "SKILL.md")
+    std.sys.write_text(path.clone(), content.clone())?
+    path
+}
+
+test "discover walks up, nearest wins, home last, sorted, malformed skipped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-skills-discover")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = std.path.join(root.clone(), "home")
+        let proj: str = std.path.join(root.clone(), "proj")
+        let sub: str = std.path.join(std.path.join(proj.clone(), "a"), "b")
+        std.sys.Fs.make_dir_all(sub.clone())?
+        let proj_skills: str = std.path.join(std.path.join(proj.clone(), ".dsh-blood"), "skills")
+        let sub_skills: str = std.path.join(std.path.join(sub.clone(), ".dsh-blood"), "skills")
+        let home_skills: str = std.path.join(std.path.join(home.clone(), ".dsh-blood"), "skills")
+        // Far alpha (quoted frontmatter) loses to the nearer alpha.
+        skills.fixture_skill(proj_skills.clone(), "alpha", "---\nname: \"alpha\"\ndescription: 'far alpha'\n---\nfar body\n")?
+        skills.fixture_skill(sub_skills.clone(), "alpha-dir", "---\nname: alpha\ndescription: near alpha\n---\nnear body\n")?
+        // No frontmatter at all: name = dir name, description = first body line.
+        skills.fixture_skill(proj_skills.clone(), "plain", "Just a plain skill\nsecond line\n")?
+        // Malformed candidates: SKILL.md is a directory; no SKILL.md at all.
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(proj_skills.clone(), "brokendir"), "SKILL.md"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj_skills.clone(), "missing"))?
+        // Oversized (>256KiB) file is skipped.
+        let big: str = ""
+        for _i in 0u64..262145u64 {
+            big.push("x")
+        }
+        skills.fixture_skill(proj_skills.clone(), "huge", big.clone())?
+        skills.fixture_skill(home_skills.clone(), "homeonly", "---\nname: homeonly\ndescription: from home\n---\nhome body\n")?
+
+        let found: Vec<skills.Skill> = skills.discover_from(sub.clone(), home.clone())
+        assert found.len() == 3u64
+        // Sorted by name.
+        assert found[0].name == "alpha"
+        assert found[1].name == "homeonly"
+        assert found[2].name == "plain"
+        // Nearest alpha wins (frontmatter name differs from its dir name).
+        assert found[0].description == "near alpha"
+        assert found[0].path.contains("/b/.dsh-blood/skills/alpha-dir/SKILL.md")
+        assert found[0].body_chars == "near body\n".len()
+        // Missing-name and missing-description fallbacks.
+        assert found[2].description == "Just a plain skill"
+        assert found[2].body_chars == "Just a plain skill\nsecond line\n".len()
+        assert found[1].description == "from home"
+        // Empty cwd still finds the home root only.
+        let home_only: Vec<skills.Skill> = skills.discover_from("".clone(), home.clone())
+        assert home_only.len() == 1u64
+        assert home_only[0].name == "homeonly"
+        // No roots, no skills.
+        assert skills.discover_from(std.path.join(root.clone(), "nowhere"), "".clone()).len() == 0u64
+    }
+}
+
+test "parse_skill_text frontmatter variants and fallbacks" {
+    // Quoted values unquoted (double with escape, single).
+    let p1: (str, str, str) = skills.parse_skill_text("---\nname: \"my \\\"skill\\\"\"\ndescription: 'it''s mine'\n---\nbody line\n".clone(), "dirx".clone())
+    let (n1, d1, b1): (str, str, str) = p1
+    assert n1 == "my \"skill\""
+    assert d1 == "it's mine"
+    assert b1 == "body line\n"
+    // Extra keys ignored; spaces around the colon tolerated.
+    let p2: (str, str, str) = skills.parse_skill_text("---\nname : spaced\nother: ignored\ndescription: kept\n---\nB\n".clone(), "dirx".clone())
+    let (n2, d2, _b2): (str, str, str) = p2
+    assert n2 == "spaced"
+    assert d2 == "kept"
+    // Unclosed frontmatter: whole text is the body, no stripping.
+    let p3: (str, str, str) = skills.parse_skill_text("---\nname: nope\nbody\n".clone(), "dirx".clone())
+    let (n3, _d3, b3): (str, str, str) = p3
+    assert n3 == "dirx"
+    assert b3.starts_with("---\nname: nope")
+    // Missing description falls back to first non-empty body line, capped.
+    let long_line: str = ""
+    for _i in 0u64..300u64 {
+        long_line.push("y")
+    }
+    let p4_text: str = "---\nname: capped\n---\n\n   \n${long_line}\nrest\n".clone()
+    let p4: (str, str, str) = skills.parse_skill_text(p4_text.clone(), "dirx".clone())
+    let (_n4, d4, _b4): (str, str, str) = p4
+    assert d4.len() == 200u64
+}
+
+test "load_skill_from returns stripped body, unknown lists names, oversized body capped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-skills-load")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let proj: str = std.path.join(td.path(), "proj")
+        let skills_root: str = std.path.join(std.path.join(proj.clone(), ".dsh-blood"), "skills")
+        skills.fixture_skill(skills_root.clone(), "alpha", "---\nname: alpha\ndescription: A\n---\nalpha body here\n")?
+        skills.fixture_skill(skills_root.clone(), "beta", "---\ndescription: B\n---\nbeta body\n")?
+        let long_body: str = ""
+        for _i in 0u64..70000u64 {
+            long_body.push("z")
+        }
+        skills.fixture_skill(skills_root.clone(), "longy", "---\nname: longy\ndescription: L\n---\n${long_body}".clone())?
+
+        match skills.load_skill_from("alpha".clone(), proj.clone(), "".clone()) {
+            .Ok(body) => {
+                assert body == "alpha body here\n"
+                assert !body.contains("description:")
+            },
+            .Err(message) => assert false,
+        }
+        // Missing frontmatter name loads by directory name.
+        match skills.load_skill_from("beta".clone(), proj.clone(), "".clone()) {
+            .Ok(body) => assert body == "beta body\n",
+            .Err(message) => assert false,
+        }
+        match skills.load_skill_from("nope".clone(), proj.clone(), "".clone()) {
+            .Err(message) => {
+                assert message.contains("unknown skill 'nope'")
+                assert message.contains("alpha")
+                assert message.contains("beta")
+                assert message.contains("longy")
+            },
+            .Ok(_) => assert false,
+        }
+        match skills.load_skill_from("longy".clone(), proj.clone(), "".clone()) {
+            .Ok(body) => {
+                assert body.len() <= skills.MAX_BODY_BYTES
+                assert body.contains("[... skill truncated: 64KB cap reached ...]")
+            },
+            .Err(message) => assert false,
+        }
+    }
+}
+
+test "discover caps at MAX_SKILLS nearest-first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-skills-cap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let proj: str = std.path.join(td.path(), "proj")
+        let skills_root: str = std.path.join(std.path.join(proj.clone(), ".dsh-blood"), "skills")
+        let i: u64 = 0u64
+        while i < 70u64 {
+            skills.fixture_skill(skills_root.clone(), "s${i}", "body ${i}\n".clone())?
+            i = i + 1u64
+        }
+        let found: Vec<skills.Skill> = skills.discover_from(proj.clone(), "".clone())
+        assert found.len() == skills.MAX_SKILLS
+        assert found[0].name == "s0"
+    }
+}
+
+test "run_arguments_at validates args and loads by name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-skills-run")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let proj: str = std.path.join(td.path(), "proj")
+        let skills_root: str = std.path.join(std.path.join(proj.clone(), ".dsh-blood"), "skills")
+        skills.fixture_skill(skills_root.clone(), "alpha", "---\nname: alpha\ndescription: A\n---\nalpha body here\n")?
+
+        let ok: tools.Outcome = skills.run_arguments_at(proj.clone(), "".clone(), "{\"name\":\"alpha\"}".clone())
+        assert !ok.is_error
+        assert ok.text == "alpha body here\n"
+        let missing: tools.Outcome = skills.run_arguments_at(proj.clone(), "".clone(), "{}".clone())
+        assert missing.is_error
+        assert missing.text.contains("missing required field 'name'")
+        let non_string: tools.Outcome = skills.run_arguments_at(proj.clone(), "".clone(), "{\"name\":3}".clone())
+        assert non_string.is_error
+        assert non_string.text.contains("field 'name' must be a string")
+        let blank: tools.Outcome = skills.run_arguments_at(proj.clone(), "".clone(), "{\"name\":\"  \"}".clone())
+        assert blank.is_error
+        assert blank.text.contains("must be a non-empty string")
+        let bad_json: tools.Outcome = skills.run_arguments_at(proj.clone(), "".clone(), "not json".clone())
+        assert bad_json.is_error
+        assert bad_json.text.contains("must be a JSON object")
+        let unknown: tools.Outcome = skills.run_arguments_at(proj.clone(), "".clone(), "{\"name\":\"nope\"}".clone())
+        assert unknown.is_error
+        assert unknown.text.contains("unknown skill 'nope'")
+        assert unknown.text.contains("alpha")
+    }
+}
+
+test "skill spec shape matches tools.specs entries" {
+    let spec: wire.ToolSpec = skills.spec()
+    assert spec.name == "skill"
+    assert spec.description.contains("Load the full instructions")
+    assert spec.parameters.contains("\"name\"")
+    assert spec.parameters.contains("\"required\":[\"name\"]")
+}

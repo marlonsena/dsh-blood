@@ -199,9 +199,10 @@ pub fn plan.derive_from_results(results: Vec<str>) -> plan.PlanState {
 }
 
 /// Read-only policy gate for dispatch. Build mode allows every tool. Plan
-/// mode is an allowlist: read/grep/glob, the todo tool, and the plan
-/// tools themselves; mutating tools (write/edit/bash) and unknown names
-/// are denied. Any non-build mode is treated restrictively.
+/// mode is an allowlist: read/grep/glob, the todo tool, the plan tools
+/// themselves, and the phase-2 read-only tools web_fetch/web_search/
+/// skill; mutating tools (write/edit/bash/bash_persistent) and unknown
+/// names are denied. Any non-build mode is treated restrictively.
 pub fn plan.allows(tool_name: str, state: plan.PlanState) -> bool {
     if state.mode == plan.MODE_BUILD {
         return true
@@ -213,6 +214,9 @@ pub fn plan.allows(tool_name: str, state: plan.PlanState) -> bool {
         || tool_name == "enter_plan"
         || tool_name == "propose_plan"
         || tool_name == "exit_plan"
+        || tool_name == "web_fetch"
+        || tool_name == "web_search"
+        || tool_name == "skill"
 }
 
 /// Tool wrapper for `enter_plan`: (Outcome, next state). On a rejected
@@ -410,9 +414,15 @@ test "plan allows matrix differs between plan and build mode" {
     assert plan.allows("enter_plan", planning.clone())
     assert plan.allows("propose_plan", planning.clone())
     assert plan.allows("exit_plan", planning.clone())
+    // Phase 2 read-only tools are allowed in plan mode...
+    assert plan.allows("web_fetch", planning.clone())
+    assert plan.allows("web_search", planning.clone())
+    assert plan.allows("skill", planning.clone())
     assert !plan.allows("write", planning.clone())
     assert !plan.allows("edit", planning.clone())
     assert !plan.allows("bash", planning.clone())
+    // ...but the persistent (mutating) shell session stays denied.
+    assert !plan.allows("bash_persistent", planning.clone())
     assert !plan.allows("anything_else", planning.clone())
 }
 

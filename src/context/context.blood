@@ -14,6 +14,10 @@ namespace context
 pub const context.MAX_TOTAL_BYTES: u64 = 32768u64;
 pub const context.MAX_FILE_BYTES: u64 = 8388608u64;
 pub const context.TOKEN_BUDGET: u64 = 200000u64;
+/// Separate small cap for the rendered Available skills list (names +
+/// descriptions only, never bodies). It does not eat into the 32KB
+/// instruction budget above; the two sections are capped independently.
+pub const context.MAX_SKILLS_LIST_BYTES: u64 = 4096u64;
 pub const context.TRUNCATION_MARKER: str = "\n[... instructions truncated: context cap reached ...]\n";
 
 /// One discovered instruction file: absolute path + content (already
@@ -285,8 +289,76 @@ pub fn context.assemble_system_context(base: str, files: Vec<context.Instruction
 /// Full built system text for a turn: base prompt plus every
 /// instruction file visible from `cwd`. The loop logs this exact text
 /// in system/message (model-visible implies logged).
-pub fn context.build_system_context(cwd: str, base_system_prompt: str) -> str needs { std.sys.Fs } {
-    context.assemble_system_context(base_system_prompt.clone(), context.load_instructions(cwd.clone()))
+/// When discovery finds any skills, an `# Available skills` section
+/// (names + descriptions only, capped at MAX_SKILLS_LIST_BYTES) is
+/// appended last; bodies are loaded on demand by the `skill` tool.
+pub fn context.build_system_context_from(cwd: str, home: str, base_system_prompt: str) -> str needs { std.sys.Fs } {
+    context.assemble_system_context_with_skills(
+        base_system_prompt.clone(),
+        context.load_instructions(cwd.clone()),
+        skills.discover_from(cwd.clone(), home.clone()),
+    )
+}
+
+/// Renders the available-skills list: a `# Available skills` header and
+/// one `- name: description` line per skill (description omitted when
+/// empty), capped line-granular at MAX_SKILLS_LIST_BYTES with a
+/// truncation line when skills are dropped. Empty list renders "".
+/// Pure; bodies never appear here.
+pub fn context.render_skills_section(list: Vec<skills.Skill>) -> str {
+    if list.len() == 0u64 {
+        return "".clone()
+    }
+    let out: str = "# Available skills\n"
+    let dropped: bool = false
+    for s in list.clone() {
+        let line: str = if s.description.len() > 0u64 {
+            "- ${s.name}: ${s.description}\n".clone()
+        } else {
+            "- ${s.name}\n".clone()
+        }
+        if out.len() + line.len() > context.MAX_SKILLS_LIST_BYTES {
+            dropped = true
+            break
+        }
+        out.push(line.clone())
+    }
+    if dropped {
+        let marker: str = "- [... skills list truncated]\n"
+        if out.len() + marker.len() <= context.MAX_SKILLS_LIST_BYTES {
+            out.push(marker.clone())
+        }
+    }
+    out
+}
+
+/// Instructions assembly plus the available-skills section appended
+/// last (additive: with no skills the result is exactly
+/// `assemble_system_context(base, files)`). Pure.
+pub fn context.assemble_system_context_with_skills(
+    base: str,
+    files: Vec<context.InstructionFile>,
+    list: Vec<skills.Skill>,
+) -> str {
+    let out: str = context.assemble_system_context(base.clone(), files.clone())
+    let section: str = context.render_skills_section(list.clone())
+    if section.len() == 0u64 {
+        return out
+    }
+    out.push("\n\n")
+    out.push(section.clone())
+    out
+}
+
+/// Full built system text for a turn: base prompt plus every
+/// instruction file visible from `cwd`, plus the available-skills
+/// list (home roots from $HOME). The loop logs this exact text in
+/// system/message (model-visible implies logged).
+pub fn context.build_system_context(cwd: str, base_system_prompt: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => context.build_system_context_from(cwd.clone(), home.clone(), base_system_prompt.clone()),
+        .None => context.build_system_context_from(cwd.clone(), "".clone(), base_system_prompt.clone()),
+    }
 }
 
 test "estimate_tokens heuristic bounds" {
@@ -404,4 +476,83 @@ test "apply_token_budget truncates oldest tool result only until under budget" {
     let tiny: Vec<wire.WireMessage> = context.apply_token_budget(msgs.clone(), 1u64)
     assert tiny[0].content == "sys"
     assert tiny[1].content == "question"
+}
+
+test "render_skills_section lists names and descriptions only, capped" {
+    assert context.render_skills_section(Vec.new()) == ""
+    let list: Vec<skills.Skill> = Vec.new()
+    list.push(skills.Skill { name: "alpha".clone(), description: "does alpha things".clone(), path: "/p/alpha/SKILL.md".clone(), body_chars: 42u64 })
+    list.push(skills.Skill { name: "beta".clone(), description: "".clone(), path: "/p/beta/SKILL.md".clone(), body_chars: 7u64 })
+    let section: str = context.render_skills_section(list.clone())
+    assert section == "# Available skills\n- alpha: does alpha things\n- beta\n"
+    // A list that would blow the 4KB cap is cut line-granular with a marker.
+    let big: Vec<skills.Skill> = Vec.new()
+    let i: u64 = 0u64
+    while i < 100u64 {
+        let desc: str = ""
+        for _j in 0u64..100u64 {
+            desc.push("d")
+        }
+        big.push(skills.Skill { name: "skill${i}".clone(), description: desc.clone(), path: "".clone(), body_chars: 0u64 })
+        i = i + 1u64
+    }
+    let capped: str = context.render_skills_section(big.clone())
+    assert capped.len() <= context.MAX_SKILLS_LIST_BYTES
+    assert capped.contains("[... skills list truncated]")
+    assert capped.starts_with("# Available skills\n- skill0: ")
+}
+
+test "assemble_system_context_with_skills appends skills last, empty keeps prior bytes" {
+    let files: Vec<context.InstructionFile> = Vec.new()
+    files.push(context.InstructionFile { path: "/p/AGENTS.md", content: "rules here" })
+    // No skills: byte-identical to the instructions-only assembly.
+    assert context.assemble_system_context_with_skills("BASE", files.clone(), Vec.new()) == context.assemble_system_context("BASE", files.clone())
+    let list: Vec<skills.Skill> = Vec.new()
+    list.push(skills.Skill { name: "alpha".clone(), description: "does alpha things".clone(), path: "/p/alpha/SKILL.md".clone(), body_chars: 42u64 })
+    let built: str = context.assemble_system_context_with_skills("BASE", files.clone(), list.clone())
+    assert built.starts_with("BASE\n\n# Project instructions\n")
+    assert built.contains("## /p/AGENTS.md\nrules here\n")
+    assert built.ends_with("\n\n# Available skills\n- alpha: does alpha things\n")
+    // No instruction files: skills still append after the bare base.
+    let bare: str = context.assemble_system_context_with_skills("BASE", Vec.new(), list.clone())
+    assert bare == "BASE\n\n# Available skills\n- alpha: does alpha things\n"
+}
+
+test "build_system_context_from injects skills list without bodies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-context-skills")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = std.path.join(root.clone(), "home")
+        let proj: str = std.path.join(root.clone(), "proj")
+        std.sys.Fs.make_dir_all(proj.clone())?
+        std.sys.write_text(std.path.join(proj.clone(), "AGENTS.md"), "proj rules")?
+        let skill_dir: str = std.path.join(std.path.join(std.path.join(proj.clone(), ".dsh-blood"), "skills"), "alpha")
+        std.sys.Fs.make_dir_all(skill_dir.clone())?
+        std.sys.write_text(std.path.join(skill_dir.clone(), "SKILL.md"), "---\nname: alpha\ndescription: does alpha things\n---\nSECRET-BODY-MARKER\n")?
+        let home_skill_dir: str = std.path.join(std.path.join(std.path.join(home.clone(), ".dsh-blood"), "skills"), "homeonly")
+        std.sys.Fs.make_dir_all(home_skill_dir.clone())?
+        std.sys.write_text(std.path.join(home_skill_dir.clone(), "SKILL.md"), "---\nname: homeonly\ndescription: from home\n---\nhome body\n")?
+        let built: str = context.build_system_context_from(proj.clone(), home.clone(), "BASE")
+        assert built.contains("# Project instructions")
+        assert built.contains("proj rules")
+        assert built.contains("# Available skills\n- alpha: does alpha things\n- homeonly: from home\n")
+        // Bodies never leak into the system context.
+        assert !built.contains("SECRET-BODY-MARKER")
+        assert !built.contains("home body")
+        // Skills section is last, after the instructions.
+        let instr_at: u64 = match try built.find("# Project instructions".clone()) {
+            .Ok(idx) => idx,
+            .Err(_) => 0u64,
+        }
+        let skills_at: u64 = match try built.find("# Available skills".clone()) {
+            .Ok(idx) => idx,
+            .Err(_) => 0u64,
+        }
+        assert skills_at > instr_at
+        // A tree with no skills and no instructions keeps the base intact.
+        let empty_dir: str = std.path.join(root.clone(), "empty")
+        std.sys.Fs.make_dir_all(empty_dir.clone())?
+        assert context.build_system_context_from(empty_dir.clone(), "".clone(), "BASE") == "BASE"
+    }
 }

@@ -23,6 +23,16 @@
 ///   `sleep 30 & wait` leaves no orphan behind.
 /// - Each captured stream is byte-capped while reading (head+tail kept,
 ///   middle counted and marked truncated), and `timeoutMs` is clamped.
+///   When a confined (rooted) run truncates, the captured head+tail
+///   render is spilled to `<root>/.dsh-blood/spill/<yyyymmddHHMMSS>-<rand>.txt`
+///   (dirs 0700, files 0600 via Fs.write's new-file mode) and the render
+///   gains a `[spilled: <path> (N bytes)]` line. Limitation, stated
+///   plainly: `subprocess.Result` exposes no raw/full stream text or
+///   totals (only the capped renders and a `truncated` flag), and
+///   subprocess.blood is out of this phase's scope, so the spill holds
+///   the head+tail capture (~64KiB per stream), not the full raw
+///   output; the middle elided by the cap is not recoverable from the
+///   spill file.
 /// - Cancellation: `bash_cancellable` / `bash_in_root_cancellable` take a
 ///   shared `std.sync.Atomic<bool>` token (the transport's by-value
 ///   `CancelToken` shape, but shareable across tasks so a concurrent
@@ -169,9 +179,112 @@ priv fn tools.bash_core(
     if r.error == "infra" {
         return tools.Outcome { text: "Error: command execution failed", is_error: true }
     }
+    let text: str = tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, r.timed_out, r.cancelled, limit_ms)
+    let text: str = if r.truncated && root.len() > 0u64 {
+        match tools.spill_rendered(root.clone(), r.stdout_render.clone(), r.stderr_render.clone()) {
+            .Some(spilled) => {
+                let with_spill: str = text.clone()
+                if !with_spill.ends_with("\n") {
+                    with_spill.push("\n")
+                }
+                with_spill.push("[spilled: ${spilled.0} (${spilled.1} bytes)]")
+                with_spill
+            },
+            .None => text.clone(),
+        }
+    } else {
+        text.clone()
+    }
     tools.Outcome {
-        text: tools.render_bash(r.stdout_render.clone(), r.stderr_render.clone(), r.exit_code, r.signal, r.timed_out, r.cancelled, limit_ms),
+        text,
         is_error: r.cancelled,
+    }
+}
+
+/// Writes captured (already head+tail-capped) output to the confined
+/// spill area `<root>/.dsh-blood/spill/<yyyymmddHHMMSS>-<nonce>.txt`
+/// and returns the root-relative path, or None when the base dirs or
+/// the file could not be created (spill failure never fails the tool
+/// run; the capped render still reaches the model). Dirs are created
+/// 0700 via `create_dir_mode`; the file goes through `Fs.write`,
+/// whose new-file mode on POSIX is 0600 masked by umask. The spilled
+/// content is the head+tail capture only (see the module note): the
+/// subprocess seam keeps no raw middle.
+pub fn tools.write_spill(root: str, content: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if root.trim().len() == 0u64 || content.len() == 0u64 {
+        return Option.None
+    }
+    let root_canon: str = match try std.sys.Fs.resolve(root.clone()) {
+        .Ok(p) => p,
+        .Err(_) => root.clone(),
+    }
+    let base_rel: str = ".dsh-blood/spill"
+    if !tools.ensure_spill_dir(std.path.join(root_canon.clone(), ".dsh-blood".clone())) {
+        return Option.None
+    }
+    if !tools.ensure_spill_dir(std.path.join(root_canon.clone(), base_rel.clone())) {
+        return Option.None
+    }
+    let stamp: str = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%d%H%M%S".clone())
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(stamp.clone())
+    let nonce: u64 = seed.1
+    let name: str = "${stamp}-${nonce}.txt"
+    let path: str = std.path.join(std.path.join(root_canon.clone(), base_rel.clone()), name.clone())
+    let wrote: bool = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(content.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if wrote {
+        Option.Some { value: "${base_rel}/${name}" }
+    } else {
+        Option.None
+    }
+}
+
+/// Creates `path` 0700 when missing (an existing dir is fine, whatever
+/// its mode; a non-dir or create failure answers false).
+priv fn tools.ensure_spill_dir(path: str) -> bool needs { std.sys.Fs } {
+    let exists: bool = match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if exists {
+        return true
+    }
+    let created: bool = try {
+        std.sys.Fs.create_dir_mode(path.clone(), 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if created {
+        return true
+    }
+    match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// Spills one truncated rooted run's captured renders and returns the
+/// relative spill path. Content layout mirrors the render sections:
+/// stdout render first, then a `[stderr]` section when stderr was
+/// captured. The byte count reported in the `[spilled: ...]` line is
+/// the spilled content's length (the file's byte count).
+priv fn tools.spill_rendered(root: str, stdout_render: str, stderr_render: str) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let content: str = stdout_render.clone()
+    if stderr_render.len() > 0u64 {
+        if content.len() > 0u64 && !content.ends_with("\n") {
+            content.push("\n")
+        }
+        content.push("[stderr]\n")
+        content.push(stderr_render.clone())
+    }
+    match tools.write_spill(root.clone(), content.clone()) {
+        .Some(rel) => Option.Some { value: (rel, content.len()) },
+        .None => Option.None,
     }
 }
 
@@ -543,5 +656,56 @@ test "bash_in_root confines workdir to the workspace root" {
         assert escape.is_error
         let abs_escape: tools.Outcome = tools.bash_in_root(root.clone(), "pwd", "abs escape cwd", 5000u64, "/etc")
         assert abs_escape.is_error
+    }
+}
+
+test "bash_in_root spills truncated output to confined spill file and skips small output" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-bash-spill")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        // Small output: no spill line, no spill dir created.
+        let small: tools.Outcome = tools.bash_in_root(root.clone(), "printf 'hello\\n'", "small output", 5000u64, "")
+        assert !small.is_error
+        assert small.text == "hello\n"
+        assert !small.text.contains("[spilled:")
+        assert !std.sys.Fs.exists(std.path.join(root.clone(), ".dsh-blood/spill"))?
+        // Huge output: render is capped, gains a [spilled: ...] line,
+        // and the spill file holds the head+tail capture (the seam
+        // exposes no raw middle; see write_spill's limitation note).
+        let big: tools.Outcome = tools.bash_in_root(root.clone(), "seq 1 200000", "loud output", 30000u64, "")
+        assert !big.is_error
+        assert big.text.contains("[truncated: showing first 32768 and last 32768 of ")
+        assert big.text.contains("[spilled: .dsh-blood/spill/")
+        assert big.text.contains(" bytes)]")
+        let spill_dir: str = std.path.join(root.clone(), ".dsh-blood/spill")
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(spill_dir.clone())?
+        assert entries.len() == 1u64
+        let entry_name: str = "".clone()
+        for entry in entries.clone() {
+            entry_name = entry.name.clone()
+        }
+        assert entry_name.ends_with(".txt")
+        assert entry_name.len() > 20u64
+        let spilled: str = std.sys.Fs.read_text(std.path.join(spill_dir.clone(), entry_name.clone()))?
+        assert spilled.len() > 60000u64
+        assert spilled.starts_with("1\n2\n3\n")
+        assert spilled.contains("200000")
+        assert spilled.contains("[truncated: showing first 32768 and last 32768 of")
+        // Spill dirs are private (0700) and the file is owner-only (0600).
+        let dir_stat: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(spill_dir.clone()))?
+        assert (dir_stat.mode & 511u16) == 448u16
+        let file_stat: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(spill_dir.clone(), entry_name.clone())))?
+        assert (file_stat.mode & 511u16) == 384u16
+    }
+}
+
+test "bash without root never spills (unrooted runs stay byte-identical)" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let out: tools.Outcome = tools.bash("head -c 200000 /dev/zero | tr '\\0' 'z'", "loud unrooted", 10000u64, "")
+        assert !out.is_error
+        assert out.text.contains("[truncated:")
+        assert !out.text.contains("[spilled:")
     }
 }

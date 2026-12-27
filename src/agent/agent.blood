@@ -203,6 +203,47 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
         }
+    } else if tool == "web_fetch" {
+        match agent.req_string_arg(root.clone(), "url", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "max_chars", 0u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "web_search" {
+        match agent.req_string_arg(root.clone(), "query", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "max_results", 0u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "skill" {
+        match agent.req_string_arg(root.clone(), "name", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "bash_persistent" {
+        // Same argument shape as `bash`: command + description required.
+        match agent.req_string_arg(root.clone(), "command", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.req_string_arg(root.clone(), "description", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "timeoutMs", 0u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_string_arg(root.clone(), "workdir") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
     }
     Result.Ok("")
 }
@@ -779,19 +820,31 @@ pub fn agent.consult_approval(policy: agent.ApprovalPolicy, call: wire.ToolCall)
 /// validation, before any execution. Returns the outcome plus the
 /// evolved policy. Early validation failures return the policy
 /// unchanged (the hook is never consulted for a malformed call).
-pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+///
+/// This is the real implementation behind `dispatch_with_policy`; it
+/// additionally threads the persistent-bash session in and out so a
+/// caller looping over tool calls (run_once_impl) keeps ONE shell
+/// alive across calls: `bash_persistent` calls run in the threaded
+/// session (cd/exports persist), every other tool returns it
+/// untouched. A never-started session (`Session {}`, id empty) is
+/// started fresh at `root` on the first bash_persistent call; a
+/// session killed by a timeout (id set, dead) is passed to
+/// `run_with_session`, which answers with its own dead-session
+/// error outcome. The caller owns closing the returned session
+/// exactly once (`bash_persistent.close`).
+pub fn agent.dispatch_with_policy_and_pbash(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let policy: agent.ApprovalPolicy = policy.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
     if call.id.len() == 0u64 {
-        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy)
+        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan"
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent"
     if !known {
-        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy)
+        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash)
     }
     match agent.validate_args(call.name.clone(), call.arguments.clone()) {
-        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy),
+        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash),
         .Ok(_) => (),
     }
     // Plan-mode gate (phase 1): in plan mode only read-only and
@@ -799,19 +852,19 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
     // approval consult (no round-trip spent on a denied-by-plan call).
     // todo/plan tools validate their own arguments in their runners.
     if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan. Use exit_plan to leave plan mode.", is_error: true }, policy)
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash)
     }
     // Approval hook (phase 4): consulted after validation, before any
     // execution. A reject (or a cancel consumed earlier) becomes a tool
     // error result so the model continues without the side effect.
     if policy.cancelled {
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash)
     }
     let (decision, pol2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(policy.clone(), call.clone())
     policy = pol2.clone()
     if !decision.allowed {
         let reason: str = if decision.reason.len() > 0u64 { decision.reason.clone() } else { "rejected by policy" }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy, pbash)
     }
     // Hook seam (phase 0, GAP-MOTOR 2.3): internal before_tool hooks
     // are consulted AFTER approval and BEFORE execution. A matching
@@ -821,7 +874,7 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
     let (hook_matched, hook): (bool, agent.Hook) = agent.matching_hook(policy.before_tool.clone(), call.name.clone())
     if hook_matched && hook.action.clone() == "deny" {
         let reason: str = if hook.message.len() > 0u64 { hook.message.clone() } else { "denied by hook".clone() }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy, pbash)
     }
     // Guard repeat detection (phase 0, GAP-MOTOR 2.13): streak is how
     // many times this exact call (name + raw arguments) already ran
@@ -832,7 +885,35 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
     let streak: u64 = agent.repeat_streak(policy.recent_calls.clone(), call_key.clone())
     policy.recent_calls = agent.push_recent_call(policy.recent_calls.clone(), call_key.clone())
     let args: agent.ParsedArgs = agent.parse_tool_args(call.arguments.clone())
-    let outcome: tools.Outcome = match call.name.clone() {
+    // bash_persistent runs in the threaded session; every other tool
+    // leaves it untouched and returns it as-is. The branches are the
+    // two arms of one if, so the linear session is consumed exactly
+    // once on either path.
+    let (outcome, pbash_out): (tools.Outcome, bash_persistent.Session) = if call.name.clone() == "bash_persistent" {
+        if pbash.id.len() == 0u64 {
+            // Never started (the Session {} default: dead, empty id):
+            // start fresh at the workspace root. A started session
+            // always carries an id (bash_persistent.start stamps one),
+            // so id-empty cannot be a killed-by-timeout session.
+            match bash_persistent.start(root.clone()) {
+                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash),
+                .Ok(s) => {
+                    // Consume the never-started placeholder (no child
+                    // to reap) so the linear session is not dropped;
+                    // the fresh session replaces it.
+                    bash_persistent.close(move pbash)
+                    bash_persistent.run_with_session(move s, call.arguments.clone(), root.clone())
+                },
+            }
+        } else {
+            // Started session (alive, or dead after a timeout/kill):
+            // run_with_session answers the dead-session error itself
+            // when dead, and the (possibly dead) replacement session
+            // threads out either way.
+            bash_persistent.run_with_session(move pbash, call.arguments.clone(), root.clone())
+        }
+    } else {
+        let o: tools.Outcome = match call.name.clone() {
         "read" => tools.read_in_root(root.clone(), args.file_path.clone(), args.offset, args.limit),
         "write" => tools.write_in_root(root.clone(), args.file_path.clone(), args.content.clone()),
         "edit" => tools.edit_in_root(root.clone(), args.file_path.clone(), args.old_string.clone(), args.new_string.clone(), args.replace_all),
@@ -852,6 +933,15 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
         // with grep and future async walks.
         "glob" => tools.glob_in_root(root.clone(), args.pattern.clone(), args.path.clone()),
         "todo" => todo.run_arguments(call.arguments.clone()),
+        "web_fetch" => web.run_fetch_arguments(call.arguments.clone()),
+        "web_search" => web.run_search_arguments(call.arguments.clone()),
+        "skill" => {
+            let home: str = match std.sys.Env.var("HOME") {
+                .Some(h) => h,
+                .None => "".clone(),
+            }
+            skills.run_arguments_at(root.clone(), home, call.arguments.clone())
+        },
         "enter_plan" => {
             let r: (tools.Outcome, plan.PlanState) = plan.run_enter(policy.plan_state.clone())
             policy.plan_state = r.1.clone()
@@ -860,7 +950,7 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
         "propose_plan" => {
             let text: str = match plan.parse_plan_text(call.arguments.clone()) {
                 .Ok(t) => t,
-                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy),
+                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy, pbash),
             }
             let r: (tools.Outcome, plan.PlanState) = plan.run_propose(policy.plan_state.clone(), text)
             policy.plan_state = r.1.clone()
@@ -872,6 +962,8 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
             r.0
         },
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
+        }
+        (o, pbash)
     }
     if streak >= 2u64 {
         // 3rd (or later) identical consecutive call: the tool result
@@ -884,7 +976,22 @@ pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.
         let reminded: u64 = streak + 1u64
         outcome.text.push("\n[guard] You have called '${call.name}' with identical arguments ${reminded} times in a row. Stop repeating the same call; change approach or explain the blocker.")
     }
-    (outcome, policy)
+    (outcome, policy, pbash_out)
+}
+
+/// Legacy dispatch entry with its historic signature. Stateless
+/// semantics for bash_persistent: each call starts a throwaway
+/// session (the Session {} placeholder threaded through
+/// `dispatch_with_policy_and_pbash` starts fresh at `root`), runs
+/// one command, and closes the session before returning, so no
+/// cd/export state carries across calls. Callers that need a
+/// persistent shell across calls use `dispatch_with_policy_and_pbash`
+/// directly and thread (and finally close) the session themselves;
+/// run_once_impl does exactly that.
+pub fn agent.dispatch_with_policy(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy) -> (tools.Outcome, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (outcome, policy2, pbash): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), call.clone(), policy.clone(), bash_persistent.Session {})
+    bash_persistent.close(move pbash)
+    (outcome, policy2)
 }
 
 /// Dispatch with the named allow-all policy (the pre-phase-4 behavior,
@@ -922,7 +1029,7 @@ priv const PROVIDER: str = "deepseek"
 /// System prompt sent as the first wire message and recorded once in the
 /// v4 system/message surface event (installed reader rejects the retired
 /// header.system field; see system_data).
-priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob. Use the provided tools to answer and act accurately."
+priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent. Use the provided tools to answer and act accurately."
 
 /// v4 `user/message` data is the whole UserMessage (SPEC-motor 2.1):
 /// `{id, role:"user", content:[{type:"text",text}], source:{kind:"user"}}`.
@@ -1202,6 +1309,17 @@ priv fn agent.run_once_impl(
     let policy: agent.ApprovalPolicy = policy.clone()
     policy.cancelled = false
     let result: Result<str, agent.RunError> = Result.Ok("")
+    // Persistent bash session (phase 2): threaded through every
+    // dispatch in the step loop below so bash_persistent calls share
+    // ONE shell across the steps of this turn (cd/exports persist).
+    // Declared before the try so the close after the try/catch owns
+    // it on BOTH paths: the never-started placeholder closes as a
+    // no-op, and whichever replacement session the loop last
+    // threaded out (alive or killed) is reaped exactly once there.
+    // Each dispatch call inside the loop consumes the current
+    // session and immediately reassigns its replacement, so a `?`
+    // failure anywhere in the body still leaves a live value here.
+    let pbash: bash_persistent.Session = bash_persistent.Session {}
     try {
     // Context v1 (GAP-MOTOR 2.1): the wire system text is the static
     // base prompt plus every instruction file visible from cwd
@@ -1271,9 +1389,67 @@ priv fn agent.run_once_impl(
     }
     let final_text: str = ""
     let finished: bool = false
+    // Compaction state (phase 2): at most one compaction per turn.
+    // shadow_seqs collects this turn's surface-event seqs (user,
+    // assistant, tool results; never the protected system head and
+    // never tool/call), which become compaction/summary's
+    // shadowedSeqs exact-span list when compaction fires.
+    let compacted: bool = false
+    let shadow_seqs: Vec<u64> = Vec.new()
     for step in 0u64..agent.MAX_TURNS {
         if policy.cancelled {
             break
+        }
+        // Compaction (phase 2), before this step opens: when the wire
+        // estimate exceeds the threshold, summarize the folded history
+        // with ONE provider call (cfg model, small max_tokens, no
+        // tools), log the compaction trio, and replace the in-memory
+        // messages with apply_summary's result. Probe (2026-12-26,
+        // official v4 reader over the compat fixture): the trio
+        // compaction/start -> compaction/summary -> compaction/end
+        // between step/end and the next step/start is ACCEPTED when
+        // shadowedSeqs name an exact current surface span excluding
+        // the protected system head; a lone compaction/summary (with
+        // or without ignorable, which session.Writer.append cannot
+        // even emit) and a plugin-compact system/message are both
+        // rejected. On summary-call failure, fall back to the v1
+        // apply_token_budget truncation and continue the turn.
+        if step > 0u64 {
+            let est_now: u64 = context.estimate_wire_messages(messages.clone())
+            if context.should_compact_now(est_now, context.DEFAULT_COMPACT_THRESHOLD, compacted) {
+                compacted = true
+                let summary_text: str = ""
+                let summary_ok: bool = false
+                if shadow_seqs.len() > 0u64 {
+                    let entries_now: Vec<session.Entry> = context.entries_from_messages(messages.clone())
+                    let prompt_now: str = context.build_summary_prompt(entries_now.clone())
+                    let summary_msgs: Vec<wire.WireMessage> = Vec.new()
+                    summary_msgs.push(wire.WireMessage { role: "user", content: prompt_now.clone() })
+                    let sum_cfg: deepseek.RequestConfig = cfg.clone()
+                    sum_cfg.max_tokens = Option.Some { value: context.SUMMARY_MAX_TOKENS }
+                    sum_cfg.thinking = Option.None
+                    sum_cfg.effort = Option.None
+                    try {
+                        let sdone: wire.Assembled = deepseek.complete_cancellable(transport.clone(), api_key.clone(), sum_cfg.clone(), summary_msgs.clone(), Vec.new(), deepseek.CancelToken { cancelled: policy.cancelled })?
+                        if sdone.text.trim().len() > 0u64 {
+                            summary_text = sdone.text.clone()
+                            summary_ok = true
+                        }
+                    } catch {
+                        deepseek.ProviderError { .. } => (),
+                    }
+                }
+                if summary_ok {
+                    let cid: str = context.compaction_id(turn_no, step, shadow_seqs.get_cloned(0u64) ?? 0u64)
+                    let cid_json: str = wire.json_string(cid.clone())?
+                    writer.append("compaction/start", agent.now_ms(), "{\"compactionId\":${cid_json},\"turn\":${turn_no}}", false, Vec.new())?
+                    writer.append("compaction/summary", agent.now_ms(), context.summary_data(cid.clone(), summary_text.clone(), shadow_seqs.clone(), est_now, "deepseek", model.clone())?, false, Vec.new())?
+                    writer.append("compaction/end", agent.now_ms(), "{\"compactionId\":${cid_json},\"turn\":${turn_no}}", false, Vec.new())?
+                    messages = context.apply_summary(messages.clone(), summary_text.clone())
+                } else {
+                    messages = context.apply_token_budget(messages.clone(), context.TOKEN_BUDGET)
+                }
+            }
         }
         let step1: u64 = step + 1u64
         writer.append("step/start", agent.now_ms(), "{\"turn\":${turn_no},\"step\":${step1}}", false, Vec.new())?
@@ -1287,7 +1463,9 @@ priv fn agent.run_once_impl(
             if turn_no == 1u64 {
                 writer.append("system/message", agent.now_ms(), agent.system_data(turn_no, "msg-system-${session_id}", system_text.clone())?, true, Vec.new())?
             }
+            let user_seq: u64 = writer.seq
             writer.append("user/message", agent.now_ms(), agent.user_data("msg-user-${session_id}-t${turn_no}", user_prompt.clone())?, true, Vec.new())?
+            shadow_seqs.push(user_seq)
         }
         // SPEC-motor 2.1: reason "initial" on the first step's header
         // only. Later steps restate the unchanged config (model, effort,
@@ -1317,7 +1495,9 @@ priv fn agent.run_once_impl(
             deepseek.CancelToken { cancelled: policy.cancelled },
         )?
         final_text = done.text.clone()
+        let asst_seq: u64 = writer.seq
         writer.append("assistant/message", agent.now_ms(), agent.assistant_data(turn_no, step1, "msg-asst-${session_id}-t${turn_no}-${step1}", model.clone(), done.text.clone(), done.reasoning.clone(), done.clone())?, true, Vec.new())?
+        shadow_seqs.push(asst_seq)
         let assistant_msg: wire.WireMessage = wire.WireMessage { role: "assistant", content: done.text.clone() }
         if done.reasoning.len() > 0u64 {
             assistant_msg.reasoning = Option.Some { value: done.reasoning.clone() }
@@ -1336,11 +1516,17 @@ priv fn agent.run_once_impl(
             // cwd is the session workspace root: every tool dispatched for
             // this prompt is confined to it and gated by the approval
             // policy (see dispatch_with_policy).
-            let (outcome, pol2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(cwd.clone(), call.clone(), policy.clone())
+            // The persistent bash session threads through every call
+            // of this turn: bash_persistent calls consume and replace
+            // it, all other tools return it untouched.
+            let (outcome, pol2, pbash2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(cwd.clone(), call.clone(), policy.clone(), move pbash)
             policy = pol2.clone()
+            pbash = pbash2
             let cites: Vec<u64> = Vec.new()
             cites.push(call_seq)
+            let result_seq: u64 = writer.seq
             writer.append("tool/result", agent.now_ms(), agent.tool_result_data(turn_no, step1, call.clone(), outcome.clone())?, true, cites)?
+            shadow_seqs.push(result_seq)
             messages.push(wire.WireMessage {
                 role: "tool",
                 content: outcome.text.clone(),
@@ -1357,6 +1543,11 @@ priv fn agent.run_once_impl(
         std.sys.IoError { kind, path } => result = Result.Err(agent.RunError.Io { error: std.sys.IoError { kind, path } }),
         std.Malformed { at } => result = Result.Err(agent.RunError.Malformed { error: std.Malformed { at } }),
     }
+    // Close the persistent bash session on BOTH paths (completed
+    // turn and caught-error turn) before returning: after the
+    // try/catch has assigned `result`, before the final return.
+    // Safe on the never-started placeholder and on dead sessions.
+    bash_persistent.close(move pbash)
     (result, policy.clone())
 }
 
@@ -2050,5 +2241,152 @@ test "dispatch grep and glob tools through policy" {
         let bout2: tools.Outcome = agent.dispatch_in_root(root.clone(), bad_glob.clone())
         assert bout2.is_error
         assert bout2.text.contains("pattern")
+    }
+}
+
+test "compaction decision fires once over threshold and budget fallback truncates" {
+    // No mock transport seam exists for run_once_impl (existing agent
+    // tests fake nothing at the provider layer; they exercise pure
+    // builders and dispatch), so the loop wiring is pinned at the pure
+    // decision + fallback composition it actually executes.
+    assert context.should_compact_now(150001u64, context.DEFAULT_COMPACT_THRESHOLD, false)
+    assert !context.should_compact_now(150001u64, context.DEFAULT_COMPACT_THRESHOLD, true)
+    assert !context.should_compact_now(150000u64, context.DEFAULT_COMPACT_THRESHOLD, false)
+    // Fallback path (summary call failed): same truncation the loop
+    // applies, system head intact, estimate back under budget.
+    let long_tool: str = ""
+    for _i in 0u64..800000u64 {
+        long_tool.push("t")
+    }
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "sys".clone() })
+    msgs.push(wire.WireMessage { role: "user", content: "q".clone() })
+    msgs.push(wire.WireMessage { role: "tool", content: long_tool.clone(), tool_call_id: "c1".clone() })
+    let est: u64 = context.estimate_wire_messages(msgs.clone())
+    assert context.should_compact_now(est, context.DEFAULT_COMPACT_THRESHOLD, false)
+    let fell_back: Vec<wire.WireMessage> = context.apply_token_budget(msgs.clone(), context.TOKEN_BUDGET)
+    assert fell_back[0].content == "sys"
+    assert fell_back[2].content.contains("[tool result truncated: context budget v1]")
+    assert context.estimate_wire_messages(fell_back.clone()) <= context.TOKEN_BUDGET
+    // Success path composition: entries -> prompt -> apply_summary.
+    let entries: Vec<session.Entry> = context.entries_from_messages(msgs.clone())
+    let prompt: str = context.build_summary_prompt(entries.clone())
+    assert prompt.len() <= context.COMPACT_PROMPT_MAX
+    let compacted_msgs: Vec<wire.WireMessage> = context.apply_summary(msgs.clone(), "q about big tool output")
+    assert compacted_msgs.len() == 2u64
+    assert compacted_msgs[1].content.starts_with(context.SUMMARY_SYSTEM.clone())
+}
+
+test "dispatch web_fetch blocks SSRF URL before network and skill loads a temp skill" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-phase2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        // Temp skill at <root>/.dsh-blood/skills/phase2dispatch/SKILL.md.
+        let skill_dir: str = std.path.join(std.path.join(std.path.join(root.clone(), ".dsh-blood"), "skills"), "phase2dispatch")
+        std.sys.Fs.make_dir_all(skill_dir.clone())?
+        std.sys.write_text(std.path.join(skill_dir.clone(), "SKILL.md"), "---\nname: phase2dispatch\ndescription: phase2 dispatch fixture\n---\nphase2 skill body here\n")?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        // SSRF: a loopback URL is refused by the web layer's guard
+        // (no network is touched).
+        let fetch: wire.ToolCall = wire.ToolCall { id: "w1", name: "web_fetch", arguments: "{\"url\":\"http://127.0.0.1/admin\"}" }
+        let (fo, _fp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), fetch.clone(), policy.clone())
+        assert fo.is_error
+        assert fo.text.contains("blocked")
+        assert fo.text.contains("SSRF")
+        // Missing required url names the field at dispatch validation.
+        let bad_fetch: wire.ToolCall = wire.ToolCall { id: "w2", name: "web_fetch", arguments: "{}" }
+        let (bo, _bp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bad_fetch.clone(), policy.clone())
+        assert bo.is_error
+        assert bo.text.contains("url")
+        // skill loads the temp skill body (frontmatter stripped).
+        let skill: wire.ToolCall = wire.ToolCall { id: "s1", name: "skill", arguments: "{\"name\":\"phase2dispatch\"}" }
+        let (so, _sp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), skill.clone(), policy.clone())
+        assert !so.is_error
+        assert so.text.contains("phase2 skill body here")
+        assert !so.text.contains("name: phase2dispatch")
+        // Unknown skill names the available list, still a tool error.
+        let ghost: wire.ToolCall = wire.ToolCall { id: "s2", name: "skill", arguments: "{\"name\":\"no-such-skill-phase2\"}" }
+        let (go, _gp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), ghost.clone(), policy.clone())
+        assert go.is_error
+        assert go.text.contains("phase2dispatch")
+    }
+}
+
+test "dispatch_with_policy_and_pbash threads one persistent session across calls" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-pbash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        std.sys.write_text(std.path.join(root.clone(), "a.txt"), "threaded-read-body\n")?
+        let pol: agent.ApprovalPolicy = agent.allow_all_policy()
+        let pbash: bash_persistent.Session = bash_persistent.Session {}
+        assert pbash.id.len() == 0u64
+        assert pbash.dead
+        // First bash_persistent call starts the never-started session.
+        let c1: wire.ToolCall = wire.ToolCall { id: "pb1", name: "bash_persistent", arguments: "{\"command\":\"export PBVAR=threaded9\",\"description\":\"set marker\"}" }
+        let (o1, pol1, pb1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), c1.clone(), pol.clone(), move pbash)
+        assert !o1.is_error
+        assert pb1.id.len() > 0u64
+        assert !pb1.dead
+        // cd persists into the next call on the same threaded session.
+        let c2: wire.ToolCall = wire.ToolCall { id: "pb2", name: "bash_persistent", arguments: "{\"command\":\"cd sub\",\"description\":\"enter subdir\"}" }
+        let (o2, pol2, pb2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), c2.clone(), pol1.clone(), move pb1)
+        assert !o2.is_error
+        assert !pb2.dead
+        // A non-bash_persistent tool threads the session through untouched.
+        let rd: wire.ToolCall = wire.ToolCall { id: "pb-r", name: "read", arguments: "{\"file_path\":\"a.txt\"}" }
+        let (ro, pol3, pb3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), rd.clone(), pol2.clone(), move pb2)
+        assert !ro.is_error
+        assert ro.text.contains("threaded-read-body")
+        assert !pb3.dead
+        // Exported var AND cwd from the earlier calls are both live here,
+        // proving all three calls shared one shell.
+        let c3: wire.ToolCall = wire.ToolCall { id: "pb3", name: "bash_persistent", arguments: "{\"command\":\"echo var=$$PBVAR; pwd\",\"description\":\"check persisted state\"}" }
+        let (o3, _pol4, pb4): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_with_policy_and_pbash(root.clone(), c3.clone(), pol3.clone(), move pb3)
+        assert !o3.is_error
+        assert o3.text.contains("var=threaded9")
+        assert o3.text.contains("sub")
+        assert !pb4.dead
+        // The owner closes the threaded session exactly once.
+        bash_persistent.close(move pb4)
+    }
+}
+
+test "plan mode dispatch allows web_fetch and skill but denies bash_persistent" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-plan2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let skill_dir: str = std.path.join(std.path.join(std.path.join(root.clone(), ".dsh-blood"), "skills"), "phase2plan")
+        std.sys.Fs.make_dir_all(skill_dir.clone())?
+        std.sys.write_text(std.path.join(skill_dir.clone(), "SKILL.md"), "---\nname: phase2plan\ndescription: plan mode fixture\n---\nplan skill body\n")?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        let enter: wire.ToolCall = wire.ToolCall { id: "pp1", name: "enter_plan", arguments: "{}" }
+        let (o1, pol1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), enter.clone(), policy.clone())
+        assert !o1.is_error
+        assert pol1.plan_state.mode == "plan"
+        // bash_persistent stays denied in plan mode (mutating shell).
+        let pb: wire.ToolCall = wire.ToolCall { id: "pp2", name: "bash_persistent", arguments: "{\"command\":\"echo nope\",\"description\":\"run\"}" }
+        let (o2, _pol2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), pb.clone(), pol1.clone())
+        assert o2.is_error
+        assert o2.text.contains("not allowed in plan mode")
+        assert o2.text.contains("web_fetch")
+        assert o2.text.contains("skill")
+        // web_fetch passes the plan gate and reaches the web layer
+        // (answered by the SSRF guard, not the plan gate).
+        let wf: wire.ToolCall = wire.ToolCall { id: "pp3", name: "web_fetch", arguments: "{\"url\":\"http://127.0.0.1/admin\"}" }
+        let (o3, _pol3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), wf.clone(), pol1.clone())
+        assert o3.is_error
+        assert o3.text.contains("SSRF")
+        assert !o3.text.contains("not allowed in plan mode")
+        // skill loads normally while in plan mode.
+        let sk: wire.ToolCall = wire.ToolCall { id: "pp4", name: "skill", arguments: "{\"name\":\"phase2plan\"}" }
+        let (o4, _pol4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), sk.clone(), pol1.clone())
+        assert !o4.is_error
+        assert o4.text.contains("plan skill body")
     }
 }

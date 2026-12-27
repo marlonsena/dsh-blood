@@ -1,0 +1,1429 @@
+/// `web_fetch` / `web_search` tools (Phase 2, module only; dispatch wiring
+/// in agent.blood is the CTO's later step).
+///
+/// Both tools ride the shared subprocess seam (`subprocess.run_argv_simple`:
+/// scrubbed child env, own process group, head+tail output caps, timeout)
+/// to invoke the system curl, mirroring the transport pattern: `-q` first
+/// argv (no ~/.curlrc), browser UA, `-w` status marker appended to the
+/// captured stream, `--max-time` + `--max-filesize` curl-side backstops.
+/// No secrets are involved, so unlike the transport there are no temp
+/// credential files; the URL travels in argv (curl argv is not secret).
+///
+/// SSRF guard (checked BEFORE any spawn, on the literal URL string):
+/// scheme http/https only; userinfo ('@'), '%', '\' and stray brackets in
+/// the authority rejected; literal private/loopback/link-local IPs rejected
+/// (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16 incl. the cloud metadata
+/// address, 0/8, ::1 and unspecified/loopback/v4-mapped forms, fc00::/7,
+/// fe80::/10); ambiguous numeric host encodings (integer "2130706433",
+/// short "127.1", hex "0x7f000001", leading-zero octal-looking quads)
+/// rejected; hostname "localhost"/*.localhost and *.local (mDNS) rejected.
+/// `DSH_BLOOD_WEB_ALLOW_PRIVATE=1` lifts the private-host rejection (scheme
+/// allowlist still applies) and exists ONLY so tests can point the tools at
+/// a loopback mock server; never set it on a production agent.
+///
+/// Residual risks, stated plainly:
+/// - DNS names are resolved by curl itself, so this guard cannot pre-check
+///   the resolved address: a public hostname that resolves (or rebinds,
+///   TOCTOU between resolution and connect) to a private address still
+///   reaches it. Closing that needs resolution in-process plus a pinned
+///   `--resolve`, which the shared seam cannot express today.
+/// - `-L` redirects are followed inside curl, so a public URL redirecting
+///   to a private one is not re-checked against this guard either.
+/// - The subprocess seam caps each stream at 64KiB head+tail, so bodies
+///   over that arrive with a "[truncated: showing first ... and last ...]"
+///   splice in the middle (the status marker rides in the preserved tail,
+///   so status/final-URL parsing still works).
+namespace web
+
+pub const web.DEFAULT_MAX_CHARS: u64 = 20000u64;
+pub const web.MAX_CHARS_CAP: u64 = 100000u64;
+pub const web.DEFAULT_MAX_RESULTS: u64 = 5u64;
+pub const web.MAX_RESULTS_CAP: u64 = 10u64;
+pub const web.MAX_BODY_BYTES: u64 = 2097152u64;
+pub const web.CURL_TIMEOUT_MS: u64 = 25000u64;
+pub const web.USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 dsh-blood/0.1";
+pub const web.STATUS_MARKER: str = "__DSH_BLOOD_HTTP__:";
+pub const web.ALLOW_PRIVATE_ENV: str = "DSH_BLOOD_WEB_ALLOW_PRIVATE";
+
+pub struct web.FetchArgs {
+    pub url: str = "",
+    pub max_chars: u64 = 20000u64,
+}
+
+pub struct web.SearchArgs {
+    pub query: str = "",
+    pub max_results: u64 = 5u64,
+}
+
+pub struct web.SearchResult {
+    pub title: str = "",
+    pub url: str = "",
+    pub snippet: str = "",
+}
+
+priv fn web.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+/// 0 means the default; anything over the cap clamps to the cap.
+pub fn web.clamp_max_chars(max_chars: u64) -> u64 {
+    if max_chars == 0u64 {
+        web.DEFAULT_MAX_CHARS
+    } else if max_chars > web.MAX_CHARS_CAP {
+        web.MAX_CHARS_CAP
+    } else {
+        max_chars
+    }
+}
+
+/// 0 means the default; anything over the cap clamps to the cap.
+pub fn web.clamp_max_results(max_results: u64) -> u64 {
+    if max_results == 0u64 {
+        web.DEFAULT_MAX_RESULTS
+    } else if max_results > web.MAX_RESULTS_CAP {
+        web.MAX_RESULTS_CAP
+    } else {
+        max_results
+    }
+}
+
+/// The allow-private override is exactly "1" (after trim); anything else
+/// (unset, empty, other values) keeps the SSRF guard on. Pure over the raw
+/// env value so tests pin it without touching the process env.
+pub fn web.allow_private_from(raw: Option<str>) -> bool {
+    match raw {
+        .Some(s) => s.trim() == "1",
+        .None => false,
+    }
+}
+
+priv fn web.allow_private() -> bool needs { std.sys.Env } {
+    web.allow_private_from(std.sys.Env.var(web.ALLOW_PRIVATE_ENV))
+}
+
+priv fn web.ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn web.lower_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn web.value_clean(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Host of a URL (bracket IPv6 hosts returned WITHOUT brackets), or ""
+/// when the authority is malformed: missing "://", empty host, any '@'
+/// (userinfo), '%' or '\' in the authority, a '[' host with junk after
+/// ']', a stray bracket, or an empty/non-digit port. Mirrors the
+/// transport's authority parser (transport.blood host_of).
+pub fn web.host_of(url: str) -> str {
+    let at: i64 = -1i64
+    let probe: u64 = 0u64
+    while probe + 2u64 < url.len() {
+        if url.byte(probe) == 58u8 && url.byte(probe + 1u64) == 47u8 && url.byte(probe + 2u64) == 47u8 {
+            at = probe.to_i64()
+            break
+        }
+        probe = probe + 1u64
+    }
+    if at < 0i64 {
+        return ""
+    }
+    let rest: str = url[(at.to_u64() + 3u64)..url.len()].clone()
+    let end: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 92u8 {
+            return ""
+        }
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    let auth: str = rest[0u64..end].clone()
+    for i in 0u64..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b == 64u8 || b == 37u8 || b == 92u8 {
+            return ""
+        }
+    }
+    if auth.starts_with("[") {
+        for i in 0u64..auth.len() {
+            if auth.byte(i) == 93u8 {
+                if i + 1u64 < auth.len() {
+                    if auth.byte(i + 1u64) != 58u8 || i + 2u64 >= auth.len() {
+                        return ""
+                    }
+                    for j in i + 2u64..auth.len() {
+                        let b: u8 = auth.byte(j)
+                        if b < 48u8 || b > 57u8 {
+                            return ""
+                        }
+                    }
+                }
+                return auth[1u64..i].clone()
+            }
+        }
+        return ""
+    }
+    let hend: u64 = auth.len()
+    for i in 0u64..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b == 91u8 || b == 93u8 {
+            return ""
+        }
+        if b == 58u8 {
+            hend = i
+            break
+        }
+    }
+    if hend < auth.len() {
+        if hend + 1u64 >= auth.len() {
+            return ""
+        }
+        for j in hend + 1u64..auth.len() {
+            let b: u8 = auth.byte(j)
+            if b < 48u8 || b > 57u8 {
+                return ""
+            }
+        }
+    }
+    auth[0u64..hend].clone()
+}
+
+priv fn web.parse_hex(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 4u64 {
+        return Option.None
+    }
+    let v: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return Option.None
+        }
+        v = v * 16u64 + d
+    }
+    Option.Some { value: v }
+}
+
+/// IPv6 literal (already lowercased, brackets stripped): blocked when it
+/// is loopback (::1 and its expanded form), unspecified/v4-mapped (any
+/// "::" prefix, which also covers ::ffff:a.b.c.d), unique-local fc00::/7,
+/// or link-local fe80::/10. An unparseable first hextet blocks too: a
+/// public IPv6 literal always parses, junk is not a host curl should get.
+priv fn web.ipv6_blocked(host: str) -> bool {
+    if host == "::" || host == "::1" {
+        return true
+    }
+    if host.starts_with("::") {
+        return true
+    }
+    let parts: Vec<str> = host.split(":".clone())
+    let first: str = parts.get_cloned(0u64) ?? ""
+    let v: u64 = match web.parse_hex(first.clone()) {
+        .Some(n) => n,
+        .None => return true,
+    }
+    if parts.len() == 8u64 {
+        // Expanded form: all-zero except a final 1 is loopback; all-zero
+        // is the unspecified address. Both block.
+        let zeros: bool = true
+        let last_one: bool = false
+        for i in 0u64..8u64 {
+            let p: str = parts.get_cloned(i) ?? ""
+            let hv: u64 = match web.parse_hex(p.clone()) {
+                .Some(n) => n,
+                .None => return true,
+            }
+            if i < 7u64 && hv != 0u64 {
+                zeros = false
+            }
+            if i == 7u64 && hv == 1u64 {
+                last_one = true
+            }
+            if i == 7u64 && hv != 0u64 && hv != 1u64 {
+                zeros = false
+            }
+        }
+        if zeros || last_one && zeros {
+            return true
+        }
+        if zeros {
+            return true
+        }
+    }
+    if (v & 65024u64) == 64512u64 {
+        return true
+    }
+    if (v & 65472u64) == 65152u64 {
+        return true
+    }
+    false
+}
+
+/// Strict dotted quad with decimal parts; leading-zero parts ("0177")
+/// are ambiguous (octal in some resolvers) and fail the parse, as do
+/// non-4-part and out-of-range forms.
+priv fn web.parse_ipv4(host: str) -> Option<(u64, u64, u64, u64)> {
+    let parts: Vec<str> = host.split(".".clone())
+    if parts.len() != 4u64 {
+        return Option.None
+    }
+    let vals: Vec<u64> = Vec.new()
+    for i in 0u64..4u64 {
+        let p: str = parts.get_cloned(i) ?? ""
+        if p.len() == 0u64 || p.len() > 3u64 {
+            return Option.None
+        }
+        if p.len() > 1u64 && p.byte(0u64) == 48u8 {
+            return Option.None
+        }
+        let digits: bool = true
+        for j in 0u64..p.len() {
+            let b: u8 = p.byte(j)
+            if b < 48u8 || b > 57u8 {
+                digits = false
+            }
+        }
+        if !digits {
+            return Option.None
+        }
+        let n: u64 = try {
+            std.num.parse_u64(p.clone())?
+        } catch {
+            std.Malformed { .. } => return Option.None,
+            std.Overflow { .. } => return Option.None,
+        }
+        if n > 255u64 {
+            return Option.None
+        }
+        vals.push(n)
+    }
+    Option.Some { value: (vals.get_cloned(0u64) ?? 0u64, vals.get_cloned(1u64) ?? 0u64, vals.get_cloned(2u64) ?? 0u64, vals.get_cloned(3u64) ?? 0u64) }
+}
+
+priv fn web.is_digit_dot(host: str) -> bool {
+    if host.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..host.len() {
+        let b: u8 = host.byte(i)
+        if !(b >= 48u8 && b <= 57u8) && b != 46u8 {
+            return false
+        }
+    }
+    host.byte(0u64) >= 48u8 && host.byte(0u64) <= 57u8
+}
+
+priv fn web.has_hex_part(host: str) -> bool {
+    let lhost: str = web.ascii_lower(host.clone())
+    if lhost.starts_with("0x") {
+        return true
+    }
+    lhost.contains(".0x")
+}
+
+/// True when `host` (any case) names a private/loopback/link-local target
+/// or an ambiguous numeric encoding of one. Trailing-dot FQDNs fold first.
+pub fn web.host_blocked(host_in: str) -> bool {
+    let host: str = web.ascii_lower(host_in.clone())
+    while host.ends_with(".") && host.len() > 1u64 {
+        host = host[0u64..host.len() - 1u64].clone()
+    }
+    if host.len() == 0u64 {
+        return true
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true
+    }
+    if host.ends_with(".local") {
+        return true
+    }
+    if host.contains(":") {
+        return web.ipv6_blocked(host.clone())
+    }
+    if web.has_hex_part(host.clone()) {
+        return true
+    }
+    if web.is_digit_dot(host.clone()) {
+        match web.parse_ipv4(host.clone()) {
+            .Some((a, b, _c, _d)) => {
+                if a == 127u64 || a == 10u64 || a == 0u64 {
+                    return true
+                }
+                if a == 172u64 && b >= 16u64 && b <= 31u64 {
+                    return true
+                }
+                if a == 192u64 && b == 168u64 {
+                    return true
+                }
+                if a == 169u64 && b == 254u64 {
+                    return true
+                }
+                return false
+            },
+            .None => return true,
+        }
+    }
+    false
+}
+
+/// SSRF guard over the literal URL string. Scheme http/https only (the
+/// allow-private override never lifts this); when allow_private is false
+/// the host must also survive `host_blocked`. DNS names are NOT resolved
+/// here (curl resolves; see the module header for the rebinding residual).
+pub fn web.url_allowed(url: str, allow_private: bool) -> bool {
+    if !web.value_clean(url.clone()) {
+        return false
+    }
+    let lower: str = web.ascii_lower(url.clone())
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return false
+    }
+    let host: str = web.host_of(url.clone())
+    if host.len() == 0u64 {
+        return false
+    }
+    if allow_private {
+        return true
+    }
+    !web.host_blocked(host.clone())
+}
+
+/// Percent-encodes every byte outside the unreserved set (A-Za-z0-9-_.~)
+/// as %XX over the UTF-8 bytes of `s`. Space becomes %20 (not '+').
+pub fn web.url_encode(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let keep: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b.to_u64() / 16u64)))
+            out.push_byte(hex.byte((b.to_u64() % 16u64)))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn web.hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        Option.Some { value: (b - 48u8).to_u64() }
+    } else if b >= 97u8 && b <= 102u8 {
+        Option.Some { value: (b - 87u8).to_u64() }
+    } else if b >= 65u8 && b <= 70u8 {
+        Option.Some { value: (b - 55u8).to_u64() }
+    } else {
+        Option.None
+    }
+}
+
+/// Decodes %XX escapes ('+' becomes space, per query-string convention);
+/// a malformed escape passes through literally.
+pub fn web.percent_decode(s: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if b == 37u8 && i + 2u64 < bytes.len() {
+            let hi: Option<u64> = web.hex_val(bytes[i + 1u64])
+            let lo: Option<u64> = web.hex_val(bytes[i + 2u64])
+            match hi {
+                .Some(h) => {
+                    match lo {
+                        .Some(l) => {
+                            out.push_byte((h * 16u64 + l).to_u8())
+                            i = i + 3u64
+                        },
+                        .None => {
+                            out.push_byte(b)
+                            i = i + 1u64
+                        },
+                    }
+                },
+                .None => {
+                    out.push_byte(b)
+                    i = i + 1u64
+                },
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// curl argv for one GET. `-q` FIRST (no ~/.curlrc), `-sS` quiet but errors
+/// still surface on stderr, `-L` follows redirects (bounded), size/time
+/// backstops, browser UA, and a `-w` trailing marker carrying the final
+/// HTTP status and effective URL after the body (transport pattern).
+pub fn web.curl_argv(url: str) -> Vec<str> {
+    let argv: Vec<str> = Vec.new()
+    argv.push("curl")
+    argv.push("-q")
+    argv.push("-sS")
+    argv.push("-L")
+    argv.push("--max-redirs")
+    argv.push("10")
+    argv.push("--max-time")
+    argv.push("20")
+    argv.push("--max-filesize")
+    argv.push("${web.MAX_BODY_BYTES}")
+    argv.push("-A")
+    argv.push(web.USER_AGENT.clone())
+    argv.push("-w")
+    argv.push("\n${web.STATUS_MARKER}%{http_code} %{url_effective}\n")
+    argv.push(url.clone())
+    argv
+}
+
+/// Splits the trailing curl -w marker off the captured stream. Returns
+/// (status, final_url, body-before-marker); status 0 means no marker was
+/// found. Byte-based like the transport's parser so multibyte body content
+/// cannot trap on non-char-boundary slicing; the LAST marker wins. One
+/// trailing newline (the -w separator) is trimmed from the body.
+pub fn web.parse_status_marker(text: str) -> (u64, str, str) {
+    let bytes: Vec<u8> = std.bytes.of_str(text.clone())
+    let marker: Vec<u8> = std.bytes.of_str(web.STATUS_MARKER.clone())
+    let n: u64 = bytes.len()
+    let mlen: u64 = marker.len()
+    let pos: i64 = -1i64
+    if mlen > 0u64 && n >= mlen {
+        let i: u64 = n - mlen
+        while true {
+            let j: u64 = 0u64
+            let hit: bool = true
+            while j < mlen {
+                if bytes[i + j] != marker[j] {
+                    hit = false
+                    break
+                }
+                j = j + 1u64
+            }
+            if hit {
+                pos = i.to_i64()
+                break
+            }
+            if i == 0u64 {
+                break
+            }
+            i = i - 1u64
+        }
+    }
+    if pos < 0i64 {
+        return (0u64, "".clone(), text.clone())
+    }
+    let start: u64 = pos.to_u64() + mlen
+    let end: u64 = start
+    while end < n && bytes[end] >= 48u8 && bytes[end] <= 57u8 {
+        end = end + 1u64
+    }
+    if end == start {
+        return (0u64, "".clone(), text.clone())
+    }
+    let digits: Vec<u8> = bytes.slice(start, end)
+    let status: u64 = try {
+        std.num.parse_u64(std.text.from_utf8_lossy(digits.view_of()))?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let final_url: str = ""
+    if end < n && bytes[end] == 32u8 {
+        let ustart: u64 = end + 1u64
+        let uend: u64 = ustart
+        while uend < n && bytes[uend] != 10u8 {
+            uend = uend + 1u64
+        }
+        final_url = std.text.from_utf8_lossy(bytes.slice(ustart, uend).view_of())
+    }
+    let body_end: u64 = pos.to_u64()
+    let trimmed_end: u64 = if body_end > 0u64 && bytes[body_end - 1u64] == 10u8 { body_end - 1u64 } else { body_end }
+    (status, final_url, std.text.from_utf8_lossy(bytes.slice(0u64, trimmed_end).view_of()))
+}
+
+/// One curl GET through the shared subprocess seam. Ok carries
+/// (status, final_url, body); Err carries a ready-to-read reason naming
+/// the failure mode (spawn/infra, timeout, curl exit code + stderr tail).
+/// A non-200 HTTP status is Ok here: the caller names it as a tool error.
+priv fn web.curl_get(url: str) -> Result<(u64, str, str), str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let argv: Vec<str> = web.curl_argv(url.clone())
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), "", web.CURL_TIMEOUT_MS)
+    if r.timed_out {
+        return Result.Err("timed out after 20s")
+    }
+    if r.error.len() > 0u64 {
+        return Result.Err("curl ${r.error} failure")
+    }
+    let (status, final_url, body): (u64, str, str) = web.parse_status_marker(r.stdout_render.clone())
+    if status == 0u64 {
+        let detail: str = r.stderr_render.trim().clone()
+        if r.exit_code != 0i64 {
+            if detail.len() > 0u64 {
+                return Result.Err("curl exited ${r.exit_code}: ${detail}")
+            }
+            return Result.Err("curl exited ${r.exit_code} without HTTP status")
+        }
+        return Result.Err("curl produced no HTTP status")
+    }
+    Result.Ok((status, final_url, body))
+}
+
+priv fn web.bytes_find(hay: Vec<u8>, needle: Vec<u8>, from: u64) -> i64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() {
+        return -1i64
+    }
+    let limit: u64 = hay.len() - needle.len()
+    let i: u64 = from
+    while i <= limit {
+        let j: u64 = 0u64
+        let hit: bool = true
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                hit = false
+                break
+            }
+            j = j + 1u64
+        }
+        if hit {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn web.bytes_starts_at(hay: Vec<u8>, pos: u64, needle: Vec<u8>) -> bool {
+    if pos + needle.len() > hay.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < needle.len() {
+        if hay[pos + j] != needle[j] {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+/// Removes "<tag...</tag>" blocks (script/style/title) from raw bytes.
+/// `lower` is the ASCII-lowercased twin of `bytes` (same offsets). An
+/// unterminated block removes through end of input.
+priv fn web.remove_blocks(bytes_in: Vec<u8>, lower: Vec<u8>, tag: str) -> Vec<u8> {
+    let bytes: Vec<u8> = bytes_in.clone()
+    let low: Vec<u8> = lower.clone()
+    let open_n: Vec<u8> = std.bytes.of_str("<${tag}".clone())
+    let close_n: Vec<u8> = std.bytes.of_str("</${tag}".clone())
+    let pos: u64 = 0u64
+    while true {
+        let at: i64 = web.bytes_find(low.clone(), open_n.clone(), pos)
+        if at < 0i64 {
+            break
+        }
+        let start: u64 = at.to_u64()
+        let gt: i64 = web.bytes_find(low.clone(), std.bytes.of_str(">".clone()), start)
+        if gt < 0i64 {
+            // Unterminated open tag: drop from '<' to end.
+            let kept: Vec<u8> = Vec.new()
+            for i in 0u64..start {
+                kept.push(bytes[i])
+            }
+            return kept
+        }
+        let close_at: i64 = web.bytes_find(low.clone(), close_n.clone(), gt.to_u64())
+        if close_at < 0i64 {
+            let kept: Vec<u8> = Vec.new()
+            for i in 0u64..start {
+                kept.push(bytes[i])
+            }
+            return kept
+        }
+        let close_gt: i64 = web.bytes_find(low.clone(), std.bytes.of_str(">".clone()), close_at.to_u64())
+        if close_gt < 0i64 {
+            let kept: Vec<u8> = Vec.new()
+            for i in 0u64..start {
+                kept.push(bytes[i])
+            }
+            return kept
+        }
+        let end: u64 = close_gt.to_u64() + 1u64
+        let kept: Vec<u8> = Vec.new()
+        for i in 0u64..start {
+            kept.push(bytes[i])
+        }
+        for i in end..bytes.len() {
+            kept.push(bytes[i])
+        }
+        bytes = kept
+        low = web.lower_bytes(bytes.clone())
+        pos = start
+    }
+    bytes
+}
+
+/// Replaces every tag with a single space (comments run to "-->").
+priv fn web.strip_tags(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 60u8 {
+            if web.bytes_starts_at(bytes.clone(), i, std.bytes.of_str("<!--".clone())) {
+                let close_at: i64 = web.bytes_find(bytes.clone(), std.bytes.of_str("-->".clone()), i + 4u64)
+                if close_at < 0i64 {
+                    break
+                }
+                out.push(32u8)
+                i = close_at.to_u64() + 3u64
+            } else {
+                let gt: i64 = web.bytes_find(bytes.clone(), std.bytes.of_str(">".clone()), i)
+                if gt < 0i64 {
+                    break
+                }
+                out.push(32u8)
+                i = gt.to_u64() + 1u64
+            }
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn web.push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048u64 {
+        out.push_byte((192u64 + cp / 64u64).to_u8())
+        out.push_byte((128u64 + cp % 64u64).to_u8())
+    } else if cp < 65536u64 {
+        out.push_byte((224u64 + cp / 4096u64).to_u8())
+        out.push_byte((128u64 + (cp / 64u64) % 64u64).to_u8())
+        out.push_byte((128u64 + cp % 64u64).to_u8())
+    } else {
+        out.push_byte((240u64 + cp / 262144u64).to_u8())
+        out.push_byte((128u64 + (cp / 4096u64) % 64u64).to_u8())
+        out.push_byte((128u64 + (cp / 64u64) % 64u64).to_u8())
+        out.push_byte((128u64 + cp % 64u64).to_u8())
+    }
+}
+
+/// Decodes the small entity set: &amp; &lt; &gt; &quot; &#39; &nbsp; and
+/// decimal numeric &#NN;. Unknown or malformed entities pass through
+/// literally; out-of-range/surrogate codepoints also pass through.
+pub fn web.decode_entities(s: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 38u8 {
+            // Entity body runs to ';' within a short window.
+            let semi: i64 = -1i64
+            let j: u64 = i + 1u64
+            while j < bytes.len() && j <= i + 12u64 {
+                if bytes[j] == 59u8 {
+                    semi = j.to_i64()
+                    break
+                }
+                if bytes[j] == 38u8 || bytes[j] == 60u8 || bytes[j] == 32u8 {
+                    break
+                }
+                j = j + 1u64
+            }
+            if semi < 0i64 {
+                out.push_byte(b)
+                i = i + 1u64
+            } else {
+                let ent: str = s[(i + 1u64)..semi.to_u64()].clone()
+                let decoded: Option<u64> = Option.None
+                let repl: str = ""
+                if ent == "amp" {
+                    repl = "&".clone()
+                } else if ent == "lt" {
+                    repl = "<".clone()
+                } else if ent == "gt" {
+                    repl = ">".clone()
+                } else if ent == "quot" {
+                    repl = "\"".clone()
+                } else if ent == "nbsp" {
+                    repl = " ".clone()
+                } else if ent.starts_with("#") {
+                    let digits: str = ent[1u64..ent.len()].clone()
+                    let all_digits: bool = digits.len() > 0u64
+                    for k in 0u64..digits.len() {
+                        let db: u8 = digits.byte(k)
+                        if db < 48u8 || db > 57u8 {
+                            all_digits = false
+                        }
+                    }
+                    if all_digits {
+                        let cp: u64 = try {
+                            std.num.parse_u64(digits.clone())?
+                        } catch {
+                            std.Malformed { .. } => 0u64,
+                            std.Overflow { .. } => 0u64,
+                        }
+                        if cp >= 32u64 && cp <= 1114111u64 && !(cp >= 55296u64 && cp <= 57343u64) {
+                            decoded = Option.Some { value: cp }
+                        }
+                    }
+                }
+                match decoded {
+                    .Some(cp) => {
+                        web.push_codepoint(mut out, cp)
+                        i = semi.to_u64() + 1u64
+                    },
+                    .None => {
+                        if repl.len() > 0u64 {
+                            out.push_str(repl.clone())
+                            i = semi.to_u64() + 1u64
+                        } else {
+                            out.push_byte(b)
+                            i = i + 1u64
+                        }
+                    },
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn web.collapse_ws(s: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started: bool = false
+    let pending_space: bool = false
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(32u8)
+                pending_space = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Tag-strip + entity-decode + whitespace-collapse over an HTML fragment.
+priv fn web.clean_fragment(fragment: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(fragment.clone())
+    let stripped: Vec<u8> = web.strip_tags(bytes.clone())
+    web.collapse_ws(web.decode_entities(std.text.from_utf8_lossy(stripped.view_of())))
+}
+
+/// Extracts the <title> text (entities decoded, whitespace collapsed,
+/// inner tags dropped); "" when the page has no complete title element.
+pub fn web.extract_title(html: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(html.clone())
+    let low: Vec<u8> = web.lower_bytes(bytes.clone())
+    let open_at: i64 = web.bytes_find(low.clone(), std.bytes.of_str("<title".clone()), 0u64)
+    if open_at < 0i64 {
+        return ""
+    }
+    let gt: i64 = web.bytes_find(low.clone(), std.bytes.of_str(">".clone()), open_at.to_u64())
+    if gt < 0i64 {
+        return ""
+    }
+    let close_at: i64 = web.bytes_find(low.clone(), std.bytes.of_str("</title".clone()), gt.to_u64())
+    if close_at < 0i64 {
+        return ""
+    }
+    let inner: Vec<u8> = bytes.slice(gt.to_u64() + 1u64, close_at.to_u64())
+    web.clean_fragment(std.text.from_utf8_lossy(inner.view_of()))
+}
+
+/// HTML body to plain text: script/style/title blocks removed, tags to
+/// spaces, the small entity set decoded, whitespace collapsed. The title
+/// is NOT part of the returned text (see extract_title).
+pub fn web.html_to_text(html: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(html.clone())
+    let low: Vec<u8> = web.lower_bytes(bytes.clone())
+    let no_script: Vec<u8> = web.remove_blocks(bytes.clone(), low.clone(), "script")
+    let no_style: Vec<u8> = web.remove_blocks(no_script.clone(), web.lower_bytes(no_script.clone()), "style")
+    let no_title: Vec<u8> = web.remove_blocks(no_style.clone(), web.lower_bytes(no_style.clone()), "title")
+    let stripped: Vec<u8> = web.strip_tags(no_title.clone())
+    web.collapse_ws(web.decode_entities(std.text.from_utf8_lossy(stripped.view_of())))
+}
+
+/// Cuts `text` to at most `max_chars` chars (bytes), backing off to a
+/// UTF-8 boundary, and appends a truncation marker when cut.
+pub fn web.truncate_chars(text: str, max_chars: u64) -> str {
+    if text.len() <= max_chars {
+        return text.clone()
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text.clone())
+    let cut: u64 = max_chars
+    while cut > 0u64 && cut < bytes.len() && (bytes[cut] & 192u8) == 128u8 {
+        cut = cut - 1u64
+    }
+    let head: str = std.text.from_utf8_lossy(bytes.slice(0u64, cut).view_of())
+    "${head}\n[truncated: showing ${cut} of ${text.len()} chars]"
+}
+
+priv fn web.find_from(s: str, needle: str, from: u64) -> i64 {
+    if from >= s.len() {
+        return -1i64
+    }
+    let rest: str = s[from..s.len()].clone()
+    match try rest.find(needle.clone()) {
+        .Ok(idx) => (from + idx).to_i64(),
+        .Err(_) => -1i64,
+    }
+}
+
+priv fn web.decode_uddg(href: str) -> str {
+    let at: i64 = web.find_from(href.clone(), "uddg=".clone(), 0u64)
+    if at >= 0i64 {
+        let start: u64 = at.to_u64() + 5u64
+        let end: u64 = href.len()
+        for i in start..href.len() {
+            let b: u8 = href.byte(i)
+            if b == 38u8 || b == 35u8 {
+                end = i
+                break
+            }
+        }
+        return web.percent_decode(href[start..end].clone())
+    }
+    if href.starts_with("//") {
+        return "https:${href}"
+    }
+    href.clone()
+}
+
+/// Parses DuckDuckGo html-endpoint results out of raw HTML by simple
+/// string scanning: each `result__a` anchor contributes href (located in
+/// the anchor tag after the class, `uddg` redirect parameter decoded) and its
+/// anchor text as the title; the following `result__snippet` (bounded by
+/// the next result anchor) contributes the snippet. Inner tags are dropped
+/// and entities decoded. At most `max_results` (clamped) entries.
+pub fn web.parse_ddg_results(html: str, max_results: u64) -> Vec<web.SearchResult> {
+    let cap: u64 = web.clamp_max_results(max_results)
+    let results: Vec<web.SearchResult> = Vec.new()
+    let pos: u64 = 0u64
+    while results.len() < cap {
+        let at: i64 = web.find_from(html.clone(), "result__a".clone(), pos)
+        if at < 0i64 {
+            break
+        }
+        let idx: u64 = at.to_u64()
+        let gt: i64 = web.find_from(html.clone(), ">".clone(), idx)
+        // The href normally sits AFTER class="result__a" inside the same
+        // anchor tag (real DDG markup); look there first (bounded by the
+        // tag's '>'), then fall back to back-scanning a window before the
+        // class for href-first variants.
+        let href_at: i64 = -1i64
+        if gt >= 0i64 {
+            let fwd: i64 = web.find_from(html.clone(), "href=\"".clone(), idx)
+            if fwd >= 0i64 && fwd.to_u64() < gt.to_u64() {
+                href_at = fwd
+            }
+        }
+        let win_start: u64 = if idx > 400u64 { idx - 400u64 } else { 0u64 }
+        if href_at < 0i64 {
+            let window: str = html[win_start..idx].clone()
+            let scan: u64 = 0u64
+            while true {
+                let next: i64 = web.find_from(window.clone(), "href=\"".clone(), scan)
+                if next < 0i64 {
+                    break
+                }
+                href_at = (win_start + next.to_u64()).to_i64()
+                scan = next.to_u64() + 6u64
+            }
+        }
+        if href_at < 0i64 {
+            pos = idx + 9u64
+        } else {
+            let hstart: u64 = href_at.to_u64() + 6u64
+            let hend: i64 = web.find_from(html.clone(), "\"".clone(), hstart)
+            let close: i64 = if gt < 0i64 { -1i64 } else { web.find_from(html.clone(), "</a>".clone(), gt.to_u64()) }
+            if hend < 0i64 || gt < 0i64 || close < 0i64 {
+                pos = idx + 9u64
+            } else {
+                let raw_href: str = web.decode_entities(html[hstart..hend.to_u64()].clone())
+                let url: str = web.decode_uddg(raw_href.clone())
+                let title: str = web.clean_fragment(html[(gt.to_u64() + 1u64)..close.to_u64()].clone())
+                let anchor_end: u64 = close.to_u64() + 4u64
+                let next_anchor: i64 = web.find_from(html.clone(), "result__a".clone(), anchor_end)
+                let seg_end: u64 = if next_anchor < 0i64 { html.len() } else { next_anchor.to_u64() }
+                let snippet: str = ""
+                let sidx: i64 = web.find_from(html.clone(), "result__snippet".clone(), anchor_end)
+                if sidx >= 0i64 && sidx.to_u64() < seg_end {
+                    let sgt: i64 = web.find_from(html.clone(), ">".clone(), sidx.to_u64())
+                    if sgt >= 0i64 {
+                        let sclose: i64 = web.find_from(html.clone(), "</a>".clone(), sgt.to_u64())
+                        if sclose >= 0i64 && sclose.to_u64() <= seg_end {
+                            snippet = web.clean_fragment(html[(sgt.to_u64() + 1u64)..sclose.to_u64()].clone())
+                        }
+                    }
+                }
+                if url.len() > 0u64 {
+                    results.push(web.SearchResult { title, url, snippet })
+                }
+                pos = anchor_end
+            }
+        }
+    }
+    results
+}
+
+/// `web_fetch` core: SSRF-guard the URL, curl it, render title + text.
+/// Every failure is a named error Outcome (is_error), never a crash.
+pub fn web.fetch(url: str, max_chars: u64) -> tools.Outcome needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let target: str = url.trim().clone()
+    if target.len() == 0u64 {
+        return web.err_outcome("Error: web_fetch: `url` is required")
+    }
+    if !web.url_allowed(target.clone(), web.allow_private()) {
+        return web.err_outcome("Error: web_fetch blocked URL '${target}': only http/https public hosts are allowed (SSRF guard; set ${web.ALLOW_PRIVATE_ENV}=1 only for loopback test servers)")
+    }
+    let cap: u64 = web.clamp_max_chars(max_chars)
+    match web.curl_get(target.clone()) {
+        .Err(reason) => web.err_outcome("Error: web_fetch failed for ${target}: ${reason}"),
+        .Ok((status, final_url, body)) => {
+            if status != 200u64 {
+                return web.err_outcome("Error: web_fetch HTTP ${status} for ${target}")
+            }
+            let shown_url: str = if final_url.len() > 0u64 { final_url.clone() } else { target.clone() }
+            let title: str = web.extract_title(body.clone())
+            let text: str = web.truncate_chars(web.html_to_text(body.clone()), cap)
+            let out: str = "URL: ${shown_url}\nTitle: ${title}\n\n${text}"
+            tools.Outcome { text: out, is_error: false }
+        },
+    }
+}
+
+/// `web_search` core over the DuckDuckGo html endpoint. The endpoint host
+/// is fixed by us, and the same SSRF guard runs over the built URL (it
+/// passes trivially for the public DDG host unless the operator overrode
+/// DNS). Offline/curl failures and zero-result parses are named error
+/// Outcomes, never crashes.
+pub fn web.search(query: str, max_results: u64) -> tools.Outcome needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let q: str = query.trim().clone()
+    if q.len() == 0u64 {
+        return web.err_outcome("Error: web_search: `query` is required")
+    }
+    let url: str = "https://html.duckduckgo.com/html/?q=${web.url_encode(q.clone())}"
+    if !web.url_allowed(url.clone(), web.allow_private()) {
+        return web.err_outcome("Error: web_search blocked search endpoint URL (SSRF guard)")
+    }
+    let cap: u64 = web.clamp_max_results(max_results)
+    match web.curl_get(url.clone()) {
+        .Err(reason) => web.err_outcome("Error: web_search failed for query '${q}': ${reason}"),
+        .Ok((status, _final_url, body)) => {
+            if status != 200u64 {
+                return web.err_outcome("Error: web_search HTTP ${status} for query '${q}'")
+            }
+            let results: Vec<web.SearchResult> = web.parse_ddg_results(body.clone(), cap)
+            if results.len() == 0u64 {
+                return web.err_outcome("Error: web_search found no results for '${q}' (raw response ${body.len()} chars; DuckDuckGo HTML shape may have changed or the query returned no hits)")
+            }
+            let out: str = ""
+            let idx: u64 = 0u64
+            for r in results.clone() {
+                idx = idx + 1u64
+                out.push("${idx}. ${r.title}\n")
+                out.push("   ${r.url}\n")
+                if r.snippet.len() > 0u64 {
+                    out.push("   ${r.snippet}\n")
+                }
+            }
+            out.push("(${results.len()} results)")
+            tools.Outcome { text: out, is_error: false }
+        },
+    }
+}
+
+priv fn web.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn web.opt_u64_field(root: std.json.Value, key: str, fallback: u64) -> Result<u64, str> {
+    match web.jget(root.clone(), key.clone()) {
+        .Some(.Number { value }) => try {
+            Result.Ok(std.num.parse_u64(value.text.clone())?)
+        } catch {
+            std.Malformed { .. } => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+            std.Overflow { .. } => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+        },
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+        .None => Result.Ok(fallback),
+    }
+}
+
+priv fn web.root_object(arguments: str, tool: str) -> Result<std.json.Value, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => Result.Ok(root),
+        _ => Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+}
+
+/// Parses raw `web_fetch` arguments JSON `{"url": "...", "max_chars"?: n}`
+/// following the todo.run_arguments pattern: type/shape errors name the
+/// field; max_chars 0/absent takes the 20000 default and anything over
+/// 100000 clamps to the cap (negative/fractional values are type errors).
+pub fn web.parse_fetch_arguments(arguments: str) -> Result<web.FetchArgs, str> {
+    let root: std.json.Value = match web.root_object(arguments.clone(), "web_fetch") {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let url: str = match web.jget(root.clone(), "url") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'url' must be a string"),
+        .None => return Result.Err("Error: tool arguments: missing required field 'url'"),
+    }
+    if url.trim().len() == 0u64 {
+        return Result.Err("Error: tool arguments: field 'url' must be a non-empty string")
+    }
+    let max_chars: u64 = match web.opt_u64_field(root.clone(), "max_chars", 0u64) {
+        .Ok(n) => web.clamp_max_chars(n),
+        .Err(message) => return Result.Err(message),
+    }
+    Result.Ok(web.FetchArgs { url, max_chars })
+}
+
+/// Parses raw `web_search` arguments JSON `{"query": "...", "max_results"?: n}`:
+/// type/shape errors name the field; max_results 0/absent takes the 5
+/// default and anything over 10 clamps to the cap.
+pub fn web.parse_search_arguments(arguments: str) -> Result<web.SearchArgs, str> {
+    let root: std.json.Value = match web.root_object(arguments.clone(), "web_search") {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let query: str = match web.jget(root.clone(), "query") {
+        .Some(.Str { value }) => value,
+        .Some(_) => return Result.Err("Error: tool arguments: field 'query' must be a string"),
+        .None => return Result.Err("Error: tool arguments: missing required field 'query'"),
+    }
+    if query.trim().len() == 0u64 {
+        return Result.Err("Error: tool arguments: field 'query' must be a non-empty string")
+    }
+    let max_results: u64 = match web.opt_u64_field(root.clone(), "max_results", 0u64) {
+        .Ok(n) => web.clamp_max_results(n),
+        .Err(message) => return Result.Err(message),
+    }
+    Result.Ok(web.SearchArgs { query, max_results })
+}
+
+/// One-call dispatch entry for `web_fetch`: parse raw arguments JSON,
+/// then fetch. Argument and SSRF/curl failures are error Outcomes.
+pub fn web.run_fetch_arguments(arguments: str) -> tools.Outcome needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match web.parse_fetch_arguments(arguments.clone()) {
+        .Err(message) => web.err_outcome(message),
+        .Ok(args) => web.fetch(args.url.clone(), args.max_chars),
+    }
+}
+
+/// One-call dispatch entry for `web_search`: parse raw arguments JSON,
+/// then search. Argument and network/parse failures are error Outcomes.
+pub fn web.run_search_arguments(arguments: str) -> tools.Outcome needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match web.parse_search_arguments(arguments.clone()) {
+        .Err(message) => web.err_outcome(message),
+        .Ok(args) => web.search(args.query.clone(), args.max_results),
+    }
+}
+
+/// Model-visible spec for the `web_fetch` tool. Registered (appended) by
+/// tools.specs() at wiring time; dispatch lands with it in agent.blood.
+pub fn web.fetch_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "web_fetch",
+        description: "Fetch a public http/https URL and return its readable text (script/style stripped, entities decoded) with the final URL after redirects and the page <title>. Private/loopback/link-local hosts are blocked (SSRF guard). Output is capped by max_chars (default 20000, max 100000).",
+        parameters: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"}},\"required\":[\"url\"],\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for the `web_search` tool. Registered (appended) by
+/// tools.specs() at wiring time; dispatch lands with it in agent.blood.
+pub fn web.search_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "web_search",
+        description: "Search the web via DuckDuckGo (html endpoint) and return up to max_results results (default 5, max 10) as numbered title / URL / snippet lines. Use web_fetch to read a result page in full.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
+    }
+}
+
+test "SSRF guard rejects private loopback link-local metadata and bad schemes without network" {
+    // Literal private / loopback / link-local IPv4.
+    assert !web.url_allowed("http://127.0.0.1/admin", false)
+    assert !web.url_allowed("http://127.5.0.9:8080/", false)
+    assert !web.url_allowed("https://10.0.0.5/", false)
+    assert !web.url_allowed("https://172.16.0.1/", false)
+    assert !web.url_allowed("https://172.31.255.255/", false)
+    assert !web.url_allowed("https://192.168.1.1/", false)
+    assert !web.url_allowed("https://169.254.169.254/latest/meta-data/", false)
+    assert !web.url_allowed("https://0.0.0.0/", false)
+    // IPv6 loopback / unique-local / link-local.
+    assert !web.url_allowed("http://[::1]:8080/x", false)
+    assert !web.url_allowed("http://[fd00::1]/", false)
+    assert !web.url_allowed("http://[fc00::1]/", false)
+    assert !web.url_allowed("http://[fe80::1]/", false)
+    assert !web.url_allowed("http://[0:0:0:0:0:0:0:1]/", false)
+    assert !web.url_allowed("http://[::ffff:127.0.0.1]/", false)
+    // Hostnames: localhost family and mDNS.
+    assert !web.url_allowed("http://localhost:3000/x", false)
+    assert !web.url_allowed("http://api.localhost/x", false)
+    assert !web.url_allowed("http://printer.local/x", false)
+    assert !web.url_allowed("http://LOCALHOST./x", false)
+    // Ambiguous numeric encodings of loopback.
+    assert !web.url_allowed("http://2130706433/x", false)
+    assert !web.url_allowed("http://127.1/x", false)
+    assert !web.url_allowed("http://0x7f000001/x", false)
+    assert !web.url_allowed("http://0177.0.0.1/x", false)
+    // Scheme allowlist and authority tricks.
+    assert !web.url_allowed("file:///etc/passwd", false)
+    assert !web.url_allowed("ftp://example.com/x", false)
+    assert !web.url_allowed("gopher://example.com/x", false)
+    assert !web.url_allowed("http://127.0.0.1@evil.example/", false)
+    assert !web.url_allowed("http://user:pass@8.8.8.8/", false)
+    assert !web.url_allowed("https://exam%70le.com/", false)
+    assert !web.url_allowed("https://", false)
+    assert !web.url_allowed("//example.com/x", false)
+    assert !web.url_allowed("example.com/x", false)
+    // Public hosts pass, including just-outside-range IPs and ports.
+    assert web.url_allowed("https://example.com/page?q=1", false)
+    assert web.url_allowed("http://sub.example.co.uk:8443/a", false)
+    assert web.url_allowed("https://8.8.8.8/dns", false)
+    assert web.url_allowed("https://172.32.0.1/", false)
+    assert web.url_allowed("https://11.0.0.5/", false)
+    assert web.url_allowed("https://[2606:4700:4700::1111]/", false)
+    // The env override lifts private-host rejection only; scheme still binds.
+    assert web.url_allowed("http://127.0.0.1:9/x", true)
+    assert !web.url_allowed("file:///etc/passwd", true)
+    assert web.allow_private_from(Option.Some { value: "1".clone() })
+    assert web.allow_private_from(Option.Some { value: " 1 ".clone() })
+    assert !web.allow_private_from(Option.Some { value: "true".clone() })
+    assert !web.allow_private_from(Option.Some { value: "0".clone() })
+    assert !web.allow_private_from(Option.None)
+}
+
+test "html to text strips script style tags decodes entities and extracts title" {
+    let html: str = "<html><head><title>  My &amp; Title\n</title><style>body { color: red; }</style><script>var needle = \"nope\";</script></head><body><h1>Hello&nbsp;World</h1><p>Fish &lt;chips&gt; &quot;quoted&quot; it&#39;s caf&#233; &unknown; done</p><!-- hidden comment --><p>second   para</p></body></html>".clone()
+    assert web.extract_title(html.clone()) == "My & Title"
+    let text: str = web.html_to_text(html.clone())
+    assert text == "Hello World Fish <chips> \"quoted\" it's café &unknown; done second para"
+    assert !text.contains("nope")
+    assert !text.contains("color")
+    assert !text.contains("hidden")
+    assert !text.contains("My & Title")
+    // Numeric entity edge: surrogate and out-of-range pass through literally.
+    assert web.decode_entities("&#55296; &#1114112; &#65;".clone()) == "&#55296; &#1114112; A"
+    // No title element -> empty title, body still extracted.
+    assert web.extract_title("<p>only body</p>".clone()) == ""
+    assert web.html_to_text("<p>only body</p>".clone()) == "only body"
+    // Unterminated script drops the rest instead of leaking it as text.
+    assert web.html_to_text("<p>keep</p><script>leak".clone()) == "keep"
+}
+
+test "fetch truncation caps chars with marker at a utf8 boundary" {
+    let long: str = "ééééé".clone()
+    let cut: str = web.truncate_chars(long.clone(), 5u64)
+    assert cut.contains("[truncated: showing 4 of 10 chars]")
+    assert web.truncate_chars("short".clone(), 20000u64) == "short"
+    assert web.clamp_max_chars(0u64) == 20000u64
+    assert web.clamp_max_chars(500u64) == 500u64
+    assert web.clamp_max_chars(999999u64) == 100000u64
+    assert web.clamp_max_results(0u64) == 5u64
+    assert web.clamp_max_results(99u64) == 10u64
+}
+
+test "DDG fixture parse decodes uddg redirects titles and snippets" {
+    let html: str = "<div class=\"result results_links\"><a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1%26y%3D2&amp;rut=abc\">Example &amp; Title</a><a class=\"result__snippet\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa\">A <b>bold</b> snippet &lt;here&gt;</a></div><div class=\"result\"><a rel=\"nofollow\" class=\"result__a\" href=\"https://second.example/path\">Second</a><a class=\"result__snippet\">Second snippet</a></div>".clone()
+    let results: Vec<web.SearchResult> = web.parse_ddg_results(html.clone(), 5u64)
+    assert results.len() == 2u64
+    let first: web.SearchResult = results.get_cloned(0u64) ?? web.SearchResult {}
+    assert first.title == "Example & Title"
+    assert first.url == "https://example.com/a?x=1&y=2"
+    assert first.snippet == "A bold snippet <here>"
+    let second: web.SearchResult = results.get_cloned(1u64) ?? web.SearchResult {}
+    assert second.title == "Second"
+    assert second.url == "https://second.example/path"
+    assert second.snippet == "Second snippet"
+    // Cap is honored and empty input parses to zero results (the caller
+    // turns zero into a named error carrying the raw length).
+    assert web.parse_ddg_results(html.clone(), 1u64).len() == 1u64
+    assert web.parse_ddg_results("".clone(), 5u64).len() == 0u64
+    assert web.parse_ddg_results("<p>no results here</p>".clone(), 5u64).len() == 0u64
+}
+
+test "status marker parse splits status final url and body" {
+    let raw: str = "<html>café</html>\n__DSH_BLOOD_HTTP__:200 https://example.com/final\n".clone()
+    let (status, final_url, body): (u64, str, str) = web.parse_status_marker(raw.clone())
+    assert status == 200u64
+    assert final_url == "https://example.com/final"
+    assert body == "<html>café</html>"
+    let (none_status, _u, whole): (u64, str, str) = web.parse_status_marker("plain body".clone())
+    assert none_status == 0u64
+    assert whole == "plain body"
+    // URL encoding/decoding round-trip on the query seam.
+    assert web.url_encode("a b+c/d?e".clone()) == "a%20b%2Bc%2Fd%3Fe"
+    assert web.percent_decode("a%20b+c%2Fd".clone()) == "a b c/d"
+}
+
+/// Argument validation only: every case here fails before any curl spawn
+/// (bad JSON shape, or SSRF-blocked literal URLs), so no network is used.
+/// The loopback-mock success path needs Env.Fixed allow-private plus a
+/// local HTTP server fixture; existing tool tests inject env the same way
+/// (subprocess.blood Env.Fixed pattern above), but standing up a server
+/// inside the unit suite proved awkward, so guard coverage lives in the
+/// url_allowed table test and parse coverage in the fixture tests.
+test "web argument parsing names fields and blocks private urls before network" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // Happy-path parses (pure, no fetch issued).
+            match web.parse_fetch_arguments("{\"url\":\"https://example.com/x\"}".clone()) {
+                .Ok(args) => {
+                    assert args.url == "https://example.com/x"
+                    assert args.max_chars == 20000u64
+                },
+                .Err(_) => assert false,
+            }
+            match web.parse_fetch_arguments("{\"url\":\"https://example.com/x\",\"max_chars\":999999}".clone()) {
+                .Ok(args) => assert args.max_chars == 100000u64,
+                .Err(_) => assert false,
+            }
+            match web.parse_search_arguments("{\"query\":\"blood lang\",\"max_results\":3}".clone()) {
+                .Ok(args) => {
+                    assert args.query == "blood lang"
+                    assert args.max_results == 3u64
+                },
+                .Err(_) => assert false,
+            }
+            // Field-naming type/shape errors.
+            match web.parse_fetch_arguments("{}".clone()) {
+                .Err(message) => assert message.contains("missing required field 'url'"),
+                .Ok(_) => assert false,
+            }
+            match web.parse_fetch_arguments("{\"url\":42}".clone()) {
+                .Err(message) => assert message.contains("field 'url' must be a string"),
+                .Ok(_) => assert false,
+            }
+            match web.parse_fetch_arguments("{\"url\":\"  \"}".clone()) {
+                .Err(message) => assert message.contains("must be a non-empty string"),
+                .Ok(_) => assert false,
+            }
+            match web.parse_fetch_arguments("{\"url\":\"https://example.com\",\"max_chars\":\"big\"}".clone()) {
+                .Err(message) => assert message.contains("field 'max_chars' must be a non-negative integer"),
+                .Ok(_) => assert false,
+            }
+            match web.parse_fetch_arguments("{\"url\":\"https://example.com\",\"max_chars\":-5}".clone()) {
+                .Err(message) => assert message.contains("field 'max_chars' must be a non-negative integer"),
+                .Ok(_) => assert false,
+            }
+            match web.parse_search_arguments("{\"max_results\":2}".clone()) {
+                .Err(message) => assert message.contains("missing required field 'query'"),
+                .Ok(_) => assert false,
+            }
+            match web.parse_search_arguments("not json".clone()) {
+                .Err(message) => assert message.contains("must be a JSON object"),
+                .Ok(_) => assert false,
+            }
+            // Dispatch entry: SSRF-blocked literals fail as error Outcomes
+            // BEFORE any spawn (this is the no-network integration check).
+            let blocked: tools.Outcome = web.run_fetch_arguments("{\"url\":\"http://169.254.169.254/latest/meta-data/\"}".clone())
+            assert blocked.is_error
+            assert blocked.text.contains("SSRF guard")
+            let bad_scheme: tools.Outcome = web.run_fetch_arguments("{\"url\":\"file:///etc/passwd\"}".clone())
+            assert bad_scheme.is_error
+            assert bad_scheme.text.contains("SSRF guard")
+            let missing: tools.Outcome = web.run_search_arguments("{}".clone())
+            assert missing.is_error
+            assert missing.text.contains("missing required field 'query'")
+            let meta: tools.Outcome = web.fetch("http://127.0.0.1:9/secret", 20000u64)
+            assert meta.is_error
+            assert meta.text.contains("SSRF guard")
+        }
+    }
+}
+
+test "web specs carry names params and required fields" {
+    let fetch_spec: wire.ToolSpec = web.fetch_spec()
+    assert fetch_spec.name == "web_fetch"
+    assert fetch_spec.parameters.contains("\"url\"")
+    assert fetch_spec.parameters.contains("\"required\":[\"url\"]")
+    let search_spec: wire.ToolSpec = web.search_spec()
+    assert search_spec.name == "web_search"
+    assert search_spec.parameters.contains("\"query\"")
+    assert search_spec.parameters.contains("\"required\":[\"query\"]")
+    // curl argv: -q first, UA and bounds present, no secret material.
+    let argv: Vec<str> = web.curl_argv("https://example.com/x")
+    assert argv.len() == 15u64
+    assert argv[0u64] == "curl"
+    assert argv[1u64] == "-q"
+    assert argv[2u64] == "-sS"
+    assert argv[3u64] == "-L"
+    assert argv[7u64] == "20"
+    assert argv[9u64] == "2097152"
+    assert argv[11u64] == web.USER_AGENT.clone()
+    assert argv[14u64] == "https://example.com/x"
+}

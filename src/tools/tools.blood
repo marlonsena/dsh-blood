@@ -846,12 +846,17 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     })
     // Phase 1 (GAP-MOTOR 2.2): todo + plan-mode specs, appended at the end
     // (specs live here; the spec bodies live in todo.blood / plan.blood).
-    // Dispatch wiring is in agent.blood and lands separately; until then
-    // these names have specs but no dispatch arm.
     specs.push(todo.spec())
     specs.push(plan.enter_spec())
     specs.push(plan.propose_spec())
     specs.push(plan.exit_spec())
+    // Phase 2: web fetch/search, skill loader and the persistent bash
+    // session, appended in this order (bodies in web.blood /
+    // skills.blood / bash_persistent.blood; dispatch in agent.blood).
+    specs.push(web.fetch_spec())
+    specs.push(web.search_spec())
+    specs.push(skills.spec())
+    specs.push(bash_persistent.spec())
     specs
 }
 

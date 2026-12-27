@@ -1,0 +1,353 @@
+/// Compaction core (GAP-MOTOR 2.1, phase 2): pure threshold decision,
+/// bounded summary prompt built from folded entries, in-memory summary
+/// application, and the official-v4 `compaction/summary` payload
+/// builder. No IO here; the loop owns the provider call and appends.
+///
+/// Event strategy (probed 2026-12-26 against the installed official
+/// v4 reader, /tmp/probe-compaction.mjs over the compat fixture):
+/// `session.Writer.append` has NO `ignorable` envelope support (its
+/// signature is type/time/data/surface_append/source_seqs), so the
+/// ignorable route is unavailable. A lone `compaction/summary` is
+/// REJECTED by the v4 reader ("has no matching compaction/start")
+/// with or without `ignorable: true`, and a `system/message` with a
+/// plugin-`compact` source is also rejected outside an open
+/// compaction. What IS accepted: the full trio
+/// `compaction/start` -> `compaction/summary` -> `compaction/end`
+/// emitted between `step/end` and the next `step/start`, where the
+/// summary's `shadowedSeqs` name an EXACT current surface span
+/// (surface seqs only: user/assistant/tool-result, never tool/call,
+/// never the protected system head) and stay within the open turn.
+/// The loop tracks this turn's surface seqs and emits exactly that.
+namespace context
+
+pub const context.DEFAULT_COMPACT_THRESHOLD: u64 = 150000u64;
+pub const context.TOKEN_BUDGET_FALLBACK: u64 = 200000u64;
+pub const context.COMPACT_PROMPT_MAX: u64 = 24576u64;
+pub const context.COMPACT_ITEM_MAX: u64 = 2000u64;
+pub const context.COMPACT_DIGEST_MAX: u64 = 600u64;
+pub const context.SUMMARY_MAX_TOKENS: u64 = 2048u64;
+pub const context.SUMMARY_SYSTEM: str = "[Context compacted: the conversation so far was summarized to fit the context window. Treat the summary below as the faithful record of earlier work; the original messages are no longer available.]\n\nSummary of earlier conversation:\n";
+pub const context.SUMMARY_INSTRUCTION: str = "Summarize the conversation below so work can continue from the summary alone. Preserve: the user's goal and constraints, decisions made, files read or changed (paths and key facts), tool results that matter (values, errors, exit codes), and pending work. Be concise plain text, no preamble, no invented facts.";
+
+priv fn context.compact_byte_prefix(text: str, n: u64) -> str {
+    let take: u64 = if text.len() < n { text.len() } else { n }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..take {
+        bytes.push_byte(text.byte(i))
+    }
+    // Lossy on purpose (same rationale as context.byte_prefix): a byte
+    // cut can split a multi-byte char at the boundary; summary input
+    // is advisory, never a panic risk.
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn context.compact_truncated(text: str, cap: u64) -> str {
+    let marker: str = "\n[...truncated...]"
+    if text.len() <= cap {
+        return text.clone()
+    }
+    let keep: u64 = if cap > marker.len() { cap - marker.len() } else { 0u64 }
+    let out: str = context.compact_byte_prefix(text.clone(), keep)
+    out.push(marker.clone())
+    out
+}
+
+/// Should compaction run for this estimate? Strictly greater than the
+/// threshold (an estimate exactly at the threshold still fits). Pure.
+pub fn context.should_compact(estimate_tokens: u64, threshold: u64) -> bool {
+    estimate_tokens > threshold
+}
+
+/// Loop decision: compact at most once per turn, and only over the
+/// threshold. Pure (unit-tested; the loop has no mock transport seam).
+pub fn context.should_compact_now(estimate_tokens: u64, threshold: u64, already_compacted: bool) -> bool {
+    !already_compacted && context.should_compact(estimate_tokens, threshold)
+}
+
+/// Maps live wire messages to folded-shape entries so the loop (which
+/// holds only wire messages mid-turn) can reuse build_summary_prompt.
+/// Assistant tool calls fold to first-call name/id plus joined
+/// arguments, mirroring the projection fold. Pure.
+pub fn context.entries_from_messages(messages: Vec<wire.WireMessage>) -> Vec<session.Entry> {
+    let out: Vec<session.Entry> = Vec.new()
+    for m in messages.clone() {
+        let e: session.Entry = session.Entry { raw_type: m.role.clone() }
+        e.text = m.content.clone()
+        match m.role.clone() {
+            "system" => e.kind = "system",
+            "user" => e.kind = "user",
+            "assistant" => {
+                e.kind = "assistant"
+                match m.reasoning.clone() {
+                    .Some(r) => e.reasoning = r.clone(),
+                    .None => (),
+                }
+                for c in m.tool_calls.clone() {
+                    if e.tool_call_count == 0u64 {
+                        e.tool_call_id = c.id.clone()
+                        e.tool_name = c.name.clone()
+                    }
+                    if e.tool_call_count > 0u64 {
+                        e.arguments.push("\n")
+                    }
+                    e.arguments.push(c.arguments.clone())
+                    e.tool_call_count = e.tool_call_count + 1u64
+                }
+            },
+            "tool" => {
+                e.kind = "tool_result"
+                e.tool_call_id = m.tool_call_id.clone()
+            },
+            _ => e.kind = "other",
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Bounded summary prompt: instruction header plus one line per
+/// admissible entry. User/assistant texts are capped per item
+/// (COMPACT_ITEM_MAX); tool calls/results become digests (name/id +
+/// COMPACT_DIGEST_MAX of arguments/text) so one huge tool result
+/// cannot crowd out the user's own words. System entries are skipped
+/// (instructions stay protected head, never summarized). The total
+/// never exceeds COMPACT_PROMPT_MAX chars (~24KB); once the cap is
+/// hit a truncation line closes the prompt. Pure.
+pub fn context.build_summary_prompt(entries: Vec<session.Entry>) -> str {
+    let out: str = context.SUMMARY_INSTRUCTION.clone()
+    out.push("\n\n---\n")
+    let capped: bool = false
+    for e in entries.clone() {
+        if capped {
+            break
+        }
+        let line: str = ""
+        match e.kind.clone() {
+            "user" => {
+                line.push("\n[user] ")
+                line.push(context.compact_truncated(e.text.clone(), context.COMPACT_ITEM_MAX))
+            },
+            "assistant" => {
+                line.push("\n[assistant] ")
+                line.push(context.compact_truncated(e.text.clone(), context.COMPACT_ITEM_MAX))
+                if e.tool_name.len() > 0u64 {
+                    line.push(" (called ")
+                    line.push(e.tool_name.clone())
+                    line.push(" ")
+                    line.push(context.compact_truncated(e.arguments.clone(), context.COMPACT_DIGEST_MAX))
+                    line.push(")")
+                }
+            },
+            "tool_call" => {
+                line.push("\n[tool_call ")
+                line.push(e.tool_name.clone())
+                line.push("] ")
+                line.push(context.compact_truncated(e.arguments.clone(), context.COMPACT_DIGEST_MAX))
+            },
+            "tool_result" => {
+                line.push("\n[tool_result ")
+                line.push(e.tool_call_id.clone())
+                if e.is_error {
+                    line.push(" ERROR")
+                }
+                line.push("] ")
+                line.push(context.compact_truncated(e.text.clone(), context.COMPACT_DIGEST_MAX))
+            },
+            _ => (),
+        }
+        if line.len() == 0u64 {
+            continue
+        }
+        if out.len() + line.len() > context.COMPACT_PROMPT_MAX {
+            let room: u64 = context.COMPACT_PROMPT_MAX - out.len()
+            if room > 80u64 {
+                out.push(context.compact_byte_prefix(line.clone(), room - 40u64))
+                out.push("\n[...summary prompt truncated...]")
+            }
+            capped = true
+            break
+        }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// In-memory compaction result: the leading system message (when
+/// present, mirroring the log's protected system head) is kept, the
+/// folded pre-summary history is replaced by ONE system message
+/// carrying SUMMARY_SYSTEM + summary, and everything else is dropped.
+/// An empty/blank summary returns the messages unchanged (never wipe
+/// context for nothing). Pure.
+pub fn context.apply_summary(messages: Vec<wire.WireMessage>, summary: str) -> Vec<wire.WireMessage> {
+    if summary.trim().len() == 0u64 {
+        return messages.clone()
+    }
+    let out: Vec<wire.WireMessage> = Vec.new()
+    if messages.len() > 0u64 {
+        let first: wire.WireMessage = messages.get_cloned(0u64) ?? wire.WireMessage {}
+        if first.role.clone() == "system" {
+            out.push(first.clone())
+        }
+    }
+    let content: str = context.SUMMARY_SYSTEM.clone()
+    content.push(summary.clone())
+    out.push(wire.WireMessage { role: "system", content: content.clone() })
+    out
+}
+
+/// Deterministic compaction id, unique within a session by turn, step
+/// index and first shadowed seq. Pure.
+pub fn context.compaction_id(turn_no: u64, step_index: u64, first_shadowed_seq: u64) -> str {
+    "cmp-t${turn_no}-s${step_index}-seq${first_shadowed_seq}"
+}
+
+/// `compaction/summary` data payload in the exact key set the official
+/// v4 reader validates: {compactionId, summary:[text blocks],
+/// shadowedRange{start,end}, shadowedSeqs, shadowedTokenCount,
+/// provider, model}. The caller guarantees shadowed_seqs is a
+/// non-empty exact current surface span excluding the protected
+/// system head (the reader refuses anything else); an empty span
+/// would encode start=end=0 and be refused on read, so the loop must
+/// not emit it. Pure apart from JSON escaping failures.
+pub fn context.summary_data(
+    compaction_id_value: str,
+    summary_text: str,
+    shadowed_seqs: Vec<u64>,
+    shadowed_token_count: u64,
+    provider: str,
+    model: str,
+) -> str fails { std.Malformed } {
+    let start: u64 = if shadowed_seqs.len() > 0u64 { shadowed_seqs.get_cloned(0u64) ?? 0u64 } else { 0u64 }
+    let end: u64 = if shadowed_seqs.len() > 0u64 { shadowed_seqs.get_cloned(shadowed_seqs.len() - 1u64) ?? 0u64 } else { 0u64 }
+    let out: str = "{\"compactionId\":"
+    out.push(wire.json_string(compaction_id_value)?)
+    out.push(",\"summary\":[{\"type\":\"text\",\"text\":")
+    out.push(wire.json_string(summary_text)?)
+    out.push("}],\"shadowedRange\":{\"start\":")
+    out.push_u64(start)
+    out.push(",\"end\":")
+    out.push_u64(end)
+    out.push("},\"shadowedSeqs\":[")
+    for i in 0u64..shadowed_seqs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push_u64(shadowed_seqs.get_cloned(i) ?? 0u64)
+    }
+    out.push("],\"shadowedTokenCount\":")
+    out.push_u64(shadowed_token_count)
+    out.push(",\"provider\":")
+    out.push(wire.json_string(provider)?)
+    out.push(",\"model\":")
+    out.push(wire.json_string(model)?)
+    out.push("}")
+    out
+}
+
+test "should_compact threshold edges and once-per-turn decision" {
+    assert context.DEFAULT_COMPACT_THRESHOLD == 150000u64
+    assert !context.should_compact(0u64, 150000u64)
+    assert !context.should_compact(150000u64, 150000u64)
+    assert context.should_compact(150001u64, 150000u64)
+    assert !context.should_compact(150001u64, 200000u64)
+    assert context.should_compact(200001u64, 200000u64)
+    assert context.should_compact_now(999999u64, 150000u64, false)
+    assert !context.should_compact_now(999999u64, 150000u64, true)
+    assert !context.should_compact_now(10u64, 150000u64, false)
+}
+
+test "build_summary_prompt caps total and per item, skips system, digests tools" {
+    let entries: Vec<session.Entry> = Vec.new()
+    entries.push(session.Entry { kind: "system", text: "SECRET SYSTEM PROMPT" })
+    entries.push(session.Entry { kind: "user", text: "please fix the parser" })
+    let big: str = ""
+    for _i in 0u64..40000u64 {
+        big.push("x")
+    }
+    entries.push(session.Entry { kind: "assistant", text: big.clone() })
+    let args: str = "{\"file_path\":\"a.txt\"}"
+    args.push(big.clone())
+    entries.push(session.Entry { kind: "tool_call", tool_name: "read", arguments: args.clone(), text: args.clone() })
+    entries.push(session.Entry { kind: "tool_result", tool_call_id: "c1", is_error: true, text: "boom happened" })
+    let prompt: str = context.build_summary_prompt(entries.clone())
+    assert prompt.starts_with(context.SUMMARY_INSTRUCTION.clone())
+    assert prompt.len() <= context.COMPACT_PROMPT_MAX
+    assert !prompt.contains("SECRET SYSTEM PROMPT")
+    assert prompt.contains("[user] please fix the parser")
+    assert prompt.contains("[tool_call read]")
+    assert prompt.contains("[tool_result c1 ERROR] boom happened")
+    assert prompt.contains("[...truncated...]")
+    // The giant tails never reach the prompt whole.
+    let fifty_x: str = ""
+    for _i in 0u64..3000u64 {
+        fifty_x.push("x")
+    }
+    assert !prompt.contains(fifty_x.clone())
+}
+
+test "build_summary_prompt assistant tool digest and empty entries" {
+    assert context.build_summary_prompt(Vec.new()).len() <= context.COMPACT_PROMPT_MAX
+    let entries: Vec<session.Entry> = Vec.new()
+    entries.push(session.Entry { kind: "assistant", text: "looking", tool_name: "bash", arguments: "{\"command\":\"ls\"}" })
+    let prompt: str = context.build_summary_prompt(entries.clone())
+    assert prompt.contains("[assistant] looking (called bash {\"command\":\"ls\"})")
+}
+
+test "apply_summary keeps system head, replaces history with one summary system" {
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "SYS".clone() })
+    msgs.push(wire.WireMessage { role: "user", content: "hello".clone() })
+    msgs.push(wire.WireMessage { role: "tool", content: "big result".clone(), tool_call_id: "c1".clone() })
+    let out: Vec<wire.WireMessage> = context.apply_summary(msgs.clone(), "user asked hello; tool returned big result")
+    assert out.len() == 2u64
+    assert out[0].role == "system"
+    assert out[0].content == "SYS"
+    assert out[1].role == "system"
+    assert out[1].content.starts_with(context.SUMMARY_SYSTEM.clone())
+    assert out[1].content.contains("user asked hello; tool returned big result")
+    // No leading system: just the summary message.
+    let bare: Vec<wire.WireMessage> = Vec.new()
+    bare.push(wire.WireMessage { role: "user", content: "hi".clone() })
+    let out2: Vec<wire.WireMessage> = context.apply_summary(bare.clone(), "sum")
+    assert out2.len() == 1u64
+    assert out2[0].role == "system"
+    // Empty summary is a no-op (fallback path keeps context intact).
+    let same: Vec<wire.WireMessage> = context.apply_summary(msgs.clone(), "  ")
+    assert same.len() == 3u64
+    assert same[2].content == "big result"
+    assert context.apply_summary(Vec.new(), "sum").len() == 1u64
+}
+
+test "entries_from_messages maps roles and folds assistant tool calls" {
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "S".clone() })
+    let asst: wire.WireMessage = wire.WireMessage { role: "assistant", content: "hi".clone() }
+    asst.tool_calls.push(wire.ToolCall { id: "c9", name: "read", arguments: "{\"f\":1}" })
+    msgs.push(asst.clone())
+    msgs.push(wire.WireMessage { role: "tool", content: "body", tool_call_id: "c9".clone() })
+    let entries: Vec<session.Entry> = context.entries_from_messages(msgs.clone())
+    assert entries.len() == 3u64
+    assert entries[0].kind == "system"
+    assert entries[1].kind == "assistant"
+    assert entries[1].tool_name == "read"
+    assert entries[1].tool_call_id == "c9"
+    assert entries[1].arguments.contains("\"f\":1")
+    assert entries[2].kind == "tool_result"
+    assert entries[2].tool_call_id == "c9"
+}
+
+test "summary_data emits the v4-validated key set with escaping" {
+    let seqs: Vec<u64> = Vec.new()
+    seqs.push(3u64)
+    seqs.push(5u64)
+    seqs.push(7u64)
+    let data: str = context.summary_data("cmp-t1-s2-seq3", "said \"hi\"", seqs.clone(), 42u64, "deepseek", "deepseek-v4-flash")?
+    assert data.contains("\"compactionId\":\"cmp-t1-s2-seq3\"")
+    assert data.contains("\"shadowedRange\":{\"start\":3,\"end\":7}")
+    assert data.contains("\"shadowedSeqs\":[3,5,7]")
+    assert data.contains("\"shadowedTokenCount\":42")
+    assert data.contains("\"provider\":\"deepseek\"")
+    assert data.contains("\"model\":\"deepseek-v4-flash\"")
+    assert data.contains("said \\\"hi\\\"")
+    assert context.compaction_id(1u64, 2u64, 3u64) == "cmp-t1-s2-seq3"
+}
