@@ -53,6 +53,13 @@ jobs:
         run: blood check .
 
       - name: Test
+        # Default per-case timeout is 30s; the dead-provider workflow/
+        # ralph cases legitimately wait out provider retry backoff and
+        # exceed 30s on macos-latest (they carry @timeout(120000) in
+        # source, but raise the CI default too so no case is limited
+        # below its annotated budget).
+        env:
+          BLOOD_TEST_TIMEOUT_MS: "120000"
         run: blood test
 
       - name: Lint
