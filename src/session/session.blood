@@ -1,13 +1,16 @@
-/// Phase-1 session writer: plain append-only JSONL on a dedicated root.
-/// No zstd and no official-DSH compatibility claim in phase 1; the header
-/// key set and envelope field names follow SPEC-motor section 4 so a later
-/// phase can migrate deliberately.
+/// Session writer v4 (installed official DSH 0.3.0-rc.4 oracle): append-only
+/// JSONL, zstd-framed by default. Physical contract per docs/SESSION-COMPAT.md:
+/// header line in its own checksummed frame, one frame per append batch,
+/// fsync per batch. Mode `none` writes the same bytes plain on a dedicated
+/// root (suffix selects the reader mode; the two encodings never mix).
 namespace session
 
 pub struct session.Writer {
     pub path: str,
     pub fd: std.os.Fd,
     pub seq: u64,
+    pub compressed: bool,
+    pub enc: std.compress.zstd.Encoder,
 }
 
 priv fn hex_upper(cp: u32) -> str {
@@ -93,7 +96,7 @@ pub fn session.encode_segment(id: str) -> str {
 }
 
 pub fn session.header_line(id: str, created_ms: u64, cwd: str) -> str fails { std.Malformed } {
-    let out: str = "{\"type\":\"session\",\"version\":2,\"id\":"
+    let out: str = "{\"type\":\"session\",\"version\":4,\"id\":"
     out.push(wire.json_string(id)?)
     out.push(",\"createdAt\":")
     out.push_u64(created_ms)
@@ -139,7 +142,21 @@ pub fn session.event_line(
     out
 }
 
-/// Dedicated-root resolution: DSH_BLOOD_SESSION_ROOT wins, else
+/// Pure mode mapping: only the literal `none` selects plain mode; every
+/// other value (including empty and unknown) falls back to `zstd`.
+pub fn session.mode_from_str(value: str) -> str {
+    if value == "none" { "none" } else { "zstd" }
+}
+
+/// Compression mode from `DSH_BLOOD_SESSION_COMPRESSION` (`zstd` default).
+pub fn session.compression_mode() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("DSH_BLOOD_SESSION_COMPRESSION") {
+        .Some(s) => session.mode_from_str(s),
+        .None => "zstd",
+    }
+}
+
+/// Session root resolution: DSH_BLOOD_SESSION_ROOT wins, else
 /// $HOME/.dsh-blood/sessions, else a /tmp fallback.
 pub fn session.default_root() -> str needs { std.sys.Env } {
     match std.sys.Env.var("DSH_BLOOD_SESSION_ROOT") {
@@ -161,29 +178,86 @@ pub fn session.default_root() -> str needs { std.sys.Env } {
     "/tmp/dsh-blood-sessions"
 }
 
-pub fn session.session_path(root: str, cwd: str, id: str) -> str {
+/// Explicit-mode generation path: zstd artifacts carry `.jsonl.zstd`, plain
+/// artifacts `.jsonl`; the suffix is what the official reader keys on.
+pub fn session.session_path_mode(root: str, cwd: str, id: str, mode: str) -> str {
     let dir: str = std.path.join(std.path.join(root, session.project_key(cwd)), session.encode_segment(id))
-    std.path.join(dir, "session.v2.jsonl")
+    if session.mode_from_str(mode) == "none" {
+        std.path.join(dir, "session.v4.jsonl")
+    } else {
+        std.path.join(dir, "session.v4.jsonl.zstd")
+    }
 }
 
-/// Opens a NEW session file (fails if it already exists), writes the header
-/// line and syncs it. Appends are one JSON event per line, synced per batch.
-pub fn session.open(root: str, cwd: str, id: str, created_ms: u64) -> session.Writer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let path: str = session.session_path(root, cwd, id)
+/// Default-mode (zstd) path. Kept pure for existing callers (ACP replay);
+/// replay under `DSH_BLOOD_SESSION_COMPRESSION=none` needs the mode variant.
+pub fn session.session_path(root: str, cwd: str, id: str) -> str {
+    session.session_path_mode(root, cwd, id, "zstd")
+}
+
+/// Writes one batch and syncs: a complete checksummed zstd frame in zstd
+/// mode (push + finish_reuse; content_size stays None so mismatch is
+/// impossible), plain bytes otherwise. EncodeError maps to Malformed to
+/// keep the public fails set stable.
+priv fn write_batch(
+    fd: std.os.Fd,
+    compressed: bool,
+    mut enc: std.compress.zstd.Encoder,
+    line: str,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw: Vec<u8> = std.bytes.of_str(line)
+    if compressed {
+        let out: Vec<u8> = Vec.new()
+        enc.reset()
+        enc.push(raw.view_of(), mut out)
+        try {
+            enc.finish_reuse(mut out)?
+        } catch {
+            std.compress.zstd.EncodeError.ContentSizeMismatch => fail std.Malformed { at: 0u64 },
+        }
+        std.sys.Fs.write_all(fd, out.view_of())?
+    } else {
+        std.sys.Fs.write_all(fd, raw.view_of())?
+    }
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+/// Opens a NEW session file in an explicit mode (fails if it already
+/// exists, or if the opposite-encoding artifact exists in the same session
+/// directory: the suffix selects the reader mode and roots must not mix).
+/// The header occupies its own frame in zstd mode.
+pub fn session.open_with_mode(root: str, cwd: str, id: str, created_ms: u64, mode: str) -> session.Writer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let mode: str = session.mode_from_str(mode)
+    let path: str = session.session_path_mode(root, cwd.clone(), id.clone(), mode.clone())
     let dir: str = try {
         std.path.parent(path)?
     } catch {
         NotFound { .. } => fail std.sys.io(std.sys.IoKind.Invalid, path.clone()),
     }
     std.sys.Fs.make_dir_all(dir)?
+    let other_name: str = if mode == "none" { "session.v4.jsonl.zstd" } else { "session.v4.jsonl" }
+    let other: str = std.path.join(dir.clone(), other_name)
+    let other_exists: bool = match try std.sys.Fs.exists(other.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if other_exists {
+        fail std.sys.io(std.sys.IoKind.Invalid, other)
+    }
     let fd: std.os.Fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.CreateNew)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let header: str = session.header_line(id, created_ms, cwd)?
     let line: str = header
     line.push("\n")
-    std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
-    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    session.Writer { path, fd, seq: 0u64 }
+    let compressed: bool = mode != "none"
+    let enc: std.compress.zstd.Encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { checksum: true, content_size: .None })
+    session.write_batch(fd, compressed, mut enc, line)?
+    session.Writer { path, fd, seq: 0u64, compressed, enc }
+}
+
+/// Opens a NEW session in the env-selected mode (default zstd).
+pub fn session.open(root: str, cwd: str, id: str, created_ms: u64) -> session.Writer needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    session.open_with_mode(root, cwd, id, created_ms, session.compression_mode())?
 }
 
 pub fn session.Writer.append(
@@ -198,23 +272,58 @@ pub fn session.Writer.append(
     let fd: std.os.Fd = w.fd
     let line: str = session.event_line(event_type, seq, time_ms, data_json, surface_append, source_seqs)?
     line.push("\n")
-    std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
-    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+session.write_batch(fd, w.compressed, mut w.enc, line)?
     w.seq = seq + 1u64
 }
 
 pub fn session.Writer.close(move w: session.Writer) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    let session.Writer { path: _, fd, seq: _ } = move w
+    let session.Writer { path: _, fd, seq: _, compressed: _, enc: _ } = move w
     std.sys.Fs.close(move fd)?
 }
 
 pub fn session.Writer.close_quiet(move w: session.Writer) needs { std.sys.Fs } {
-    let session.Writer { path: _, fd, seq: _ } = move w
+    let session.Writer { path: _, fd, seq: _, compressed: _, enc: _ } = move w
     std.sys.Fs.close_quiet(move fd)
 }
 
+/// Decodes concatenated zstd frames (header frame first) into plain bytes.
+/// Decode errors map to Malformed to keep the public fails set stable.
+pub fn session.decode_frames(raw: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let dec: std.compress.zstd.Decoder = std.compress.zstd.Decoder.new()
+    let out: Vec<u8> = Vec.new()
+    try {
+        dec.push(raw.view_of(), mut out)?
+        dec.finish_reuse(mut out)?
+    } catch {
+        std.compress.zstd.Error.BadMagic => fail std.Malformed { at: 0u64 },
+        std.compress.zstd.Error.Corrupt => fail std.Malformed { at: 0u64 },
+        std.compress.zstd.Error.OutputTooLarge => fail std.Malformed { at: 0u64 },
+        std.compress.zstd.Error.UnsupportedDict => fail std.Malformed { at: 0u64 },
+        std.compress.zstd.Error.DictMismatch => fail std.Malformed { at: 0u64 },
+        std.compress.zstd.Error.WindowTooLarge => fail std.Malformed { at: 0u64 },
+        std.compress.zstd.Error.ChecksumMismatch => fail std.Malformed { at: 0u64 },
+        std.compress.zstd.Error.Truncated => fail std.Malformed { at: 0u64 },
+    }
+    out
+}
+
+/// Reads a session file as plain lines: decompresses when the path carries
+/// the `.zstd` suffix, reads text otherwise.
 pub fn session.read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    std.sys.Fs.read_text(path)?.lines()
+    if path.ends_with(".zstd") {
+        let raw: Vec<u8> = std.sys.Fs.read(path.clone())?
+        let plain: Vec<u8> = session.decode_frames(raw)?
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0u64..plain.len() {
+            bytes.push_byte(plain.get_cloned(i) ?? 0u8)
+        }
+        match try bytes.to_str() {
+            .Ok(s) => s.lines(),
+            .Err(_) => fail std.Malformed { at: 0u64 },
+        }
+    } else {
+        std.sys.Fs.read_text(path)?.lines()
+    }
 }
 
 test "project key and segment encoding follow the spec shapes" {
@@ -228,17 +337,28 @@ test "project key and segment encoding follow the spec shapes" {
 
 test "header line has the exact required key set" {
     let h: str = session.header_line("s1", 123u64, "/work")?
-    assert h == "{\"type\":\"session\",\"version\":2,\"id\":\"s1\",\"createdAt\":123,\"isSeeded\":false,\"delegationDepth\":0,\"cwd\":\"/work\"}"
+    assert h == "{\"type\":\"session\",\"version\":4,\"id\":\"s1\",\"createdAt\":123,\"isSeeded\":false,\"delegationDepth\":0,\"cwd\":\"/work\"}"
     assert !h.contains("sandboxMode")
     assert !h.contains("approvalPolicy")
 }
 
-test "session round-trip writes header then synced events" {
+test "compression mode mapping defaults to zstd, none stays plain" {
+    assert session.mode_from_str("none") == "none"
+    assert session.mode_from_str("zstd") == "zstd"
+    assert session.mode_from_str("") == "zstd"
+    assert session.mode_from_str("bogus") == "zstd"
+    assert session.session_path_mode("/r", "/work", "s1", "zstd").ends_with("session.v4.jsonl.zstd")
+    assert session.session_path_mode("/r", "/work", "s1", "none").ends_with("session.v4.jsonl")
+    assert !session.session_path_mode("/r", "/work", "s1", "none").ends_with(".zstd")
+}
+
+test "plain-mode round-trip writes header then synced events" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-session")?
         defer std.r#test.TempDir.close_quiet(move td)
-        let w: session.Writer = session.open(td.path(), "/work/proj", "sess-1", 1000u64)?
+        let w: session.Writer = session.open_with_mode(td.path(), "/work/proj", "sess-1", 1000u64, "none")?
         defer w.close_quiet()
+        assert w.path.ends_with("session.v4.jsonl")
         w.append("turn/start", 1001u64, "{\"turn\":1}", false, Vec.new())?
         let cites: Vec<u64> = Vec.new()
         cites.push(1u64)
@@ -251,5 +371,81 @@ test "session round-trip writes header then synced events" {
         assert lines[2].contains("\"seq\":1")
         assert lines[2].contains("\"surfaceOp\":\"append\"")
         assert lines[2].contains("\"sourceEventSeqs\":[1]")
+    }
+}
+
+test "zstd round-trip decodes to the plain lines, one frame per batch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-session-zstd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let w: session.Writer = session.open_with_mode(td.path(), "/work/proj", "sess-z1", 1000u64, "zstd")?
+        defer w.close_quiet()
+        assert w.path.ends_with("session.v4.jsonl.zstd")
+        w.append("turn/start", 1001u64, "{\"turn\":1}", false, Vec.new())?
+        w.append("user/message", 1002u64, "{\"id\":\"m1\"}", true, Vec.new())?
+        let cites: Vec<u64> = Vec.new()
+        cites.push(0u64)
+        w.append("tool/result", 1003u64, "{\"turn\":1,\"step\":1}", true, cites)?
+        let path: str = w.path.clone()
+        let raw: Vec<u8> = std.sys.Fs.read(path.clone())?
+        let plain: Vec<u8> = session.decode_frames(raw)?
+        let expected: str = session.header_line("sess-z1", 1000u64, "/work/proj")?
+        expected.push("\n")
+        expected.push(session.event_line("turn/start", 0u64, 1001u64, "{\"turn\":1}", false, Vec.new())?)
+        expected.push("\n")
+        expected.push(session.event_line("user/message", 1u64, 1002u64, "{\"id\":\"m1\"}", true, Vec.new())?)
+        expected.push("\n")
+        expected.push(session.event_line("tool/result", 2u64, 1003u64, "{\"turn\":1,\"step\":1}", true, cites)?)
+        expected.push("\n")
+        let exp_bytes: Vec<u8> = std.bytes.of_str(expected)
+        assert std.bytes.eq(plain.view_of(), exp_bytes.view_of())
+        let lines: Vec<str> = session.read_lines(path)?
+        assert lines.len() == 4u64
+        assert lines[0].contains("\"version\":4")
+        assert lines[3].contains("\"sourceEventSeqs\":[0]")
+        let dec: std.compress.zstd.Decoder = std.compress.zstd.Decoder.new()
+        let back: Vec<u8> = Vec.new()
+        dec.push(std.sys.Fs.read(path.clone())?.view_of(), mut back)?
+        dec.finish_reuse(mut back)?
+        assert dec.frames() == 4u64
+    }
+}
+
+test "header occupies its own first zstd frame" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-session-hdr")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let w: session.Writer = session.open_with_mode(td.path(), "/work/proj", "sess-h1", 2000u64, "zstd")?
+        defer w.close_quiet()
+        w.append("turn/start", 2001u64, "{\"turn\":1}", false, Vec.new())?
+        let raw: Vec<u8> = std.sys.Fs.read(w.path.clone())?
+        let scan: (std.compress.zstd.FrameHeaderInfo, u64) = std.compress.zstd.scan_frame(raw.view_of())?
+        let first_len: u64 = scan.1
+        assert first_len > 0u64
+        assert first_len < raw.len()
+        let first_plain: Vec<u8> = std.compress.zstd.decompress(raw.view_of()[0u64..first_len], 1000000u64)?
+        let expected: str = session.header_line("sess-h1", 2000u64, "/work/proj")?
+        expected.push("\n")
+        let exp_bytes: Vec<u8> = std.bytes.of_str(expected)
+        assert std.bytes.eq(first_plain.view_of(), exp_bytes.view_of())
+    }
+}
+
+test "opposite-encoding artifact in the same session dir is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-session-mix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let w: session.Writer = session.open_with_mode(td.path(), "/work/proj", "sess-m1", 3000u64, "none")?
+        defer w.close_quiet()
+        w.append("turn/start", 3001u64, "{\"turn\":1}", false, Vec.new())?
+        let refused: bool = try {
+            let w2: session.Writer = session.open_with_mode(td.path(), "/work/proj", "sess-m1", 3002u64, "zstd")?
+            w2.close_quiet()
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.Malformed { .. } => false,
+        }
+        assert refused
     }
 }

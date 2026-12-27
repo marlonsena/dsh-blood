@@ -47,6 +47,7 @@ priv fn doctor() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     out.push("DEEPSEEK_BASE_URL: ${app.env_or("DEEPSEEK_BASE_URL", app.DEFAULT_BASE_URL)}\n")
     out.push("model: ${app.env_or("DSH_BLOOD_MODEL", app.DEFAULT_MODEL)}\n")
     out.push("session root: ${session.default_root()}\n")
+    out.push("session compression: ${session.compression_mode()} (env DSH_BLOOD_SESSION_COMPRESSION, default zstd)\n")
     if !app.write_stdout(out) {
         return 1u8
     }

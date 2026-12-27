@@ -73,9 +73,13 @@ pub fn acp.permission_decision(tool_name: str) -> str {
 /// maps to `end_turn`, `max-turns` (our budget exhaustion) to
 /// `max_turn_requests`, and every other ending collapses to `end_turn`
 /// because `cancelled` is reserved for explicit client cancellation.
+/// The v4 codec also folds `blocked`/`error` into `end_turn`; that rule is
+/// spelled out here because the v4 `turn/end` reason kind is `blocked`
+/// whenever the agent loop exhausts its turn budget without finishing.
 pub fn acp.stop_reason_for_turn_end(reason: str) -> str {
     match reason.clone() {
         "completed" => "end_turn",
+        "blocked" => "end_turn",
         "max-turns" => "max_turn_requests",
         _ => "end_turn",
     }
@@ -116,6 +120,132 @@ priv fn jat(v: std.json.Value, i: u64) -> std.json.Value {
     } catch {
         NotFound { .. } => std.json.Value.Null,
     }
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    match acp.jget(v, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn jnum_text(v: std.json.Value, key: str) -> str {
+    match acp.jget(v, key) {
+        .Some(.Number { value }) => value.text.clone(),
+        _ => "",
+    }
+}
+
+/// Joins the string items of a JSON list field with no separator (the
+/// `args` chunks of a v4 `tool-call-chunks` record), skipping non-strings.
+priv fn joined_str_list(v: std.json.Value, key: str) -> str {
+    let out: str = ""
+    match acp.jget(v, key) {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                match acp.jat(acp.jget(v.clone(), key) ?? std.json.Value.Null, i) {
+                    .Str { value } => out.push(value),
+                    _ => (),
+                }
+            }
+        },
+        .Some(.Str { value }) => out.push(value),
+        _ => (),
+    }
+    out
+}
+
+/// Text pieces of a v4 `*-chunks` record (`texts` list); a legacy phase-1
+/// stream record carries a single `text` field instead.
+priv fn chunk_texts(rec: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match acp.jget(rec.clone(), "texts") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                match acp.jat(acp.jget(rec.clone(), "texts") ?? std.json.Value.Null, i) {
+                    .Str { value } => out.push(value),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    if out.len() == 0u64 {
+        let single: str = acp.jstr(rec, "text")
+        if single.len() > 0u64 {
+            out.push(single)
+        }
+    }
+    out
+}
+
+/// Text of a message `content` field: a plain string (legacy tool results)
+/// or a v4 block list whose text blocks join with newlines.
+priv fn content_text(v: std.json.Value) -> str {
+    let out: str = ""
+    match v {
+        .Str { value } => out.push(value),
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let piece: str = ""
+                match acp.jat(.List { items: items.clone() }, i) {
+                    .Str { value } => piece = value,
+                    b => piece = acp.jstr(b, "text"),
+                }
+                if piece.len() > 0u64 {
+                    if out.len() > 0u64 {
+                        out.push("\n")
+                    }
+                    out.push(piece)
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn str_seen(list: Vec<str>, needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if (list.get_cloned(i) ?? "") == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn chunk_line(session_id: str, update_kind: str, message_id: str, text: str) -> str {
+    let upd: str = "{\"sessionUpdate\":"
+    upd.push(acp.js(update_kind.clone()))
+    upd.push(",\"messageId\":")
+    upd.push(acp.js(message_id.clone()))
+    upd.push(",\"content\":{\"type\":\"text\",\"text\":")
+    upd.push(acp.js(text.clone()))
+    upd.push("}}")
+    acp.update_line(session_id, upd)
+}
+
+/// The `tool_call` session update for one call id/name/raw-arguments
+/// triple; malformed argument JSON stays opaque, mirroring the bridge.
+priv fn tool_call_line(session_id: str, call_id: str, name: str, raw_args: str) -> str {
+    let upd: str = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":"
+    upd.push(acp.js(call_id.clone()))
+    upd.push(",\"title\":")
+    upd.push(acp.js(name.clone()))
+    upd.push(",\"kind\":\"other\",\"status\":\"in_progress\",\"rawInput\":")
+    let parsed: bool = try {
+        let _v: std.json.Value = std.json.decode<std.json.Value>(raw_args.clone())?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if parsed {
+        upd.push(raw_args.clone())
+    } else {
+        upd.push(acp.js(raw_args.clone()))
+    }
+    upd.push("}")
+    acp.update_line(session_id, upd)
 }
 
 /// Raw JSON token for a request id, echoed verbatim in the response so
@@ -299,8 +429,23 @@ priv fn updates_from_log(
         std.Malformed { .. } => failed = true,
     }
     let _ = failed
+    acp.updates_from_lines(lines, session_id)
+}
+
+/// Pure replay core over decoded log lines. Primary shapes are v4:
+/// `assistant/message` stream records are compact `*-chunks` records whose
+/// `texts`/`args` lists carry the payload, `tool/result` carries a
+/// ToolResultMessage (`toolCallId`, `source.callId`, `isError` on the
+/// message, text-block content), and `turn/end` reason is `{kind}`.
+/// Legacy phase-1 shapes (`{kind, text}` stream records, `data.isError`,
+/// `message.tool_call_id`, string content, string reason) still decode.
+/// Missing or malformed pieces skip that chunk; replay never fails.
+/// A `tool/call` event whose id was already emitted from a
+/// `tool-call-chunks` record is not emitted twice.
+priv fn updates_from_lines(lines: Vec<str>, session_id: str) -> (Vec<str>, str) {
     let out: Vec<str> = Vec.new()
     let stop_reason: str = "end_turn"
+    let emitted_calls: Vec<str> = Vec.new()
     for li in 0u64..lines.len() {
         let line: str = lines.get_cloned(li) ?? ""
         let root_v: Option<std.json.Value> = try {
@@ -317,77 +462,135 @@ priv fn updates_from_log(
                 }
                 match acp.jstr(ev, "type").clone() {
                     "assistant/message" => {
-                        let step: str = match acp.jget(data.clone(), "step") {
-                            .Some(.Number { value }) => value.text.clone(),
-                            _ => "0".clone(),
+                        let step: str = acp.jnum_text(data.clone(), "step")
+                        let msg_val: std.json.Value = match acp.jget(data.clone(), "message") {
+                            .Some(m) => m,
+                            .None => std.json.Value.Null,
                         }
+                        let message_id: str = acp.jstr(msg_val.clone(), "id")
+                        if message_id.len() == 0u64 {
+                            message_id = "m${step}"
+                        }
+                        let saw_stream: bool = false
                         match acp.jget(data.clone(), "stream") {
                             .Some(.List { items }) => {
                                 for bi in 0u64..items.len() {
                                     let block: std.json.Value = acp.jat(match acp.jget(data.clone(), "stream") { .Some(sv) => sv, .None => std.json.Value.Null }, bi)
+                                    let rtype: str = acp.jstr(block.clone(), "type")
                                     let kind: str = acp.jstr(block.clone(), "kind")
-                                    let text: str = acp.jstr(block, "text")
-                                    if text.len() > 0u64 && kind == "text" {
-                                        let upd: str = "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":"
-                                        upd.push(acp.js("m${step}".clone()))
-                                        upd.push(",\"content\":{\"type\":\"text\",\"text\":")
-                                        upd.push(acp.js(text.clone()))
-                                        upd.push("}}")
-                                        out.push(acp.update_line(session_id.clone(), upd))
-                                    } else if text.len() > 0u64 && kind == "reasoning" {
-                                        let upd: str = "{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":"
-                                        upd.push(acp.js("m${step}".clone()))
-                                        upd.push(",\"content\":{\"type\":\"text\",\"text\":")
-                                        upd.push(acp.js(text.clone()))
-                                        upd.push("}}")
-                                        out.push(acp.update_line(session_id.clone(), upd))
+                                    if rtype == "text-chunks" || kind == "text" {
+                                        saw_stream = true
+                                        for txt in acp.chunk_texts(block.clone()) {
+                                            if txt.len() > 0u64 {
+                                                out.push(acp.chunk_line(session_id.clone(), "agent_message_chunk", message_id.clone(), txt.clone()))
+                                            }
+                                        }
+                                    } else if rtype == "reasoning-chunks" || kind == "reasoning" {
+                                        saw_stream = true
+                                        for txt in acp.chunk_texts(block.clone()) {
+                                            if txt.len() > 0u64 {
+                                                out.push(acp.chunk_line(session_id.clone(), "agent_thought_chunk", message_id.clone(), txt.clone()))
+                                            }
+                                        }
+                                    } else if rtype == "tool-call-chunks" {
+                                        saw_stream = true
+                                        let call_id: str = acp.jstr(block.clone(), "id")
+                                        if call_id.len() > 0u64 && !acp.str_seen(emitted_calls.clone(), call_id.clone()) {
+                                            let raw_args: str = acp.joined_str_list(block.clone(), "args")
+                                            if raw_args.len() == 0u64 {
+                                                raw_args = acp.jstr(block.clone(), "arguments")
+                                            }
+                                            emitted_calls.push(call_id.clone())
+                                            out.push(acp.tool_call_line(session_id.clone(), call_id.clone(), acp.jstr(block.clone(), "name"), raw_args.clone()))
+                                        }
                                     }
                                 }
                             },
                             _ => (),
                         }
+                        if !saw_stream {
+                            match acp.jget(msg_val.clone(), "content") {
+                                .Some(.List { items }) => {
+                                    for bi in 0u64..items.len() {
+                                        let block: std.json.Value = acp.jat(match acp.jget(msg_val.clone(), "content") { .Some(cv) => cv, .None => std.json.Value.Null }, bi)
+                                        let btype: str = acp.jstr(block.clone(), "type")
+                                        let text: str = acp.jstr(block.clone(), "text")
+                                        if btype == "reasoning" && text.len() > 0u64 {
+                                            out.push(acp.chunk_line(session_id.clone(), "agent_thought_chunk", message_id.clone(), text.clone()))
+                                        } else if (btype == "text" || btype == "") && text.len() > 0u64 {
+                                            out.push(acp.chunk_line(session_id.clone(), "agent_message_chunk", message_id.clone(), text.clone()))
+                                        } else if btype == "tool-call" {
+                                            let call_id: str = acp.jstr(block.clone(), "id")
+                                            if call_id.len() > 0u64 && !acp.str_seen(emitted_calls.clone(), call_id.clone()) {
+                                                emitted_calls.push(call_id.clone())
+                                                out.push(acp.tool_call_line(session_id.clone(), call_id.clone(), acp.jstr(block.clone(), "name"), acp.jstr(block.clone(), "arguments")))
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
                     },
                     "tool/call" => {
-                        let upd: str = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":"
-                        upd.push(acp.js(acp.jstr(data.clone(), "callId")))
-                        upd.push(",\"title\":")
-                        upd.push(acp.js(acp.jstr(data.clone(), "name")))
-                        upd.push(",\"kind\":\"other\",\"status\":\"in_progress\",\"rawInput\":")
-                        let raw_args: str = acp.jstr(data.clone(), "arguments")
-                        let parsed: bool = try {
-                            let _v: std.json.Value = std.json.decode<std.json.Value>(raw_args.clone())?
-                            true
-                        } catch {
-                            std.json.Bad { .. } => false,
+                        let call_id: str = acp.jstr(data.clone(), "callId")
+                        if call_id.len() > 0u64 && !acp.str_seen(emitted_calls.clone(), call_id.clone()) {
+                            emitted_calls.push(call_id.clone())
+                            out.push(acp.tool_call_line(session_id.clone(), call_id.clone(), acp.jstr(data.clone(), "name"), acp.jstr(data.clone(), "arguments")))
                         }
-                        if parsed {
-                            upd.push(raw_args.clone())
-                        } else {
-                            upd.push(acp.js(raw_args.clone()))
-                        }
-                        upd.push("}")
-                        out.push(acp.update_line(session_id.clone(), upd))
                     },
                     "tool/result" => {
-                        let is_error: bool = match acp.jget(data.clone(), "isError") {
-                            .Some(.Bool { value }) => value,
-                            _ => false,
-                        }
-                        let message: std.json.Value = match acp.jget(data.clone(), "message") {
+                        let msg_val: std.json.Value = match acp.jget(data.clone(), "message") {
                             .Some(m) => m,
                             .None => std.json.Value.Null,
                         }
-                        let upd: str = "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":"
-                        upd.push(acp.js(acp.jstr(message.clone(), "tool_call_id")))
-                        upd.push(",\"status\":")
-                        upd.push(acp.js(if is_error { "failed" } else { "completed" }))
-                        upd.push(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
-                        upd.push(acp.js(acp.jstr(message, "content")))
-                        upd.push("}}]}")
-                        out.push(acp.update_line(session_id.clone(), upd))
+                        let is_error: bool = if acp.jhas(msg_val.clone(), "isError") {
+                            acp.jbool(msg_val.clone(), "isError")
+                        } else {
+                            acp.jbool(data.clone(), "isError")
+                        }
+                        let call_id: str = acp.jstr(msg_val.clone(), "toolCallId")
+                        if call_id.len() == 0u64 {
+                            let source: std.json.Value = match acp.jget(msg_val.clone(), "source") {
+                                .Some(sv) => sv,
+                                .None => std.json.Value.Null,
+                            }
+                            call_id = acp.jstr(source, "callId")
+                        }
+                        if call_id.len() == 0u64 {
+                            call_id = acp.jstr(msg_val.clone(), "tool_call_id")
+                        }
+                        if call_id.len() == 0u64 {
+                            call_id = acp.jstr(data.clone(), "callId")
+                        }
+                        if call_id.len() == 0u64 {
+                            call_id = acp.jstr(data.clone(), "tool_call_id")
+                        }
+                        if call_id.len() > 0u64 {
+                            let content_val: std.json.Value = match acp.jget(msg_val.clone(), "content") {
+                                .Some(cv) => cv,
+                                .None => match acp.jget(data.clone(), "content") {
+                                    .Some(cv) => cv,
+                                    .None => std.json.Value.Null,
+                                },
+                            }
+                            let upd: str = "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":"
+                            upd.push(acp.js(call_id.clone()))
+                            upd.push(",\"status\":")
+                            upd.push(acp.js(if is_error { "failed" } else { "completed" }))
+                            upd.push(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
+                            upd.push(acp.js(acp.content_text(content_val)))
+                            upd.push("}}]}")
+                            out.push(acp.update_line(session_id.clone(), upd))
+                        }
                     },
                     "turn/end" => {
-                        stop_reason = acp.stop_reason_for_turn_end(acp.jstr(data, "reason"))
+                        let kind: str = match acp.jget(data.clone(), "reason") {
+                            .Some(.Str { value }) => value,
+                            .Some(obj) => acp.jstr(obj, "kind"),
+                            .None => "",
+                        }
+                        stop_reason = acp.stop_reason_for_turn_end(kind)
                     },
                     _ => (),
                 }
@@ -396,6 +599,7 @@ priv fn updates_from_log(
     }
     (out, stop_reason)
 }
+
 
 priv fn initialize_result() -> str {
     let out: str = "{\"protocolVersion\":"
@@ -892,4 +1096,65 @@ test "stop reason codec mirrors the lossy wire mapping" {
     assert acp.stop_reason_for_turn_end("interrupted") == "end_turn"
     assert acp.stop_reason_for_turn_end("max-turns") == "max_turn_requests"
     assert acp.stop_reason_for_turn_end("something-else") == "end_turn"
+    assert acp.stop_reason_for_turn_end("blocked") == "end_turn"
+}
+
+test "v4 replay: chunks, tool lifecycle with dedup, result status, blocked stop reason" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"assistant/message\",\"seq\":4,\"time\":1005,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"msg-asst-1\",\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"think1\"},{\"type\":\"text\",\"text\":\"hello world\"},{\"type\":\"tool-call\",\"id\":\"call-1\",\"name\":\"read\",\"arguments\":\"{}\"}],\"source\":{\"kind\":\"model\",\"provider\":\"deepseek\",\"model\":\"deepseek-v4-flash\"}},\"stream\":[{\"type\":\"reasoning-chunks\",\"time0\":0,\"index\":0,\"dt\":[0],\"texts\":[\"think1\"]},{\"type\":\"text-chunks\",\"time0\":0,\"index\":1,\"dt\":[0],\"texts\":[\"hello\",\" world\"]},{\"type\":\"tool-call-chunks\",\"time0\":0,\"index\":2,\"dt\":[0],\"id\":\"call-1\",\"name\":\"read\",\"args\":[\"{}\"]}]}}")
+    lines.push("{\"type\":\"tool/call\",\"seq\":5,\"time\":1006,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"call-1\",\"name\":\"read\",\"arguments\":\"{}\"}}")
+    lines.push("{\"type\":\"tool/result\",\"seq\":6,\"time\":1007,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"msg-tool-call-1\",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":\"call-1\"},\"toolCallId\":\"call-1\",\"content\":[{\"type\":\"text\",\"text\":\"file body\"}],\"isError\":false}}}")
+    lines.push("{\"type\":\"tool/call\",\"seq\":7,\"time\":1008,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"call-2\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}")
+    lines.push("{\"type\":\"tool/result\",\"seq\":8,\"time\":1009,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"msg-tool-call-2\",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":\"call-2\"},\"toolCallId\":\"call-2\",\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}}}")
+    lines.push("{\"type\":\"turn/end\",\"seq\":9,\"time\":1010,\"data\":{\"turn\":1,\"reason\":{\"kind\":\"blocked\"}}}")
+    let (out, stop_reason): (Vec<str>, str) = acp.updates_from_lines(lines, "acp-1")
+    assert out.len() == 7u64
+    assert (out.get_cloned(0u64) ?? "").contains("\"sessionUpdate\":\"agent_thought_chunk\"")
+    assert (out.get_cloned(0u64) ?? "").contains("\"messageId\":\"msg-asst-1\"")
+    assert (out.get_cloned(0u64) ?? "").contains("think1")
+    assert (out.get_cloned(0u64) ?? "").contains("\"sessionId\":\"acp-1\"")
+    assert (out.get_cloned(1u64) ?? "").contains("\"sessionUpdate\":\"agent_message_chunk\"")
+    assert (out.get_cloned(1u64) ?? "").contains("hello")
+    assert (out.get_cloned(2u64) ?? "").contains("\"sessionUpdate\":\"agent_message_chunk\"")
+    assert (out.get_cloned(2u64) ?? "").contains(" world")
+    assert (out.get_cloned(3u64) ?? "").contains("\"sessionUpdate\":\"tool_call\"")
+    assert (out.get_cloned(3u64) ?? "").contains("\"toolCallId\":\"call-1\"")
+    assert (out.get_cloned(3u64) ?? "").contains("\"title\":\"read\"")
+    assert (out.get_cloned(3u64) ?? "").contains("\"status\":\"in_progress\"")
+    assert (out.get_cloned(4u64) ?? "").contains("\"sessionUpdate\":\"tool_call_update\"")
+    assert (out.get_cloned(4u64) ?? "").contains("\"toolCallId\":\"call-1\"")
+    assert (out.get_cloned(4u64) ?? "").contains("\"status\":\"completed\"")
+    assert (out.get_cloned(4u64) ?? "").contains("file body")
+    assert (out.get_cloned(5u64) ?? "").contains("\"sessionUpdate\":\"tool_call\"")
+    assert (out.get_cloned(5u64) ?? "").contains("\"toolCallId\":\"call-2\"")
+    assert (out.get_cloned(5u64) ?? "").contains("\"title\":\"bash\"")
+    assert (out.get_cloned(6u64) ?? "").contains("\"toolCallId\":\"call-2\"")
+    assert (out.get_cloned(6u64) ?? "").contains("\"status\":\"failed\"")
+    assert (out.get_cloned(6u64) ?? "").contains("boom")
+    assert stop_reason == "end_turn"
+}
+
+test "replay stays graceful on legacy shapes, missing fields and content fallback" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("not json at all")
+    lines.push("{\"type\":\"assistant/message\",\"seq\":1,\"time\":1,\"data\":{\"turn\":1,\"step\":2,\"stream\":[{\"kind\":\"reasoning\",\"text\":\"oldthink\"},{\"kind\":\"text\",\"text\":\"oldtext\"}]}}")
+    lines.push("{\"type\":\"assistant/message\",\"seq\":2,\"time\":2,\"data\":{\"turn\":1,\"step\":3,\"message\":{\"id\":\"msg-empty\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"should not appear\"}]},\"stream\":[{\"type\":\"text-chunks\",\"time0\":0,\"index\":0,\"dt\":[0],\"texts\":[\"\"]}]}}")
+    lines.push("{\"type\":\"assistant/message\",\"seq\":3,\"time\":3,\"data\":{\"turn\":1,\"step\":4,\"message\":{\"id\":\"msg-fb\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"fallback text\"}]}}}")
+    lines.push("{\"type\":\"tool/call\",\"seq\":4,\"time\":4,\"data\":{\"turn\":1,\"step\":4,\"name\":\"read\",\"arguments\":\"{}\"}}")
+    lines.push("{\"type\":\"tool/result\",\"seq\":5,\"time\":5,\"data\":{\"turn\":1,\"step\":4,\"isError\":true,\"message\":{\"tool_call_id\":\"c9\",\"content\":\"old err\"}}}")
+    lines.push("{\"type\":\"tool/result\",\"seq\":6,\"time\":6,\"data\":{\"turn\":1,\"step\":4,\"message\":{\"id\":\"msg-tool-x\",\"role\":\"tool\",\"content\":[{\"type\":\"text\",\"text\":\"orphan\"}],\"isError\":true}}}")
+    lines.push("{\"type\":\"turn/end\",\"seq\":7,\"time\":7,\"data\":{\"turn\":1,\"reason\":\"max-turns\"}}")
+    let (out, stop_reason): (Vec<str>, str) = acp.updates_from_lines(lines, "acp-2")
+    assert out.len() == 4u64
+    assert (out.get_cloned(0u64) ?? "").contains("\"sessionUpdate\":\"agent_thought_chunk\"")
+    assert (out.get_cloned(0u64) ?? "").contains("\"messageId\":\"m2\"")
+    assert (out.get_cloned(0u64) ?? "").contains("oldthink")
+    assert (out.get_cloned(1u64) ?? "").contains("\"sessionUpdate\":\"agent_message_chunk\"")
+    assert (out.get_cloned(1u64) ?? "").contains("oldtext")
+    assert (out.get_cloned(2u64) ?? "").contains("\"messageId\":\"msg-fb\"")
+    assert (out.get_cloned(2u64) ?? "").contains("fallback text")
+    assert (out.get_cloned(3u64) ?? "").contains("\"toolCallId\":\"c9\"")
+    assert (out.get_cloned(3u64) ?? "").contains("\"status\":\"failed\"")
+    assert (out.get_cloned(3u64) ?? "").contains("old err")
+    assert stop_reason == "max_turn_requests"
 }
