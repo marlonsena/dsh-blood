@@ -5036,7 +5036,7 @@ test "dispatch task errors: empty ctx, depth cap, bad args and child failure nev
     }
 }
 
-test "dispatch workflow and ralph: depth, empty steps, read-only denial and dead-provider steps never crash parent" {
+test "dispatch workflow and ralph validation: depth, empty steps, read-only denial never crash parent" {
     provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -5075,25 +5075,6 @@ test "dispatch workflow and ralph: depth, empty steps, read-only denial and dead
         assert o_ro.is_error
         assert o_ro.text.contains("read-only")
         assert p_ro.subagent_counter == 0u64
-        // Sequential two-step run against the dead loopback provider:
-        // per-step provider errors, remaining step still runs, footer
-        // counts both failures, parent survives with counter at 2.
-        let (o_wf, p_wf, pb_wf): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), wf_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
-        bash_persistent.close(move pb_wf)
-        assert o_wf.is_error
-        assert o_wf.text.contains("[workflow mode=sequential]")
-        assert o_wf.text.contains("## step one")
-        assert o_wf.text.contains("## step two")
-        assert o_wf.text.contains("provider error")
-        assert o_wf.text.contains("[workflow steps=2 ok=0 failed=2]")
-        assert p_wf.subagent_counter == 2u64
-        assert p_wf.subagent_depth == 0u64
-        // Parallel mode is accepted but recorded as sequential fallback.
-        let par_call: wire.ToolCall = wire.ToolCall { id: "w3", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"only task\"}],\"mode\":\"parallel\"}" }
-        let (o_par, _p_par, pb_par): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), par_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
-        bash_persistent.close(move pb_par)
-        assert o_par.text.contains("requested parallel: parallel unavailable, sequential fallback")
-        assert o_par.text.contains("[workflow steps=1 ok=0 failed=1]")
         // Ralph: missing prompt is a named error; depth cap refuses
         // before spawn like task.
         let ralph_call: wire.ToolCall = wire.ToolCall { id: "r1", name: "ralph", arguments: "{\"prompt\":\"build x\",\"max_iterations\":2}" }
@@ -5119,6 +5100,53 @@ test "dispatch workflow and ralph: depth, empty steps, read-only denial and dead
         assert o_r1.text.contains("maximum subagent depth")
         assert o_r1.text.contains("top level")
         assert p_r1.subagent_counter == 0u64
+    }
+}
+
+@timeout(ms: 120000)
+test "dispatch workflow dead-provider steps: sequential failures counted, parallel falls back" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let session_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(session_root.clone())?
+        let ctx: agent.RunCtx = agent.RunCtx { api_key: "sk-test".clone(), base_url: "http://127.0.0.1:9".clone(), model: "deepseek-v4-flash".clone(), session_root: session_root.clone(), session_id: "parent-1".clone() }
+        let wf_call: wire.ToolCall = wire.ToolCall { id: "w1", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"first task\",\"label\":\"one\"},{\"prompt\":\"build on {{steps.0}}\",\"label\":\"two\"}]}" }
+        // Sequential two-step run against the dead loopback provider:
+        // per-step provider errors, remaining step still runs, footer
+        // counts both failures, parent survives with counter at 2.
+        let (o_wf, p_wf, pb_wf): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), wf_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb_wf)
+        assert o_wf.is_error
+        assert o_wf.text.contains("[workflow mode=sequential]")
+        assert o_wf.text.contains("## step one")
+        assert o_wf.text.contains("## step two")
+        assert o_wf.text.contains("provider error")
+        assert o_wf.text.contains("[workflow steps=2 ok=0 failed=2]")
+        assert p_wf.subagent_counter == 2u64
+        assert p_wf.subagent_depth == 0u64
+        // Parallel mode is accepted but recorded as sequential fallback.
+        let par_call: wire.ToolCall = wire.ToolCall { id: "w3", name: "workflow", arguments: "{\"steps\":[{\"prompt\":\"only task\"}],\"mode\":\"parallel\"}" }
+        let (o_par, _p_par, pb_par): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), par_call.clone(), agent.allow_all_policy(), bash_persistent.Session {}, ctx.clone())
+        bash_persistent.close(move pb_par)
+        assert o_par.text.contains("requested parallel: parallel unavailable, sequential fallback")
+        assert o_par.text.contains("[workflow steps=1 ok=0 failed=1]")
+    }
+}
+
+@timeout(ms: 120000)
+test "dispatch ralph dead-provider: first turn fails, loop stops at iterations=1" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-workflow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let session_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(session_root.clone())?
+        let ctx: agent.RunCtx = agent.RunCtx { api_key: "sk-test".clone(), base_url: "http://127.0.0.1:9".clone(), model: "deepseek-v4-flash".clone(), session_root: session_root.clone(), session_id: "parent-1".clone() }
+        let ralph_call: wire.ToolCall = wire.ToolCall { id: "r1", name: "ralph", arguments: "{\"prompt\":\"build x\",\"max_iterations\":2}" }
         // Ralph against the dead provider: the first child turn fails,
         // the loop stops with iterations=1 and no marker, as an error
         // Outcome (never a crash), counter merged back at 1.

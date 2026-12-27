@@ -15,32 +15,29 @@
 /// PowerShell 5.1), else the named error outcome
 /// `pwsh not found on PATH (install PowerShell)`.
 ///
-/// `pwsh_persistent` mirrors `bash_persistent`: a long-lived pwsh
-/// process driven over `std.sys.spawn_io` (stdin pipe). pwsh with
-/// redirected stdin reads and executes commands line by line, so
-/// `Set-Location` (cd) and `$env:NAME = value` state persist across
-/// calls in the same process. Per run: optional `Set-Location
-/// -LiteralPath '<workdir>'` line (rooted resolution), the command
-/// verbatim, then the marker line `Write-Output "<marker>:$LASTEXITCODE"`;
-/// the read loop polls until `<marker>:<digits>` appears in the stdout
-/// tail, parses the exit code, strips the marker line and renders via
-/// `tools.render_bash`. The marker token is RANDOM per run
-/// (`std.sys.Random` 8 bytes hex; clock-ns+pid+counter mixing only
-/// if the Random read itself fails): the old session-id+counter
-/// marker was predictable from command output, so a command could
-/// print a fake marker line and end the run early with a forged
-/// exit code. Parsing also takes the LAST exact marker occurrence
-/// in the tail, so even a same-run spoof line printed mid-output
-/// cannot win over the real sentinel (review finding 9).
-/// Timeout/exit/infra kills the session (dead
-/// flag); later runs answer a named dead-session error.
+/// `pwsh_persistent` mirrors `bash_persistent` semantics via
+/// STATE-SNAPSHOT emulation (CI 2026-12-27): the long-lived stdin-pipe
+/// repl proved unreliable with real pwsh (both OS runners have pwsh,
+/// and the marker protocol never completed there). Each run is a fresh
+/// `pwsh -Command` process that: Set-Location to the persisted cwd,
+/// restores persisted `$env:` pairs, runs the user command, then dumps
+/// cwd + full env + `$LASTEXITCODE` between random-token markers for
+/// the next call. The Session struct (threaded by the dispatch loop)
+/// carries cwd + env pairs; no state files. Limits (documented):
+/// background jobs, functions, aliases and variables do NOT persist;
+/// `exit` in a command ends the session; deleting a var that only
+/// exists in the inherited parent env reappears next run. The marker
+/// token is RANDOM per run (`std.sys.Random` 8 bytes hex, fallback
+/// clock-ns+pid+counter mix): a predictable marker could be forged
+/// from command output; parsing takes the LAST exact occurrence.
+/// Timeout/spawn/infra/no-snapshot kills the session (dead flag);
+/// later runs answer a named dead-session error.
 ///
-/// pwsh is NOT installed on the dev/CI Linux box (verified: no `pwsh`
-/// or `powershell` on PATH), so the real-session tests are gated on
-/// `pwsh.available()`: present -> full cd/env persistence assertions;
-/// absent -> the named missing-binary error. Unit tests cover the
-/// missing-binary path (Env.Fixed empty PATH, the lsp test pattern),
-/// arg validation, spec shape and the pure marker parse.
+/// Real-session tests are gated on `pwsh.available()`: present ->
+/// full cd/env persistence assertions; absent -> the named
+/// missing-binary error. Unit tests cover the missing-binary path
+/// (Env.Fixed empty PATH, the lsp test pattern), arg validation,
+/// spec shape and the pure marker/snapshot parses.
 ///
 /// Wiring contract (CTO, mirrors bash/bash_persistent in agent.blood):
 /// - specs: append `pwsh.spec()` and `pwsh_persistent.spec()` to
@@ -271,9 +268,10 @@ pub fn pwsh.spec() -> wire.ToolSpec {
 
 namespace pwsh_persistent
 
-/// Long-lived pwsh session. Linear: the `child` handle must be
-/// consumed exactly once (threaded through `run_with_session` and
-/// finally `close`). `dead` sessions have `child = None`.
+/// Snapshot pwsh session: `cwd` + `env` ("NAME=value" pairs) carry
+/// the persisted state between fresh-process runs. `child` is always
+/// None under snapshot emulation (kept for shape compatibility with
+/// the old long-lived design; `close` still aborts it if present).
 pub struct pwsh_persistent.Session {
     pub child: Option<std.sys.IoChild> = Option.None,
     pub cwd: str = "",
@@ -282,6 +280,7 @@ pub struct pwsh_persistent.Session {
     pub binary: str = "",
     pub dead: bool = true,
     pub counter: u64 = 0u64,
+    pub env: Vec<str> = Vec.new(),
 }
 
 /// Parsed `pwsh_persistent` arguments (same shape as the bash tool).
@@ -307,39 +306,6 @@ priv fn pwsh_persistent.ps_quote(s: str) -> str {
     let out: str = "'"
     out.push(std.text.join(parts, "''".clone()))
     out.push("'")
-    out
-}
-
-/// Feeds one read chunk into the capped accumulator (same head/tail
-/// discipline as the subprocess seam / bash_persistent feeder).
-priv fn pwsh_persistent.feed_stream(mut head: std.bytes.Bytes, mut tail: std.bytes.Bytes, total: u64, chunk: [u8]) -> u64 {
-    if chunk.len() == 0u64 {
-        return total
-    }
-    if head.len() < subprocess.HEAD_BYTES {
-        let room: u64 = subprocess.HEAD_BYTES - head.len()
-        let take: u64 = if chunk.len() < room { chunk.len() } else { room }
-        head.push_bytes(chunk[0u64..take])
-    }
-    tail.push_bytes(chunk)
-    if tail.len() > subprocess.STREAM_CAP_BYTES * 2u64 {
-        tail.consume(tail.len() - subprocess.TAIL_BYTES)
-    }
-    total + chunk.len()
-}
-
-priv fn pwsh_persistent.materialize_stream(head: std.bytes.Bytes, tail: std.bytes.Bytes, total: u64) -> str {
-    if total == 0u64 {
-        return "".clone()
-    }
-    if total <= subprocess.STREAM_CAP_BYTES {
-        return std.text.from_utf8_lossy(tail.view_of())
-    }
-    let out: str = std.text.from_utf8_lossy(head.view_of())
-    out.push("\n[truncated: showing first ${subprocess.HEAD_BYTES} and last ${subprocess.TAIL_BYTES} of ${total} bytes]\n")
-    let tail_len: u64 = tail.len()
-    let tail_from: u64 = if tail_len > subprocess.TAIL_BYTES { tail_len - subprocess.TAIL_BYTES } else { 0u64 }
-    out.push(std.text.from_utf8_lossy(tail.view_range(tail_from, tail_len)))
     out
 }
 
@@ -484,166 +450,131 @@ pub fn pwsh_persistent.strip_marker(text: str, marker: str) -> str {
     out
 }
 
-/// Writes `script` to the pwsh stdin and polls both pipes until the
-/// marker line lands, the shell exits, the timeout passes, or the
-/// pipes fail. Returns (kind, stdout_render, stderr_render, exit_code,
-/// timed_out, total_stdout, total_stderr) with kind in
-/// "marker" | "timeout" | "exited" | "infra" (mirrors the
-/// bash_persistent runner).
-priv fn pwsh_persistent.run_on_child(
-    mut c: std.sys.IoChild,
-    script: str,
-    marker: str,
-    timeout_ms: u64,
-) -> (str, str, str, i64, bool, u64, u64) needs { std.sys.Clock } {
-    let marker_colon: str = marker.clone()
-    marker_colon.push(":")
-    let head_out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let tail_out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let head_err: std.bytes.Bytes = std.bytes.Bytes.new()
-    let tail_err: std.bytes.Bytes = std.bytes.Bytes.new()
-    let scratch_out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let scratch_err: std.bytes.Bytes = std.bytes.Bytes.new()
-    let total_out: u64 = 0u64
-    let total_err: u64 = 0u64
-    let wrote: bool = try {
-        c.write_all(script.clone())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wrote {
-        return ("infra".clone(), "".clone(), "".clone(), -1i64, false, 0u64, 0u64)
-    }
-    let started: u64 = std.sys.Clock.now()
-    let found: bool = false
-    let exit_code: i64 = -1i64
-    let timed_out: bool = false
-    let exited: bool = false
-    let infra: bool = false
-    while !found && !timed_out && !exited && !infra {
-        let now_ns: u64 = std.sys.Clock.now()
-        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
-        if elapsed_ms > timeout_ms {
-            timed_out = true
-            break
-        }
-        let n_out: u64 = match try c.read_stdout_within(mut scratch_out, 50_000_000u64) {
-            .Ok(n) => n,
-            .Err(e) => {
-                match e.kind {
-                    std.sys.IoKind.TimedOut => 0u64,
-                    _ => {
-                        infra = true
-                        0u64
-                    },
-                }
-            },
-        }
-        if n_out > 0u64 {
-            total_out = pwsh_persistent.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
-            scratch_out.clear()
-        }
-        if infra {
-            break
-        }
-        let n_err: u64 = match try c.read_stderr_within(mut scratch_err, 1_000_000u64) {
-            .Ok(n) => n,
-            .Err(e) => {
-                match e.kind {
-                    std.sys.IoKind.TimedOut => 0u64,
-                    _ => {
-                        infra = true
-                        0u64
-                    },
-                }
-            },
-        }
-        if n_err > 0u64 {
-            total_err = pwsh_persistent.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
-            scratch_err.clear()
-        }
-        if infra {
-            break
-        }
-        let tail_text: str = std.text.from_utf8_lossy(tail_out.view_of())
-        let (m_found, m_code): (bool, i64) = pwsh_persistent.parse_marker(tail_text.clone(), marker_colon.clone())
-        if m_found {
-            found = true
-            exit_code = m_code
-            break
-        }
-        match try c.try_wait() {
-            .Ok(.Some(exit)) => {
-                exited = true
-                match exit {
-                    std.sys.Exit.Code { code } => exit_code = code.to_i64(),
-                    std.sys.Exit.Signal { .. } => (),
-                    std.sys.Exit.Unknown => (),
-                }
-            },
-            .Ok(.None) => (),
-            .Err(_) => {
-                infra = true
-            },
-        }
-    }
-    if exited && !found && !infra {
-        let rounds: u64 = 0u64
-        while rounds < 200u64 {
-            let a: u64 = match try c.read_stdout_some(mut scratch_out) {
-                .Ok(n) => n,
-                .Err(_) => 0u64,
-            }
-            if a > 0u64 {
-                total_out = pwsh_persistent.feed_stream(mut head_out, mut tail_out, total_out, scratch_out.view_of())
-                scratch_out.clear()
-            }
-            let b: u64 = match try c.read_stderr_some(mut scratch_err) {
-                .Ok(n) => n,
-                .Err(_) => 0u64,
-            }
-            if b > 0u64 {
-                total_err = pwsh_persistent.feed_stream(mut head_err, mut tail_err, total_err, scratch_err.view_of())
-                scratch_err.clear()
-            }
-            let tail_text: str = std.text.from_utf8_lossy(tail_out.view_of())
-            let (m_found, m_code): (bool, i64) = pwsh_persistent.parse_marker(tail_text.clone(), marker_colon.clone())
-            if m_found {
-                found = true
-                exit_code = m_code
-                break
-            }
-            if a == 0u64 && b == 0u64 {
-                break
-            }
-            rounds = rounds + 1u64
-        }
-    }
-    let stdout_render: str = pwsh_persistent.materialize_stream(head_out.clone(), tail_out.clone(), total_out)
-    if found {
-        stdout_render = pwsh_persistent.strip_marker(stdout_render.clone(), marker_colon.clone())
-    }
-    let stderr_render: str = pwsh_persistent.materialize_stream(head_err.clone(), tail_err.clone(), total_err)
-    let kind: str = if found {
-        "marker".clone()
-    } else if timed_out {
-        "timeout".clone()
-    } else if exited {
-        "exited".clone()
-    } else {
-        "infra".clone()
-    }
-    (kind, stdout_render, stderr_render, exit_code, timed_out, total_out, total_err)
+/// Snapshot start marker for one run: `<marker>-START`. Pure.
+pub fn pwsh_persistent.snapshot_start(marker: str) -> str {
+    "${marker}-START".clone()
 }
 
-/// Starts a persistent pwsh session rooted at `root` (the shell's
-/// initial cwd; `root` must resolve, empty refused). The binary is
-/// resolved BEFORE spawn: missing pwsh/powershell answers the named
-/// `pwsh not found on PATH (install PowerShell)` error. The child env
-/// is the subprocess seam's deny-list scrubbed copy, the shell runs in
-/// its own process group, and stdin is a pipe pwsh executes line by
-/// line (no `-Command`, so `cd`/`$env:` state persists).
+/// Snapshot end marker stem for one run: `<marker>-END` (the exit
+/// code follows a colon). Pure.
+pub fn pwsh_persistent.snapshot_end(marker: str) -> str {
+    "${marker}-END".clone()
+}
+
+/// Restores persisted env pairs as PowerShell lines. Names outside
+/// [A-Za-z0-9_] are skipped (they cannot be written `$env:NAME`-style
+/// safely). Pure.
+pub fn pwsh_persistent.env_restore_lines(pairs: Vec<str>) -> str {
+    let out: str = ""
+    for pair in pairs.clone() {
+        let eq: i64 = -1i64
+        let i: u64 = 0u64
+        while i < pair.len() {
+            if pair.byte(i) == 61u8 {
+                eq = i.to_i64()
+                break
+            }
+            i = i + 1u64
+        }
+        if eq <= 0i64 {
+            continue
+        }
+        let name: str = pair[0u64..eq.to_u64()].clone()
+        let value: str = pair[(eq.to_u64() + 1u64)..pair.len()].clone()
+        let safe: bool = true
+        let j: u64 = 0u64
+        while j < name.len() {
+            let b: u8 = name.byte(j)
+            let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+            if !ok {
+                safe = false
+                break
+            }
+            j = j + 1u64
+        }
+        if !safe {
+            continue
+        }
+        out.push("$$env:${name} = ")
+        out.push(pwsh_persistent.ps_quote(value.clone()))
+        out.push("\n")
+    }
+    out
+}
+
+/// Pure snapshot parse: region between the LAST start marker and the
+/// LAST `<end>:<digits>` answers (found, exit_code, cwd, env pairs).
+/// `CWD:<path>` and `ENV:<name>=<value>` lines inside the region are
+/// captured; lines outside are user output. Empty digits (no native
+/// command ran, so `$LASTEXITCODE` was empty) answer code 0: the
+/// snapshot trailer itself is cmdlets, which report success.
+pub fn pwsh_persistent.parse_snapshot(text: str, start_marker: str, end_marker: str) -> (bool, i64, str, Vec<str>) {
+    let end_colon: str = "${end_marker}:".clone()
+    let (found_end, code): (bool, i64) = pwsh_persistent.parse_marker(text.clone(), end_colon.clone())
+    if !found_end {
+        return (false, -1i64, "".clone(), Vec.new())
+    }
+    let start_idx: u64 = match pwsh_persistent.find_last(text.clone(), start_marker.clone()) {
+        .Some(i) => i,
+        .None => return (false, -1i64, "".clone(), Vec.new()),
+    }
+    let snap_region: str = text[start_idx..text.len()].clone()
+    let cwd: str = ""
+    let pairs: Vec<str> = Vec.new()
+    for line in snap_region.lines().clone() {
+        if line.starts_with("CWD:") {
+            cwd = line[4u64..line.len()].clone()
+            // CR-tolerant: pwsh on Windows may emit CRLF.
+            if cwd.ends_with("\r") {
+                cwd = cwd[0u64..cwd.len() - 1u64].clone()
+            }
+        } else if line.starts_with("ENV:") {
+            let rest: str = line[4u64..line.len()].clone()
+            if rest.contains("=") {
+                pairs.push(rest.clone())
+            }
+        }
+    }
+    let real_code: i64 = if code < 0i64 { 0i64 } else { code }
+    (true, real_code, cwd, pairs)
+}
+
+/// Removes the snapshot trailer (start-marker line through the
+/// end-marker line) from rendered stdout. Pure.
+pub fn pwsh_persistent.strip_snapshot(text: str, start_marker: str, end_marker: str) -> str {
+    let start_idx: u64 = match pwsh_persistent.find_last(text.clone(), start_marker.clone()) {
+        .Some(i) => i,
+        .None => return text.clone(),
+    }
+    let end_colon: str = "${end_marker}:".clone()
+    let end_idx: u64 = match pwsh_persistent.find_last(text.clone(), end_colon.clone()) {
+        .Some(i) => i,
+        .None => return text.clone(),
+    }
+    if end_idx < start_idx {
+        return text.clone()
+    }
+    let pos: u64 = end_idx + end_colon.len()
+    while pos < text.len() {
+        if text.byte(pos) == 10u8 {
+            break
+        }
+        pos = pos + 1u64
+    }
+    if pos < text.len() {
+        pos = pos + 1u64
+    }
+    let out: str = text[0u64..start_idx].clone()
+    out.push(text[pos..text.len()].clone())
+    out
+}
+
+/// Starts a snapshot pwsh session rooted at `root` (the initial cwd;
+/// `root` must resolve, empty refused). No process is spawned: the
+/// binary is resolved BEFORE returning (missing pwsh/powershell
+/// answers the named `pwsh not found on PATH (install PowerShell)`
+/// error) and each run spawns a fresh `pwsh -Command` (see module
+/// note). `dead` is false on a started session.
 pub fn pwsh_persistent.start(root: str) -> Result<pwsh_persistent.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if root.trim().len() == 0u64 {
         return Result.Err("Error: workspace root is required")
@@ -656,51 +587,39 @@ pub fn pwsh_persistent.start(root: str) -> Result<pwsh_persistent.Session, str> 
         .Err(message) => return Result.Err(message.clone()),
         .Ok(b) => b,
     }
-    let cmd: std.sys.Command = std.sys.command(binary.clone())
-    std.sys.arg(mut cmd, "-NoLogo")
-    std.sys.arg(mut cmd, "-NoProfile")
-    std.sys.arg(mut cmd, "-NonInteractive")
-    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
-    std.sys.in_dir(mut cmd, resolved.clone())
     let id: str = "s${std.sys.Clock.now()}"
-    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Pipe,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        own_group: true,
-        reset_sigpipe: true,
-    }
-    match try std.sys.spawn_io(cmd, opts) {
-        .Ok(c) => Result.Ok(pwsh_persistent.Session {
-            child: Option.Some { value: c },
-            cwd: resolved.clone(),
-            root: resolved,
-            id,
-            binary: binary.clone(),
-            dead: false,
-            counter: 0u64,
-        }),
-        .Err(_) => Result.Err("Error: cannot spawn pwsh for pwsh_persistent session".clone()),
-    }
+    Result.Ok(pwsh_persistent.Session {
+        child: Option.None,
+        cwd: resolved.clone(),
+        root: resolved,
+        id,
+        binary: binary.clone(),
+        dead: false,
+        counter: 0u64,
+        env: Vec.new(),
+    })
 }
 
-/// Consumes a session: aborts the process group (shell plus any
-/// background jobs) and reaps the child. Safe on dead sessions.
+/// Consumes a session. Snapshot sessions own no process, so this is a
+/// no-op for them; a legacy child handle, when present, is aborted.
 /// Every session must be closed exactly once by its owner.
 pub fn pwsh_persistent.close(move s: pwsh_persistent.Session) needs { std.sys.Process } {
-    let pwsh_persistent.Session { child, cwd: _cwd, root: _root, id: _id, binary: _binary, dead: _dead, counter: _counter } = move s
+    let pwsh_persistent.Session { child, cwd: _cwd, root: _root, id: _id, binary: _binary, dead: _dead, counter: _counter, env: _env } = move s
     match move child {
         .Some(c) => std.sys.IoChild.abort(move c),
         .None => (),
     }
 }
 
-/// Runs one command in the session. `workdir` (when non-empty) must
-/// resolve inside `root` (empty root falls back to the session root)
-/// and is applied with a `Set-Location -LiteralPath` prefix line; an
-/// empty workdir keeps the shell's current directory, which is the
-/// persistence point. Returned session: alive after a marker answer,
-/// dead (child aborted) after timeout, shell exit, or infra failure.
+/// Runs one command as a fresh pwsh process seeded from the session
+/// snapshot. `workdir` (when non-empty) must resolve inside `root`
+/// (empty root falls back to the session root) and overrides the
+/// persisted cwd for this run; an empty workdir keeps the persisted
+/// cwd. The trailer dumps cwd + env + exit code between random
+/// markers; the parsed snapshot becomes the replacement session.
+/// Timeout/spawn/infra/missing-snapshot (e.g. the command called
+/// `exit`) kills the session (dead flag); later runs answer the
+/// named dead-session error.
 pub fn pwsh_persistent.run_core(
     move session: pwsh_persistent.Session,
     command: str,
@@ -708,7 +627,7 @@ pub fn pwsh_persistent.run_core(
     timeout_ms: u64,
     workdir: str,
     root: str,
-) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let root_eff: str = if root.len() > 0u64 { root.clone() } else { session.root.clone() }
     if command.len() == 0u64 {
         return (pwsh_persistent.err_outcome("Error: command is required"), session)
@@ -728,101 +647,98 @@ pub fn pwsh_persistent.run_core(
             .Ok(p) => p,
         }
     }
-    let marker: str = pwsh_persistent.marker_for(pwsh_persistent.random_marker_token(session.counter.clone()))
-    let script: str = ""
-    if resolved_wd.len() > 0u64 {
-        script.push("Set-Location -LiteralPath ")
-        script.push(pwsh_persistent.ps_quote(resolved_wd.clone()))
-        script.push("\n")
+    let start_cwd: str = if resolved_wd.len() > 0u64 {
+        resolved_wd.clone()
+    } else if session.cwd.len() > 0u64 {
+        session.cwd.clone()
+    } else if session.root.len() > 0u64 {
+        session.root.clone()
+    } else {
+        root_eff.clone()
     }
+    let binary: str = if session.binary.len() > 0u64 {
+        session.binary.clone()
+    } else {
+        match pwsh.resolve_binary() {
+            .Err(message) => return (pwsh_persistent.err_outcome(message.clone()), session),
+            .Ok(b) => b,
+        }
+    }
+    let marker: str = pwsh_persistent.marker_for(pwsh_persistent.random_marker_token(session.counter.clone()))
+    let start_marker: str = pwsh_persistent.snapshot_start(marker.clone())
+    let end_marker: str = pwsh_persistent.snapshot_end(marker.clone())
+    let script: str = "Set-Location -LiteralPath "
+    script.push(pwsh_persistent.ps_quote(start_cwd.clone()))
+    script.push("\n")
+    script.push(pwsh_persistent.env_restore_lines(session.env.clone()))
     script.push(command.clone())
     if !command.ends_with("\n") {
         script.push("\n")
     }
+    script.push("$$__dshb_code = $$LASTEXITCODE\n")
     script.push("Write-Output \"")
-    script.push(marker.clone())
-    script.push(":$$LASTEXITCODE\"\n")
+    script.push(start_marker.clone())
+    script.push("\"\n")
+    script.push("Write-Output \"CWD:$$((Get-Location).Path)\"\n")
+    script.push("Get-ChildItem Env: | ForEach-Object { Write-Output \"ENV:$$($$_.Name)=$$($$_.Value)\" }\n")
+    script.push("Write-Output \"")
+    script.push(end_marker.clone())
+    script.push(":$$__dshb_code\"\n")
     let next_counter: u64 = session.counter + 1u64
-    let pwsh_persistent.Session { child, cwd, id, binary, root: sess_root, dead: _dead, counter: _counter } = move session
+    let argv: Vec<str> = pwsh.argv_for(binary.clone(), script.clone())
+    let r: subprocess.Result = subprocess.run_argv_simple(argv.clone(), start_cwd.clone(), limit_ms)
+    let pwsh_persistent.Session { child, cwd: _old_cwd, id, binary: _sess_binary, root: sess_root, dead: _dead, counter: _counter, env: _old_env } = move session
     match move child {
-        .None => (
-            pwsh_persistent.dead_outcome(),
-            pwsh_persistent.Session { child: Option.None, cwd: cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: _counter },
-        ),
-        .Some(c) => {
-            let r: (str, str, str, i64, bool, u64, u64) = pwsh_persistent.run_on_child(mut c, script.clone(), marker.clone(), limit_ms)
-            let kind: str = r.0.clone()
-            let timed_out: bool = r.4
-            let truncated: bool = r.5 > subprocess.STREAM_CAP_BYTES || r.6 > subprocess.STREAM_CAP_BYTES
-            let text: str = tools.render_bash(r.1.clone(), r.2.clone(), r.3, 0u64, timed_out, false, limit_ms)
-            let is_error: bool = false
-            if kind == "timeout" {
-                text.push("[pwsh session timed out and was killed; the session is dead]\n")
-            } else if kind == "exited" {
-                if !text.ends_with("\n") {
-                    text.push("\n")
-                }
-                text.push("[pwsh session ended: shell exited]\n")
-            } else if kind == "infra" {
-                if !text.ends_with("\n") {
-                    text.push("\n")
-                }
-                text.push("[pwsh session died: io error]\n")
-                is_error = true
-            }
-            if truncated && root_eff.len() > 0u64 {
-                let content: str = r.1.clone()
-                if r.2.len() > 0u64 {
-                    if content.len() > 0u64 && !content.ends_with("\n") {
-                        content.push("\n")
-                    }
-                    content.push("[stderr]\n")
-                    content.push(r.2.clone())
-                }
-                match tools.write_spill(root_eff.clone(), content.clone()) {
-                    .Some(rel) => {
-                        let n_bytes: u64 = content.len()
-                        if !text.ends_with("\n") {
-                            text.push("\n")
-                        }
-                        text.push("[spilled: ${rel} (${n_bytes} bytes)]")
-                    },
-                    .None => (),
-                }
-            }
-            let new_cwd: str = if resolved_wd.len() > 0u64 { resolved_wd.clone() } else { cwd.clone() }
-            let outcome: tools.Outcome = tools.Outcome { text, is_error }
-            if kind == "marker" {
-                (
-                    outcome,
-                    pwsh_persistent.Session {
-                        child: Option.Some { value: move c },
-                        cwd: new_cwd,
-                        root: sess_root.clone(),
-                        id: id.clone(),
-                        binary: binary.clone(),
-                        dead: false,
-                        counter: next_counter,
-                    },
-                )
-            } else {
-                std.sys.IoChild.abort(move c)
-                (
-                    outcome,
-                    pwsh_persistent.Session {
-                        child: Option.None,
-                        cwd: new_cwd,
-                        root: sess_root.clone(),
-                        id: id.clone(),
-                        binary: binary.clone(),
-                        dead: true,
-                        counter: next_counter,
-                    },
-                )
-            }
-        },
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
     }
+    if r.error == "spawn" {
+        return (pwsh_persistent.err_outcome("Error: cannot spawn pwsh for command"), (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+    }
+    if r.error == "infra" {
+        return (pwsh_persistent.err_outcome("Error: command execution failed"), (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+    }
+    let (found, code, snap_cwd, snap_env): (bool, i64, str, Vec<str>) = pwsh_persistent.parse_snapshot(r.stdout_render.clone(), start_marker.clone(), end_marker.clone())
+    let stdout_clean: str = if found {
+        pwsh_persistent.strip_snapshot(r.stdout_render.clone(), start_marker.clone(), end_marker.clone())
+    } else {
+        r.stdout_render.clone()
+    }
+    if r.timed_out {
+        let text: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), r.exit_code, r.signal, true, false, limit_ms)
+        text.push("[pwsh session timed out and was killed; the session is dead]\n")
+        return (tools.Outcome { text, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+    }
+    if !found {
+        // No snapshot trailer: the command exited the shell itself
+        // (e.g. `exit`), or pwsh died mid-run. Session ends here.
+        let text2: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), r.exit_code, r.signal, false, false, limit_ms)
+        if !text2.ends_with("\n") {
+            text2.push("\n")
+        }
+        text2.push("[pwsh session ended: shell exited]\n")
+        return (tools.Outcome { text: text2, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: start_cwd.clone(), root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: true, counter: next_counter, env: Vec.new() }))
+    }
+    let text3: str = tools.render_bash(stdout_clean.clone(), r.stderr_render.clone(), code, 0u64, false, false, limit_ms)
+    let new_cwd: str = if snap_cwd.len() > 0u64 { snap_cwd.clone() } else { start_cwd.clone() }
+    let truncated: bool = r.truncated
+    let outcome_text: str = text3.clone()
+    if truncated && root_eff.len() > 0u64 {
+        let content: str = stdout_clean.clone()
+        match tools.write_spill(root_eff.clone(), content.clone()) {
+            .Some(rel) => {
+                let n_bytes: u64 = content.len()
+                if !outcome_text.ends_with("\n") {
+                    outcome_text.push("\n")
+                }
+                outcome_text.push("[spilled: ${rel} (${n_bytes} bytes)]")
+            },
+            .None => (),
+        }
+    }
+    (tools.Outcome { text: outcome_text, is_error: false }, (pwsh_persistent.Session { child: Option.None, cwd: new_cwd, root: sess_root.clone(), id: id.clone(), binary: binary.clone(), dead: false, counter: next_counter, env: snap_env }))
 }
+
 
 priv fn pwsh_persistent.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
     try {
@@ -887,7 +803,7 @@ pub fn pwsh_persistent.run_with_session(
     move session: pwsh_persistent.Session,
     args_json: str,
     root: str,
-) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (tools.Outcome, pwsh_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     match pwsh_persistent.parse_args(args_json.clone()) {
         .Err(message) => (pwsh_persistent.err_outcome(message.clone()), session),
         .Ok(p) => pwsh_persistent.run_core(move session, p.command.clone(), p.description.clone(), p.timeout_ms, p.workdir.clone(), root.clone()),
