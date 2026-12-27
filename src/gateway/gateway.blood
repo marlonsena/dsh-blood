@@ -1316,6 +1316,12 @@ pub struct gateway.WsStream {
     pub endpoint: str = "",
     pub session_path: str = "",
     pub last_seq: u64 = 0u64,
+    /// Byte offset into session_path already tailed (frame boundary
+    /// after the snapshot / last poll). Polls read only the suffix
+    /// from here; reset to the new EOF whenever the offset stops
+    /// being a boundary (torn/truncated file), with the seq filter
+    /// below still guarding against re-sends.
+    pub byte_offset: u64 = 0u64,
 }
 
 priv fn gateway.ws_send_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
@@ -1408,7 +1414,14 @@ priv fn gateway.handle_mux_text(
                     return (streams.clone(), true)
                 },
             }
-            let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+            let snap: (Vec<str>, u64, bool) = (Vec.new(), 0u64, false)
+            try {
+                snap = session.read_lines_from_byte(info.path.clone(), 0u64)?
+            } catch {
+                std.sys.IoError { .. } => snap = (gateway.read_session_lines(info.path.clone()), session.file_byte_len(info.path.clone()), false),
+                std.Malformed { .. } => snap = (gateway.read_session_lines(info.path.clone()), session.file_byte_len(info.path.clone()), false),
+            }
+            let lines: Vec<str> = snap.0
             let (records, has_more, _kept, max_seq): (str, bool, u64, u64) = gateway.records_json(lines, u64.MAX, 0u64, false, 100000u64)
             let value: str = "{\"type\":\"snapshot\",\"header\":"
             value.push(gateway.header_json(info.clone()))
@@ -1424,21 +1437,21 @@ priv fn gateway.handle_mux_text(
             if !gateway.ws_send_item(fd, stream_id.clone(), value.clone()) {
                 return (streams.clone(), false)
             }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: info.path.clone(), last_seq: max_seq })
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: info.path.clone(), last_seq: max_seq, byte_offset: snap.1 })
             (streams.clone(), true)
         },
         "session/control" => {
             if !gateway.ws_send_item(fd, stream_id.clone(), "{\"type\":\"snapshot\",\"cursor\":0,\"sessions\":[]}") {
                 return (streams.clone(), false)
             }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64 })
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
             (streams.clone(), true)
         },
         "workspace/follow" => {
             if !gateway.ws_send_item(fd, stream_id.clone(), "{\"type\":\"snapshot\",\"workspaceId\":\"default\",\"sessions\":[]}") {
                 return (streams.clone(), false)
             }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64 })
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
             (streams.clone(), true)
         },
         "$$events" => {
@@ -1448,7 +1461,7 @@ priv fn gateway.handle_mux_text(
             if !gateway.ws_send_item(fd, stream_id.clone(), value.clone()) {
                 return (streams.clone(), false)
             }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64 })
+            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
             (streams.clone(), true)
         },
         _ => {
@@ -1471,8 +1484,22 @@ priv fn gateway.tail_streams(cfg: gateway.Config, fd: std.os.Fd, streams: Vec<ga
             out.push(st.clone())
             continue
         }
-        let lines: Vec<str> = gateway.read_session_lines(st.session_path.clone())
-        let i: u64 = 1u64
+        // Suffix-only poll: decode just the frames appended since the
+        // last poll (tracked as a byte offset on the stream). When the
+        // offset is no longer a frame boundary (file truncated/torn),
+        // read_lines_from_byte returns the whole file unapplied; the
+        // seq filter below prevents duplicates and the offset resets
+        // to the new EOF either way.
+        let lines: Vec<str> = Vec.new()
+        try {
+            let got: (Vec<str>, u64, bool) = session.read_lines_from_byte(st.session_path.clone(), st.byte_offset)?
+            lines = got.0
+            st.byte_offset = got.1
+        } catch {
+            std.sys.IoError { .. } => (),
+            std.Malformed { .. } => (),
+        }
+        let i: u64 = 0u64
         while i < lines.len() {
             let line: str = lines.get(i) ?? ""
             i = i + 1u64

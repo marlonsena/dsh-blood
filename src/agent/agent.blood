@@ -909,6 +909,30 @@ pub fn agent.lineq_poll(policy: agent.ApprovalPolicy) -> (agent.ApprovalPolicy, 
     (policy, 0u64)
 }
 
+/// Adaptive reader-poll backoff (pure): next sleep slice in ms after
+/// one `lineq_poll` round. `got_data` (a line was delivered, or a
+/// buffered line was dispatched) resets to the 2 ms floor at once, so
+/// spawn+initialize and the first post-idle line stay snappy; each
+/// empty poll doubles the slice up to the 50 ms cap, which cuts idle
+/// poll syscall rate ~5x versus a flat 10 ms loop without pushing
+/// worst-case line pickup past ~50 ms. Cancel during an active turn
+/// is unaffected: it rides the transport cancel token / sentinel
+/// checks, not this main-loop slice. The permission-consult loop
+/// keeps its own flat 10 ms deadline cadence.
+pub fn agent.poll_backoff_next(current_ms: i64, got_data: bool) -> i64 {
+    if got_data {
+        return 2i64
+    }
+    let doubled: i64 = current_ms * 2i64
+    if doubled > 50i64 {
+        50i64
+    } else if doubled < 2i64 {
+        2i64
+    } else {
+        doubled
+    }
+}
+
 /// Args summary shown to the approver: the raw arguments JSON truncated
 /// to 200 bytes (display only; execution always uses the full string).
 pub fn agent.args_summary(call: wire.ToolCall) -> str {
@@ -3331,20 +3355,51 @@ priv fn agent.run_once_impl(
     // prior log and re-derive plan mode from tool results so a resumed
     // session keeps its mode (model-visible implies logged: the state
     // comes only from already-logged tool results).
+    //
+    // Streaming derivation (perf-session-fix): walk the log frame by
+    // frame via [[session.LineCursor]] and fold ONLY tool/result lines
+    // (cheap substring prefilter first), retaining just the current
+    // entry plus the two derived states. The previous bulk path
+    // retained every line, every parsed JSON value, and a clone of
+    // every entry per turn - peak memory O(history) throwing away
+    // almost all of it, since both derives are last-machine-line-wins.
+    // Per result, a sentinel probe preserves the exact bulk semantics:
+    // derive([sentinel_render, text]) yields the sentinel state iff the
+    // text carried no parseable machine line (then the prior derived
+    // state stands), else that line's state. The sentinel states are
+    // unreachable from real tool output in practice (astronomical step
+    // counters and a marker objective); a result literally encoding a
+    // sentinel state would be treated as "no machine line".
     if append {
-        let prior_lines: Vec<str> = session.read_lines(writer.path.clone())?
-        let folded: session.DerivedHistory = session.fold_lines(prior_lines)
-        let results: Vec<str> = Vec.new()
-        let idx: u64 = 0u64
-        while idx < folded.entries.len() {
-            let entry: session.Entry = folded.entries.get_cloned(idx) ?? session.Entry {}
-            if entry.kind.clone() == "tool_result" && !entry.is_error {
-                results.push(entry.text.clone())
+        let cursor_pair: (session.LineCursor, bool) = session.line_cursor_from_byte(writer.path.clone(), 0u64)?
+        let cursor: session.LineCursor = cursor_pair.0
+        let plan_sentinel: plan.PlanState = plan.PlanState { mode: plan.MODE_PLAN.clone(), plan_text: "__stream_sentinel__".clone(), step: 987654321u64 }
+        let goal_sentinel: goal.GoalState = goal.GoalState { objective: "__stream_sentinel__".clone(), status: goal.STATUS_ACTIVE.clone(), rounds: 987654u64, max_rounds: 987655u64 }
+        let plan_sentinel_render: str = plan.render(plan_sentinel.clone())
+        let goal_sentinel_render: str = goal.render(goal_sentinel.clone())
+        let derived_plan: plan.PlanState = plan.PlanState {}
+        let derived_goal: goal.GoalState = goal.GoalState {}
+        let goal_was_none: bool = policy.goal_state.status.clone() == "none"
+        let step: (str, bool) = cursor.next_line()
+        while step.1 {
+            let line: str = step.0.clone()
+            if line.contains("\"tool/result\"") {
+                let (entry, counted, _unknown): (session.Entry, bool, bool) = session.fold_one_line(line.clone())
+                if counted && entry.kind.clone() == "tool_result" && !entry.is_error {
+                    let cand_plan: plan.PlanState = plan.derive_from_results([plan_sentinel_render.clone(), entry.text.clone()].to_vec())
+                    if !plan.equal(cand_plan.clone(), plan_sentinel.clone()) {
+                        derived_plan = cand_plan.clone()
+                    }
+                    let cand_goal: goal.GoalState = goal.derive_from_results([goal_sentinel_render.clone(), entry.text.clone()].to_vec())
+                    if !goal.equal(cand_goal.clone(), goal_sentinel.clone()) {
+                        derived_goal = cand_goal.clone()
+                    }
+                }
             }
-            idx = idx + 1u64
+            step = cursor.next_line()
         }
-        policy.plan_state = plan.derive_from_results(results.clone())
-        // Goal-state derivation (phase 4): same folded non-error tool
+        policy.plan_state = derived_plan.clone()
+        // Goal-state derivation (phase 4): same streamed non-error tool
         // results, but ONLY while the in-memory state is still
         // `none`. Once a goal tool has run in this process,
         // policy.goal_state is authoritative (dispatch assigns each
@@ -3354,8 +3409,8 @@ priv fn agent.run_once_impl(
         // record_round bump itself is never logged, so after a
         // process restart the derived rounds are those of the last
         // goal tool result.
-        if policy.goal_state.status.clone() == "none" {
-            policy.goal_state = goal.derive_from_results(results.clone())
+        if goal_was_none {
+            policy.goal_state = derived_goal.clone()
         }
     }
     // Goal round admission (phase 4): at turn start (after the
@@ -4217,6 +4272,18 @@ test "consult with permission timeout env 0 keeps the wait-forever compat path" 
             assert p1.next_request_id == 2u64
         }
     }
+}
+
+test "poll backoff doubles from the 2ms floor to the 50ms cap and resets on data" {
+    assert agent.poll_backoff_next(2i64, false) == 4i64
+    assert agent.poll_backoff_next(4i64, false) == 8i64
+    assert agent.poll_backoff_next(8i64, false) == 16i64
+    assert agent.poll_backoff_next(16i64, false) == 32i64
+    assert agent.poll_backoff_next(32i64, false) == 50i64
+    assert agent.poll_backoff_next(50i64, false) == 50i64
+    assert agent.poll_backoff_next(50i64, true) == 2i64
+    assert agent.poll_backoff_next(2i64, true) == 2i64
+    assert agent.poll_backoff_next(0i64, false) == 2i64
 }
 
 test "line queue poll delivers reader lines by cursor, sees cancel sentinel and eof" {

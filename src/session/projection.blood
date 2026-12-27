@@ -346,6 +346,24 @@ pub fn session.fold_values(values: Vec<std.json.Value>) -> session.DerivedHistor
     h
 }
 
+/// Folds ONE raw log line (for streaming callers that walk a session
+/// file frame by frame and must not retain the whole history):
+/// returns (entry, counted, unknown) with the same semantics as the
+/// bulk fold - header and blank lines are uncounted, unparseable lines
+/// report counted=false with the raw type empty. Pure.
+pub fn session.fold_one_line(line: str) -> (session.Entry, bool, bool) {
+    if line.trim().len() == 0u64 {
+        return (session.Entry {}, false, false)
+    }
+    match try std.json.decode<std.json.Value>(line.clone()) {
+        .Ok(v) => match v.clone() {
+            .Object { .. } => session.fold_one(v.clone()),
+            _ => (session.Entry {}, false, true),
+        },
+        .Err(_) => (session.Entry {}, false, true),
+    }
+}
+
 /// Folds raw session lines (JSONL text, header first). Blank lines are
 /// ignored; unparseable lines bump malformed_count. Pure.
 pub fn session.fold_lines(lines: Vec<str>) -> session.DerivedHistory {
@@ -471,4 +489,19 @@ test "fold empty and header-only inputs are zeroed" {
     assert head.event_count == 0u64
     assert head.entries.len() == 0u64
     assert head.unknown_count == 0u64
+}
+
+test "fold_one_line matches the bulk fold per line" {
+    let (hdr_e, hdr_counted, _u1): (session.Entry, bool, bool) = session.fold_one_line("{\"type\":\"session\",\"version\":4,\"id\":\"s1\"}".clone())
+    assert !hdr_counted
+    assert hdr_e.kind == "other"
+    let (tr_e, tr_counted, _u2): (session.Entry, bool, bool) = session.fold_one_line("{\"type\":\"tool/result\",\"seq\":6,\"time\":16,\"data\":{\"turn\":1,\"message\":{\"toolCallId\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"body\"}],\"isError\":false}}}".clone())
+    assert tr_counted
+    assert tr_e.kind == "tool_result"
+    assert tr_e.text == "body"
+    assert tr_e.seq == 6u64
+    let (_bad_e, bad_counted, _u3): (session.Entry, bool, bool) = session.fold_one_line("not json".clone())
+    assert !bad_counted
+    let (_blank_e, blank_counted, _u4): (session.Entry, bool, bool) = session.fold_one_line("".clone())
+    assert !blank_counted
 }

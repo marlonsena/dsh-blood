@@ -256,6 +256,26 @@ priv fn session_query.haystack(e: session.Entry) -> str {
 /// the session title line (`<session_id> "<title>"`) when that session
 /// produced a hit. Unreadable sessions are skipped and counted in the
 /// footer. An empty query is a named error.
+///
+/// Prefilter (perf): raw lines are substring-checked first
+/// (case-insensitive, needle upper-cased once by the caller) and only
+/// candidate lines are folded. Entry seq attribution is unaffected:
+/// an entry's seq comes from its own envelope `seq` field, not its
+/// position in the fold, so folding the candidate subset yields the
+/// same entries for those lines. A session with no candidate line
+/// cannot produce a hit and skips the fold entirely. The title still
+/// comes from a full fold (`title_from_lines`) but only for sessions
+/// that produced a hit.
+priv fn session_query.prefilter_lines(lines: Vec<str>, needle_upper: str) -> Vec<str> {
+    let cand: Vec<str> = Vec.new()
+    for line in lines.clone() {
+        if std.text.ascii_upper_str(line.clone()).contains(needle_upper.clone()) {
+            cand.push(line.clone())
+        }
+    }
+    cand
+}
+
 pub fn session_query.search_at(root: str, query: str, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
     if query.trim().len() == 0u64 {
         return session_query.err_outcome("Error: session_search query is required (field 'query' must be a non-empty string)")
@@ -288,7 +308,11 @@ pub fn session_query.search_at(root: str, query: str, limit: u64) -> tools.Outco
             skipped = skipped + 1u64
             continue
         }
-        let folded: session.DerivedHistory = session.fold_lines(lines.clone())
+        let cand: Vec<str> = session_query.prefilter_lines(lines.clone(), needle.clone())
+        if cand.len() == 0u64 {
+            continue
+        }
+        let folded: session.DerivedHistory = session.fold_lines(cand.clone())
         let sid: str = session_query.session_id_of(path.clone(), lines.clone())
         let buf: str = ""
         let buf_hits: u64 = 0u64
@@ -303,7 +327,7 @@ pub fn session_query.search_at(root: str, query: str, limit: u64) -> tools.Outco
             }
         }
         if buf_hits > 0u64 {
-            out.push("${sid} \"${session.derive_title(folded.clone())}\"\n")
+            out.push("${sid} \"${session.title_from_lines(lines.clone())}\"\n")
             out.push(buf.clone())
             hits = hits + buf_hits
             if hits >= cap {
@@ -615,6 +639,22 @@ test "session_search hits case-insensitively with title and footer" {
         assert blank.is_error
         assert blank.text.contains("'query' must be non-empty")
     }
+}
+
+test "session_search prefilter keeps only case-insensitive raw-line candidates" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"session\",\"id\":\"s1\"}")
+    lines.push("{\"seq\":0,\"text\":\"Fix the Login Bug please\"}")
+    lines.push("{\"seq\":1,\"text\":\"completely different\"}")
+    lines.push("{\"seq\":2,\"text\":\"another LOGIN here\"}")
+    let cand: Vec<str> = session_query.prefilter_lines(lines.clone(), std.text.ascii_upper_str("login"))
+    assert cand.len() == 2u64
+    assert (cand.get_cloned(0u64) ?? "").contains("Login Bug")
+    assert (cand.get_cloned(1u64) ?? "").contains("LOGIN here")
+    let miss: Vec<str> = session_query.prefilter_lines(lines.clone(), std.text.ascii_upper_str("zzzznope"))
+    assert miss.len() == 0u64
+    let empty_cand: Vec<str> = session_query.prefilter_lines(Vec.new(), std.text.ascii_upper_str("login"))
+    assert empty_cand.len() == 0u64
 }
 
 test "session_search limit caps hits and flags truncation" {

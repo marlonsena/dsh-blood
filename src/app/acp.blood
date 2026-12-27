@@ -452,19 +452,25 @@ priv fn has_nonempty_list(v: std.json.Value, key: str) -> bool {
     }
 }
 
-/// Line count of the existing session file for `id` (0 when absent or
-/// unreadable): the replay offset for the prompt about to append, so
-/// a multi-prompt session replays only the current prompt's events.
-priv fn existing_line_count(root: str, cwd: str, id: str) -> u64 needs { std.sys.Fs } {
-    let got: Option<Vec<str>> = try {
-        Option.Some { value: session.read_lines(session.session_path(root, cwd.clone(), id.clone()))? }
+/// Replay cursor of the existing session file for `id`: (byte offset,
+/// has_seq, last seq) captured before the prompt appends, so a
+/// multi-prompt session replays only the current prompt's events.
+/// Cheap by construction: one stat plus a header-walk to the last
+/// frame (see [[session.last_envelope_seq]]); the previous line-count
+/// path decoded the whole file just to count lines, on every prompt.
+/// (0, false, 0) when the file is absent or unreadable.
+priv fn existing_replay_cursor(root: str, cwd: str, id: str) -> (u64, bool, u64) needs { std.sys.Fs } {
+    let path: str = session.session_path(root, cwd.clone(), id.clone())
+    let offset: u64 = session.file_byte_len(path.clone())
+    let got: Option<(bool, u64)> = try {
+        Option.Some { value: session.last_envelope_seq(path.clone())? }
     } catch {
         std.sys.IoError { .. } => Option.None,
         std.Malformed { .. } => Option.None,
     }
     match got {
-        .Some(lines) => lines.len(),
-        .None => 0u64,
+        .Some(pair) => (offset, pair.0, pair.1),
+        .None => (offset, false, 0u64),
     }
 }
 
@@ -486,27 +492,49 @@ priv fn session_title(root: str, cwd: str, id: str) -> (bool, str) needs { std.s
     }
 }
 
-/// Replays one finished prompt's committed session events (from log
-/// line `from_line`, the offset captured before the prompt appended)
-/// as ACP updates, in log order, and derives the stop reason from
-/// the `turn/end` event.
+/// Replays one finished prompt's committed session events as ACP
+/// updates, in log order, and derives the stop reason from the
+/// `turn/end` event. Reads only the byte suffix appended since
+/// `byte_offset` (skipped frames are header-walked, never
+/// decompressed); when the offset stopped being a frame boundary
+/// (torn-tail truncation during the run), falls back to the whole
+/// file filtered by `seq > before_seq`.
 priv fn updates_from_log(
     root: str,
     cwd: str,
     internal_id: str,
     session_id: str,
-    from_line: u64,
+    byte_offset: u64,
+    has_before_seq: bool,
+    before_seq: u64,
 ) -> (Vec<str>, str) needs { std.sys.Fs } {
     let lines: Vec<str> = Vec.new()
     let failed: bool = false
+    let applied: bool = false
     try {
-        lines = session.read_lines(session.session_path(root, cwd.clone(), internal_id.clone()))?
+        let got: (Vec<str>, u64, bool) = session.read_lines_from_byte(session.session_path(root, cwd.clone(), internal_id.clone()), byte_offset)?
+        lines = got.0
+        applied = got.2
     } catch {
         std.sys.IoError { .. } => failed = true,
         std.Malformed { .. } => failed = true,
     }
     let _ = failed
-    acp.updates_from_lines(lines, session_id, from_line)
+    if applied {
+        return acp.updates_from_lines(lines.clone(), session_id, 0u64)
+    }
+    let kept: Vec<str> = Vec.new()
+    for line in lines.clone() {
+        if has_before_seq {
+            let (has_seq, seq): (bool, u64) = session.parse_envelope_seq(line.clone())
+            if has_seq && seq > before_seq {
+                kept.push(line.clone())
+            }
+        } else {
+            kept.push(line.clone())
+        }
+    }
+    acp.updates_from_lines(kept, session_id, 0u64)
 }
 
 /// Pure replay core over decoded log lines. Primary shapes are v4:
@@ -731,7 +759,7 @@ priv fn run_prompt(
         return (out, pol)
     }
     let internal_id: str = rec.session_id.clone()
-    let from_line: u64 = acp.existing_line_count(s.root.clone(), rec.cwd.clone(), internal_id.clone())
+    let (byte_offset, has_before_seq, before_seq): (u64, bool, u64) = acp.existing_replay_cursor(s.root.clone(), rec.cwd.clone(), internal_id.clone())
     let done_text: str = ""
     let err_msg: str = ""
     let cancelled_call: bool = false
@@ -778,7 +806,9 @@ priv fn run_prompt(
         rec.cwd.clone(),
         internal_id.clone(),
         rec.session_id.clone(),
-        from_line,
+        byte_offset,
+        has_before_seq,
+        before_seq,
     )
     for line in updates {
         out.push(line.clone())
@@ -1146,14 +1176,27 @@ priv fn acp.is_cancel_line(line: str) -> bool {
     }
 }
 
-/// Publishes one queue file at 0600: `open_mode_os` CreateNew with mode
-/// bits at creation plus an explicit `set_file_mode`, mirroring
-/// transport's `write_private_file` (the queue lives under a 0700 dir
-/// from `ensure_queue_dir`, and lines can carry prompts/answers).
-/// The `cancel`/`eof` sentinels are presence-only, so a second publish
-/// of the same sentinel (Exists) is success, not failure.
+/// Publishes one queue file at 0600: writes `${path}.part` via
+/// `open_mode_os` CreateNew with mode bits at creation plus an
+/// explicit `set_file_mode` (mirroring transport's
+/// `write_private_file`; the queue lives under a 0700 dir from
+/// `ensure_queue_dir`, and lines can carry prompts/answers), then
+/// renames it into place so consumers only ever observe complete
+/// files. The `cancel`/`eof` sentinels are presence-only, so a second
+/// publish of the same sentinel (Exists) is success, not failure.
 priv fn acp.reader_write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
-    let fd: std.os.Fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.CreateNew, 384u32) {
+    // Atomic publish via temp+rename (perf-fix adjacency): the file
+    // was previously created at its final path and THEN written, so
+    // a fast consumer poll could observe (and consume) an empty or
+    // partial line file. That race pre-existed at the flat 10 ms
+    // poll; the adaptive backoff's 2 ms floor right after dispatch
+    // (exactly when the client sends the next line) widened the
+    // window enough to flake stress_session with lost prompts.
+    // Writing `${path}.part` and renaming keeps the consumer-visible
+    // invariant "a present .line file is complete" without touching
+    // lineq_poll's consumption semantics (blank lines included).
+    let tmp_path: str = "${path}.part"
+    let fd: std.os.Fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path.clone()), std.sys.OpenHow.CreateNew, 384u32) {
         .Ok(fd) => fd,
         .Err(e) => {
             if e.kind is std.sys.IoKind.Exists && (path.ends_with("/cancel") || path.ends_with("/eof")) {
@@ -1168,6 +1211,10 @@ priv fn acp.reader_write_file(path: str, text: str) -> bool needs { std.sys.Fs }
     }
     if !mode_ok {
         std.sys.Fs.close_quiet(move fd)
+        match try std.sys.Fs.remove(tmp_path.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
         return false
     }
     let written: bool = match try std.sys.Fs.write_all(fd, std.bytes.of_str(text.clone()).view_of()) {
@@ -1175,7 +1222,23 @@ priv fn acp.reader_write_file(path: str, text: str) -> bool needs { std.sys.Fs }
         .Err(_) => false,
     }
     std.sys.Fs.close_quiet(move fd)
-    written
+    if !written {
+        match try std.sys.Fs.remove(tmp_path.clone()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        return false
+    }
+    match try std.sys.Fs.rename(tmp_path.clone(), path.clone()) {
+        .Ok(_) => true,
+        .Err(_) => {
+            match try std.sys.Fs.remove(tmp_path.clone()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            path.ends_with("/cancel") || path.ends_with("/eof")
+        },
+    }
 }
 
 /// Concurrent stdin reader: the SOLE Stdio reader in ACP mode. It
@@ -1330,6 +1393,12 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
     // lands at the join/cleanup below so the reader handle is
     // consumed exactly once on every path.
     let exit_code: u8 = 2u8
+    // Adaptive reader-poll slice (ms): starts at the 2 ms floor so
+    // spawn+initialize does not wait a full poll quantum for the
+    // first line, doubles on each empty poll up to 50 ms (idle CPU),
+    // and resets to 2 ms the moment data arrives (see
+    // [[agent.poll_backoff_next]]).
+    let poll_ms: i64 = 2i64
     while exit_code == 2u8 {
         let (lines, rest): (Vec<str>, std.bytes.Bytes) = acp.drain_lines(srv.policy.stdin_buf.clone())
         if lines.len() == 0u64 {
@@ -1341,6 +1410,7 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
                 let (pol2, kind): (agent.ApprovalPolicy, u64) = agent.lineq_poll(srv.policy.clone())
                 srv.policy = pol2
                 if kind == 1u64 {
+                    poll_ms = 2i64
                     continue
                 }
                 if kind == 3u64 {
@@ -1367,7 +1437,8 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
                     }
                     break
                 }
-                std.time.sleep(std.time.millis(10i64))
+                std.time.sleep(std.time.millis(poll_ms))
+                poll_ms = agent.poll_backoff_next(poll_ms, false)
                 continue
             }
             let buf: std.bytes.Bytes = srv.policy.stdin_buf.clone()
@@ -1400,6 +1471,9 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
             }
             continue
         }
+        // Data arrived and is about to dispatch: reset the idle
+        // backoff so the next empty wait starts snappy again.
+        poll_ms = 2i64
         // Keep the partial tail plus every line after the first in the
         // shared buffer, then dispatch exactly one line. A prompt turn
         // may consume buffered lines (permission responses, cancels)
