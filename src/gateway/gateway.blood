@@ -6,63 +6,46 @@
 /// derivation are implemented here over std.sys.Net + std.crypto.sha1
 /// + std.enc.base64, all exercised by the pure tests below.
 ///
-/// Concurrency limitation (v1, unchanged): the accept loop is
-/// single-threaded. HTTP connections are served one at a time and a
-/// WebSocket mux connection is served until it closes, so a parked
-/// mux socket starves unary calls and `session/prompt` (which runs
-/// the agent loop synchronously) blocks the whole gateway.
+/// Concurrency (v2): the serve loop is a cooperative poll loop
+/// (5ms slices) over std.sys.Net non-blocking sockets. Each
+/// gateway session runs in its own `dsh-blood acp` CHILD PROCESS
+/// (spawned by the loop on first prompt, mailbox approval mode):
+/// the agent loop reads Env, which Blood cannot capture into a
+/// thread task in this process (probe-verified, see git history),
+/// so the run path lives in the child where Env is process-local.
+/// The loop accepts, reads, dispatches unary calls, polls child
+/// stdout (NDJSON: session/new, session/prompt, session/update,
+/// prompt responses), scans the approval mailbox into `$events`
+/// waterfalls, tails session files for follow streams, and runs
+/// heartbeats - nothing blocks the loop. A prompt's HTTP
+/// connection stays parked (its response is enqueued when the
+/// child settles the prompt) while every other connection keeps
+/// being served, so GUI approvals round-trip live: the child
+/// consult parks on the mailbox, the loop emits the waterfall on
+/// the open `$$events` stream, and `$$events/result` writes the
+/// mailbox answer the consult is polling. Concurrent prompts on
+/// different sessions run in different child processes.
+/// Remaining limits: still ONE gateway process multiplexing many
+/// sessions (poll-granularity serialization only); `session/list`
+/// `running` stays false (v1 shape); a second prompt on a session
+/// whose child is busy queues in the child slot until the active
+/// prompt settles.
 ///
-/// Approval wiring (phase 5 tail): prompts now run with
-/// `agent.gateway_policy` (never `agent.client_policy`, which
-/// consults Stdio, and no longer `reject_all`). The consult writes
-/// `<session_root>/.approvals/<event-id>.req.json` and polls for the
-/// matching `.res.json`; the mux loop scans the mailbox each pass
+/// Approval wiring: child consults use `agent.gateway_policy`
+/// (mailbox mode via DSH_BLOOD_APPROVAL_MODE=mailbox in acp.blood,
+/// never the stdio client consult). The consult writes
+/// `<session_root>/.approvals/<event-id>.req.json` and polls for
+/// the matching `.res.json`; the loop scans the mailbox each slice
 /// and emits pending requests as `$events` waterfall items
-/// (`approval/request`, spike section 1.3) on the open `$$events`
-/// stream; the unary `$$events/result` RPC routes answers by
+/// (`approval/request`, spike section 1.3) on open `$$events`
+/// streams; the unary `$$events/result` RPC routes answers by
 /// eventId into the result mailbox file. Event ids are
-/// `perm-<session>-<n>-<started_ms>` (timestamped so a stale result
-/// from an earlier run can never answer a later same-counter
-/// request). Timeouts reuse `DSH_BLOOD_PERMISSION_TIMEOUT_S`
-/// semantics: expiry, `next`, `rejected` and malformed answers all
-/// deny by default.
+/// `perm-<session>-<n>-<started_ms>-<nonce>` (nonce + timestamp so
+/// a stale result from an earlier run can never answer a later
+/// same-counter request). Timeouts reuse
+/// `DSH_BLOOD_PERMISSION_TIMEOUT_S` semantics: expiry, `next`,
+/// `rejected` and malformed answers all deny by default.
 ///
-/// BLOCKER (probe-verified 2026-12-26, /tmp/probe1 + /tmp/probe2):
-/// the live GUI round-trip cannot complete yet, because the prompt
-/// run and the mux serving need different threads and Blood will
-/// not spawn them for this run path. `std.sys.Thread.spawn` with a
-/// `.Scheduler`-capped package works in isolation (probe1: child
-/// thread polls a mailbox file while main continues, resumes on the
-/// result), but any entry whose transitive `needs` include
-/// `std.sys.Env` is rejected at check time ("`std.sys.Env` cannot
-/// be captured by a parallel task closure because `std.sys.Env` is
-/// not Shareable") for named entries, closures, and entries that
-/// provide `Env.Snapshot` internally (probe2, three variants).
-/// `std.tasks.PoolTasks` fork has the same shareable-only rule.
-/// Env is confined to one thread by design in this toolchain
-/// (std/sys/host.blood: reading the process environment races a
-/// foreign setenv), and the agent run path reads Env throughout:
-/// transport curl env (`Env.vars()`), tool child-env scrubbing
-/// (bash/pwsh/terminal/lsp), hooks child env, session compression
-/// (`DSH_BLOOD_SESSION_COMPRESSION`), permission timeout. Removing
-/// Env from the run path means pre-resolving every env-derived
-/// value on the main thread and threading plain data through
-/// session/settings/tools/transport: a refactor outside this
-/// phase's write scope. Consequences today, honestly:
-/// - With the mux open (normal GUI state), `session/prompt` HTTP
-///   is not accepted until the mux closes (single-thread loop).
-/// - With the prompt accepted first, the inline run parks in the
-///   consult; the waterfall scan cannot emit (mux loop not
-///   serving) and `$$events/result` cannot be received (its HTTP
-///   connection waits in the backlog) until the permission
-///   timeout denies. A mailbox writer OUTSIDE this process (the
-///   smoke test's seam) can still answer and resume the run.
-/// Unblock path: make the run path Env-free (pre-resolved params)
-/// or Env shareable (snapshot-by-default), then spawn per-connection
-/// and per-prompt threads exactly as probe1 proved; the mailbox,
-/// waterfall scan and result routing above already match that
-/// design with no protocol change. No `.Scheduler` cap is declared
-/// until then (caps follow demonstrated need).
 /// Auth: when DSH_BLOOD_GUI_TOKEN is set, /api/* unary calls need
 /// `Authorization: Bearer <token>` or the `dsh_blood_token` cookie,
 /// and the mux upgrade needs the same (browsers cannot set it on WS,
@@ -146,14 +129,66 @@ pub fn gateway.approvals_dir(cfg: gateway.Config) -> str {
     std.path.join(cfg.session_root.clone(), gateway.APPROVALS_SUBDIR.clone())
 }
 
-/// One prompt run. Carried by value into `prompt_entry`.
-pub struct gateway.PromptJob {
-    pub cfg: gateway.Config = gateway.Config {},
+/// One live `session/follow` stream on a mux connection.
+pub struct gateway.WsStream {
+    pub stream_id: str = "",
+    pub endpoint: str = "",
+    pub session_path: str = "",
     pub session_id: str = "",
-    pub text: str = "",
+    /// Last session-file seq already delivered on this stream.
+    pub last_seq: u64 = 0u64,
+    /// Byte offset into session_path already tailed.
+    pub byte_offset: u64 = 0u64,
+}
+
+/// One accepted connection in the poll loop. `fd` is None only in
+/// dead/placeholder slots (compaction removes them). HTTP conns
+/// are served once and closed after their response flushes;
+/// `parked_*` marks a prompt conn waiting on its acp child
+/// (`parked_prompt_id` 0 = queued behind session/new or an active
+/// prompt on the same session).
+pub struct gateway.Conn {
+    pub fd: Option<std.os.Fd> = Option.None,
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub out_off: u64 = 0u64,
+    pub is_ws: bool = false,
+    pub head_done: bool = false,
+    pub head_len: u64 = 0u64,
+    pub head: gateway.HttpHead = gateway.HttpHead {},
+    pub routed: bool = false,
+    pub close_after_write: bool = false,
+    pub dead: bool = false,
+    pub streams: Vec<gateway.WsStream> = Vec.new(),
+    pub sent_waterfalls: Vec<str> = Vec.new(),
+    pub reassembler: gateway.WsReassembler = gateway.WsReassembler {},
+    pub last_ping_ms: u64 = 0u64,
+    pub ping_outstanding: bool = false,
+    pub missed_pings: u64 = 0u64,
+    pub parked_sid: str = "",
+    pub parked_rpc_id: str = "",
+    pub parked_prompt_id: u64 = 0u64,
+}
+
+/// One gateway session's acp child process slot. Linear via the
+/// IoChild handle (take_at/put_back slot pattern, like the
+/// terminal/lsp registries). `pending_texts` queues prompts that
+/// arrive before `session/new` answers or while a prompt runs.
+pub struct gateway.ChildSess {
+    pub gateway_sid: str = "",
+    /// ACP session id (== gateway_sid when supplied-id new works).
+    pub child_sid: str = "",
     pub cwd: str = "",
-    pub turn_no: u64 = 1u64,
-    pub mailbox_dir: str = "",
+    pub child: Option<std.sys.IoChild> = Option.None,
+    /// Partial NDJSON tail from child stdout.
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub ready: bool = false,
+    pub dead: bool = false,
+    pub prompt_active: bool = false,
+    pub new_id: u64 = 0u64,
+    pub prompt_id: u64 = 0u64,
+    pub next_id: u64 = 1u64,
+    pub pending_texts: Vec<str> = Vec.new(),
 }
 
 // ---------------------------------------------------------------- pure helpers
@@ -896,20 +931,169 @@ priv fn gateway.err_reply(rpc_id: str, code: str, message: str) -> gateway.Reply
     gateway.Reply { status: 200u16, body: gateway.err_envelope(rpc_id.clone(), code.clone(), message.clone()) }
 }
 
-/// Prompt-run entry: executes one turn under the gateway approval
-/// policy. Called inline on the connection thread in the fallback
-/// concurrency model (see header); a run failure is reported on
-/// stderr (and the session log) and the caller still answers the
-/// unary with the accepted shape, matching v1's surface.
-pub fn gateway.prompt_entry(move job: gateway.PromptJob) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let pol: agent.ApprovalPolicy = agent.gateway_policy(job.session_id.clone(), job.mailbox_dir.clone())
-    let (r, _pol): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_appending(
-        job.cfg.api_key.clone(), job.cfg.base_url.clone(), job.cfg.model.clone(), job.cwd.clone(), job.cfg.session_root.clone(), job.session_id.clone(), job.text.clone(), pol, job.turn_no,
-    )
-    match r {
-        .Ok(_) => (),
-        .Err(e) => std.sys.Stdio.eprintln("gateway prompt run failed for session ${job.session_id}: ${agent.render_run_error(e.clone())}\n"),
+priv fn gateway.buf_str_range(buf: std.bytes.Bytes, from: u64, to: u64) -> str {
+    match try buf.to_str_range(from, to) {
+        .Ok(s) => s,
+        .Err(_) => "".clone(),
     }
+}
+
+/// Env entry name (text before the first `=`, or the whole entry).
+/// Pure.
+pub fn gateway.env_name_of(pair: str) -> str {
+    let i: u64 = 0u64
+    while i < pair.len() {
+        if pair.byte(i) == 61u8 {
+            return pair[0u64..i].clone()
+        }
+        i = i + 1u64
+    }
+    pair.clone()
+}
+
+/// `pairs` with `name` set to `value` (existing entries removed;
+/// empty value removes without appending). Pure.
+pub fn gateway.env_pair_set(pairs: Vec<str>, name: str, value: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for p in pairs.clone() {
+        if gateway.env_name_of(p.clone()) != name.clone() {
+            out.push(p.clone())
+        }
+    }
+    if value.len() > 0u64 {
+        let entry: str = "${name}=${value}".clone()
+        out.push(entry)
+    }
+    out
+}
+
+priv fn gateway.env_name_allowed(name: str) -> bool {
+    match name.clone() {
+        "DEEPSEEK_API_KEY" => true,
+        "DEEPSEEK_BASE_URL" => true,
+        "DSH_BLOOD_MODEL" => true,
+        "DSH_BLOOD_PROVIDER" => true,
+        "DSH_BLOOD_WIRE" => true,
+        "DSH_BLOOD_PERMISSION_TIMEOUT_S" => true,
+        "DSH_BLOOD_PRESET" => true,
+        "PATH" => true,
+        "HOME" => true,
+        "TMPDIR" => true,
+        "LANG" => true,
+        "LC_ALL" => true,
+        "TERM" => true,
+        _ => false,
+    }
+}
+
+/// Child environment for an acp child: whitelist passthrough from
+/// the gateway process env snapshot (`K=V` pairs), with the
+/// gateway-resolved credential/provider values winning, plus the
+/// session root, mailbox approval mode, and the session cwd as
+/// PWD. Pure.
+pub fn gateway.child_env_pairs(
+    snapshot: Vec<str>,
+    api_key: str,
+    base_url: str,
+    model: str,
+    session_root: str,
+    cwd: str,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for pair in snapshot.clone() {
+        let name: str = gateway.env_name_of(pair.clone())
+        if gateway.env_name_allowed(name.clone()) {
+            let dup: bool = false
+            for existing in out.clone() {
+                if gateway.env_name_of(existing.clone()) == name.clone() {
+                    dup = true
+                }
+            }
+            if !dup {
+                out.push(pair.clone())
+            }
+        }
+    }
+    if api_key.len() > 0u64 {
+        out = gateway.env_pair_set(out.clone(), "DEEPSEEK_API_KEY".clone(), api_key.clone())
+    }
+    if base_url.len() > 0u64 {
+        out = gateway.env_pair_set(out.clone(), "DEEPSEEK_BASE_URL".clone(), base_url.clone())
+    }
+    if model.len() > 0u64 {
+        out = gateway.env_pair_set(out.clone(), "DSH_BLOOD_MODEL".clone(), model.clone())
+    }
+    out = gateway.env_pair_set(out.clone(), "DSH_BLOOD_SESSION_ROOT".clone(), session_root.clone())
+    out = gateway.env_pair_set(out.clone(), "DSH_BLOOD_APPROVAL_MODE".clone(), "mailbox".clone())
+    if cwd.len() > 0u64 {
+        out = gateway.env_pair_set(out.clone(), "PWD".clone(), cwd.clone())
+    }
+    out
+}
+
+/// Self-binary resolution for acp children: explicit
+/// DSH_BLOOD_SELF wins, then an argv0 containing `/` absolutized
+/// against the gateway cwd, then the PATH lookup result, then the
+/// literal `"dsh-blood"`. Pure.
+pub fn gateway.pick_self_binary(env_self: str, argv0: str, cwd: str, which_found: str) -> str {
+    if env_self.len() > 0u64 {
+        return env_self.clone()
+    }
+    if argv0.starts_with("/") {
+        return argv0.clone()
+    }
+    if argv0.contains("/") {
+        if cwd.len() > 0u64 {
+            return std.path.join(cwd.clone(), argv0.clone())
+        }
+        return argv0.clone()
+    }
+    if which_found.len() > 0u64 {
+        return which_found.clone()
+    }
+    "dsh-blood".clone()
+}
+
+/// Child argv: the self binary in `acp` subprocess mode. Pure.
+pub fn gateway.child_argv(self_bin: str) -> Vec<str> {
+    let argv: Vec<str> = Vec.new()
+    argv.push(self_bin.clone())
+    argv.push("acp".clone())
+    argv
+}
+
+/// NDJSON `session/new` line for a child (numeric id `id`,
+/// supplied sessionId so the child session file is the gateway
+/// session file). Pure.
+pub fn gateway.acp_new_line(id: u64, cwd: str, sid: str) -> str {
+    let s: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    s.push_u64(id)
+    s.push(",\"method\":\"session/new\",\"params\":{\"cwd\":")
+    s.push(gateway.json_string(cwd.clone()))
+    s.push(",\"sessionId\":")
+    s.push(gateway.json_string(sid.clone()))
+    s.push(",\"mcpServers\":[]}}")
+    s
+}
+
+/// NDJSON `session/prompt` line for a child. Pure.
+pub fn gateway.acp_prompt_line(id: u64, sid: str, text: str) -> str {
+    let s: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    s.push_u64(id)
+    s.push(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+    s.push(gateway.json_string(sid.clone()))
+    s.push(",\"prompt\":[{\"type\":\"text\",\"text\":")
+    s.push(gateway.json_string(text.clone()))
+    s.push("}]}}")
+    s
+}
+
+/// NDJSON `session/cancel` notification line for a child. Pure.
+pub fn gateway.acp_cancel_line(sid: str) -> str {
+    let s: str = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":"
+    s.push(gateway.json_string(sid.clone()))
+    s.push("}}")
+    s
 }
 
 /// Minimal-subset unary dispatch (spike section 3). Unknown methods
@@ -1004,47 +1188,14 @@ pub fn gateway.dispatch_rpc(
             gateway.ok_reply(rpc_id.clone(), s.clone())
         },
         "session/prompt" => {
-            let sid: str = gateway.vstr(args.clone(), "sessionId")
-            let text: str = gateway.prompt_text(args.clone())
-            if text.len() == 0u64 {
-                return gateway.err_reply(rpc_id.clone(), "gateway/bad-request", "session/prompt needs a text content part")
-            }
-            let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
-                .Some(i) => i,
-                .None => return gateway.err_reply(rpc_id.clone(), "gateway/internal", "session not found: ${sid}"),
-            }
-            let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
-            let folded: session.DerivedHistory = session.fold_lines(lines)
-            let turn_no: u64 = 1u64
-            for e in folded.entries {
-                if e.kind == "user" {
-                    turn_no = turn_no + 1u64
-                }
-            }
-            // Fallback concurrency (see header probe verdict): the
-            // run executes inline on this connection thread under
-            // the gateway approval policy. The reply is sent after
-            // the turn completes, exactly like v1; admission-only
-            // semantics return with worker threads.
-            let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
-            let mailbox_dir: str = gateway.approvals_dir(cfg.clone())
-            try {
-                std.sys.Fs.make_dir_all(mailbox_dir.clone())?
-            } catch {
-                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create approvals mailbox dir: ${mailbox_dir}"),
-            }
-            let job: gateway.PromptJob = gateway.PromptJob {
-                cfg: cfg.clone(),
-                session_id: sid.clone(),
-                text: text.clone(),
-                cwd: cwd.clone(),
-                turn_no,
-                mailbox_dir: mailbox_dir.clone(),
-            }
-            gateway.prompt_entry(move job)
-            gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true,\"approvalsMode\":\"mailbox\"}")
+            // Handled by the serve loop (v2): the loop intercepts
+            // POST /api/session/prompt before dispatch, parks the
+            // connection on the session's acp child, and enqueues
+            // this reply shape when the child settles the prompt.
+            // Reaching dispatch means no loop owns the call.
+            gateway.err_reply(rpc_id.clone(), "gateway/internal", "session/prompt is handled by the serve loop")
         },
-        "session/cancel" => {
+                "session/cancel" => {
             // v1: no cancel wiring into a running prompt thread yet
             // (a future mailbox cancel file can carry it). Stub.
             gateway.ok_reply(rpc_id.clone(), "{\"accepted\":true}")
@@ -1191,23 +1342,6 @@ priv fn gateway.http_redirect_token(token: str) -> Vec<u8> {
     std.bytes.of_str(head.clone())
 }
 
-priv fn gateway.send_bytes(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
-    match try std.sys.Net.send(fd, bytes) {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-}
-
-priv fn gateway.read_more(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    // Returns false on EOF/error only when nothing was appended.
-    match try std.sys.Net.recv_upto(fd, mut buf, 65536u64) {
-        .Ok(0u64) => false,
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-}
-
-
 /// Route one complete HTTP request. WS upgrade is handled by the
 /// caller before this is invoked.
 priv fn gateway.route_http(
@@ -1309,41 +1443,67 @@ priv fn gateway.route_http(
     }
 }
 
-// ---------------------------------------------------------------- WS mux serving
+// ---------------------------------------------------------------- poll serve loop (v2)
+//
+// Subprocess-per-session + cooperative poll loop (CTO decision).
+// The gateway never runs the agent loop inline: each gateway
+// session gets one `dsh-blood acp` child process (mailbox approval
+// mode), and the main loop multiplexes, per 5ms slice: accept,
+// per-connection reads, HTTP/WS dispatch, child stdout polls
+// (`read_stdout_within` 0), mailbox waterfall scans and follow
+// tails. A parked prompt lives in its child; its HTTP connection
+// stays open (parked) until the child answers the prompt, so
+// unary callers keep the v1 surface while every other connection
+// keeps being served. Live follow delivery comes from the session
+// file tail (the child appends events as the turn runs, seq-deduped
+// per stream); child `session/update` notifications are forwarded
+// live to `$$events` subscribers as emit items and prompt
+// completion is signalled by the child's prompt response.
 
-pub struct gateway.WsStream {
-    pub stream_id: str = "",
-    pub endpoint: str = "",
-    pub session_path: str = "",
-    pub last_seq: u64 = 0u64,
-    /// Byte offset into session_path already tailed (frame boundary
-    /// after the snapshot / last poll). Polls read only the suffix
-    /// from here; reset to the new EOF whenever the offset stops
-    /// being a boundary (torn/truncated file), with the seq filter
-    /// below still guarding against re-sends.
-    pub byte_offset: u64 = 0u64,
+priv const gateway.POLL_SLICE_MS: i64 = 5i64;
+
+priv fn gateway.enqueue_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_bytes(bytes)
 }
 
-priv fn gateway.ws_send_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
-    gateway.send_bytes(fd, gateway.ws_encode_text(text.clone()))
+priv fn gateway.enqueue_ws_text(mut out: std.bytes.Bytes, text: str) {
+    let frame: Vec<u8> = gateway.ws_encode_text(text.clone())
+    out.push_bytes(frame.view_of())
 }
 
-priv fn gateway.ws_send_item(fd: std.os.Fd, stream_id: str, value_json: str) -> bool needs { std.sys.Net } {
+priv fn gateway.enqueue_ws_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    let frame: Vec<u8> = gateway.ws_encode_frame(opcode, payload, .None)
+    out.push_bytes(frame.view_of())
+}
+
+priv fn gateway.enqueue_item(mut out: std.bytes.Bytes, stream_id: str, value_json: str) {
     let s: str = "{\"type\":\"item\",\"streamId\":"
     s.push(gateway.json_string(stream_id.clone()))
     s.push(",\"value\":")
     s.push(value_json.clone())
     s.push("}")
-    gateway.ws_send_text(fd, s.clone())
+    gateway.enqueue_ws_text(mut out, s.clone())
 }
 
-priv fn gateway.ws_send_error(fd: std.os.Fd, stream_id: str, message: str) -> bool needs { std.sys.Net } {
+priv fn gateway.enqueue_stream_error(mut out: std.bytes.Bytes, stream_id: str, message: str) {
     let s: str = "{\"type\":\"error\",\"streamId\":"
     s.push(gateway.json_string(stream_id.clone()))
     s.push(",\"error\":{\"code\":\"gateway/internal\",\"message\":")
     s.push(gateway.json_string(message.clone()))
     s.push(",\"details\":{}}}")
-    gateway.ws_send_text(fd, s.clone())
+    gateway.enqueue_ws_text(mut out, s.clone())
+}
+
+priv fn gateway.enqueue_close(mut out: std.bytes.Bytes, code: u64) {
+    let payload: Vec<u8> = Vec.new()
+    payload.push_byte(((code >> 8u64) & 0xffu64).to_u8())
+    payload.push_byte((code & 0xffu64).to_u8())
+    gateway.enqueue_ws_frame(mut out, 0x8u8, payload.view_of())
+}
+
+priv fn gateway.enqueue_http(mut out: std.bytes.Bytes, status: u16, ctype: str, body: str) {
+    let resp: Vec<u8> = gateway.http_response(status, ctype.clone(), std.bytes.of_str(body.clone()))
+    out.push_bytes(resp.view_of())
 }
 
 priv fn gateway.remove_stream(streams: Vec<gateway.WsStream>, stream_id: str) -> Vec<gateway.WsStream> {
@@ -1356,36 +1516,33 @@ priv fn gateway.remove_stream(streams: Vec<gateway.WsStream>, stream_id: str) ->
     out
 }
 
-/// Handle one mux text frame. Returns false when the socket must
-/// close (duplicate streamId, send failure).
+/// Handle one mux text frame on a taken connection. Returns the
+/// updated connection and false when the socket must close after
+/// flushing (duplicate streamId, per the v1 rules).
 priv fn gateway.handle_mux_text(
     cfg: gateway.Config,
-    fd: std.os.Fd,
+    move conn: gateway.Conn,
     text: str,
-    mut streams: Vec<gateway.WsStream>,
-) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs } {
+) -> (gateway.Conn, bool) needs { std.sys.Net, std.sys.Fs } {
     let frame: std.json.Value = match try std.json.Value.parse(text.clone()) {
         .Ok(v) => v,
-        .Err(_) => return (streams.clone(), true),
+        .Err(_) => return (conn, true),
     }
     let ftype: str = gateway.vstr(frame.clone(), "type")
     if ftype == "cancel" {
-        streams = gateway.remove_stream(streams.clone(), gateway.vstr(frame.clone(), "streamId"))
-        return (streams.clone(), true)
+        conn.streams = gateway.remove_stream(conn.streams.clone(), gateway.vstr(frame.clone(), "streamId"))
+        return (conn, true)
     }
     if ftype != "open" {
-        return (streams.clone(), true)
+        return (conn, true)
     }
     let stream_id: str = gateway.vstr(frame.clone(), "streamId")
     let endpoint: str = gateway.vstr(frame.clone(), "endpoint")
-    for st in streams.clone() {
+    for st in conn.streams.clone() {
         if st.stream_id == stream_id {
-            // Duplicate logical stream: protocol error, close 1008.
-            let close_payload: Vec<u8> = Vec.new()
-            close_payload.push_byte(0x03u8)
-            close_payload.push_byte(0xe8u8)
-            gateway.send_bytes(fd, gateway.ws_encode_frame(0x8u8, close_payload.view_of(), .None))
-            return (streams.clone(), false)
+            gateway.enqueue_close(mut conn.out, 1008u64)
+            conn.close_after_write = true
+            return (conn, false)
         }
     }
     let payload: std.json.Value = match gateway.vget(frame.clone(), "payload") {
@@ -1410,8 +1567,8 @@ priv fn gateway.handle_mux_text(
             let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
                 .Some(i) => i,
                 .None => {
-                    gateway.ws_send_error(fd, stream_id.clone(), "session not found: ${sid}")
-                    return (streams.clone(), true)
+                    gateway.enqueue_stream_error(mut conn.out, stream_id.clone(), "session not found: ${sid}")
+                    return (conn, true)
                 },
             }
             let snap: (Vec<str>, u64, bool) = (Vec.new(), 0u64, false)
@@ -1434,61 +1591,49 @@ priv fn gateway.handle_mux_text(
             value.push(",\"projections\":{\"asOfSeq\":")
             value.push_u64(max_seq)
             value.push(",\"values\":{}}}")
-            if !gateway.ws_send_item(fd, stream_id.clone(), value.clone()) {
-                return (streams.clone(), false)
-            }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: info.path.clone(), last_seq: max_seq, byte_offset: snap.1 })
-            (streams.clone(), true)
+            gateway.enqueue_item(mut conn.out, stream_id.clone(), value.clone())
+            conn.streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: info.path.clone(), session_id: sid.clone(), last_seq: max_seq, byte_offset: snap.1 })
+            (conn, true)
         },
         "session/control" => {
-            if !gateway.ws_send_item(fd, stream_id.clone(), "{\"type\":\"snapshot\",\"cursor\":0,\"sessions\":[]}") {
-                return (streams.clone(), false)
-            }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
-            (streams.clone(), true)
+            gateway.enqueue_item(mut conn.out, stream_id.clone(), "{\"type\":\"snapshot\",\"cursor\":0,\"sessions\":[]}".clone())
+            conn.streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), session_id: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
+            (conn, true)
         },
         "workspace/follow" => {
-            if !gateway.ws_send_item(fd, stream_id.clone(), "{\"type\":\"snapshot\",\"workspaceId\":\"default\",\"sessions\":[]}") {
-                return (streams.clone(), false)
-            }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
-            (streams.clone(), true)
+            gateway.enqueue_item(mut conn.out, stream_id.clone(), "{\"type\":\"snapshot\",\"workspaceId\":\"default\",\"sessions\":[]}".clone())
+            conn.streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), session_id: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
+            (conn, true)
         },
         "$$events" => {
-            let value: str = "{\"type\":\"ready\",\"clientId\":\"gateway-v1\",\"host\":{\"home\":"
+            let value: str = "{\"type\":\"ready\",\"clientId\":\"gateway-v2\",\"host\":{\"home\":"
             value.push(gateway.json_string(cfg.cwd.clone()))
             value.push("}}")
-            if !gateway.ws_send_item(fd, stream_id.clone(), value.clone()) {
-                return (streams.clone(), false)
-            }
-            streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
-            (streams.clone(), true)
+            gateway.enqueue_item(mut conn.out, stream_id.clone(), value.clone())
+            conn.streams.push(gateway.WsStream { stream_id: stream_id.clone(), endpoint: endpoint.clone(), session_path: "".clone(), session_id: "".clone(), last_seq: 0u64, byte_offset: 0u64 })
+            (conn, true)
         },
         _ => {
-            gateway.ws_send_error(fd, stream_id.clone(), "unknown stream endpoint: ${endpoint}")
+            gateway.enqueue_stream_error(mut conn.out, stream_id.clone(), "unknown stream endpoint: ${endpoint}")
             let end_frame: str = "{\"type\":\"end\",\"streamId\":"
             end_frame.push(gateway.json_string(stream_id.clone()))
             end_frame.push("}")
-            gateway.ws_send_text(fd, end_frame.clone())
-            (streams.clone(), true)
+            gateway.enqueue_ws_text(mut conn.out, end_frame.clone())
+            (conn, true)
         },
     }
 }
 
-priv fn gateway.tail_streams(_cfg: gateway.Config, fd: std.os.Fd, streams: Vec<gateway.WsStream>) -> (Vec<gateway.WsStream>, bool) needs { std.sys.Net, std.sys.Fs } {
-    let out: Vec<gateway.WsStream> = Vec.new()
-    for st0 in streams {
+priv fn gateway.tail_streams(move conn: gateway.Conn) -> gateway.Conn needs { std.sys.Fs } {
+    let out_conn: gateway.Conn = move conn
+    let old_streams: Vec<gateway.WsStream> = out_conn.streams.clone()
+    let fresh: Vec<gateway.WsStream> = Vec.new()
+    for st0 in old_streams {
         let st: gateway.WsStream = st0
         if st.endpoint != "session/follow" || st.session_path.len() == 0u64 {
-            out.push(st.clone())
+            fresh.push(st.clone())
             continue
         }
-        // Suffix-only poll: decode just the frames appended since the
-        // last poll (tracked as a byte offset on the stream). When the
-        // offset is no longer a frame boundary (file truncated/torn),
-        // read_lines_from_byte returns the whole file unapplied; the
-        // seq filter below prevents duplicates and the offset resets
-        // to the new EOF either way.
         let lines: Vec<str> = Vec.new()
         try {
             let got: (Vec<str>, u64, bool) = session.read_lines_from_byte(st.session_path.clone(), st.byte_offset)?
@@ -1518,41 +1663,34 @@ priv fn gateway.tail_streams(_cfg: gateway.Config, fd: std.os.Fd, streams: Vec<g
                 let value: str = "{\"type\":\"event\",\"event\":"
                 value.push(line.clone())
                 value.push("}")
-                if !gateway.ws_send_item(fd, st.stream_id.clone(), value.clone()) {
-                    out.push(st.clone())
-                    return (out, false)
-                }
+                gateway.enqueue_item(mut out_conn.out, st.stream_id.clone(), value.clone())
                 st.last_seq = seq
             }
         }
-        out.push(st.clone())
+        fresh.push(st.clone())
     }
-    (out, true)
+    out_conn.streams = fresh
+    out_conn
 }
 
 /// Emit pending approval mailbox requests as `$events` waterfall
-/// items on the open `$$events` stream (spike section 1.3). Scans
-/// `<session_root>/.approvals/*.req.json`; `sent` (owned by the mux
-/// loop) holds event ids already emitted on this socket so each
-/// request is sent once per connection. Requests whose result file
-/// already exists are skipped (the consult is done or finishing).
-/// Returns the updated sent list and false when a send failed (the
-/// socket must close). With no `$$events` stream open this is a
-/// no-op and nothing is marked sent.
-priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, fd: std.os.Fd, streams: Vec<gateway.WsStream>, mut sent: Vec<str>) -> (Vec<str>, bool) needs { std.sys.Net, std.sys.Fs } {
+/// items (spike section 1.3). Same contract as v1, enqueued onto
+/// the connection outbox instead of a blocking send.
+priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, move conn: gateway.Conn) -> gateway.Conn needs { std.sys.Fs } {
+    let out_conn: gateway.Conn = move conn
     let events_stream: str = ""
-    for st in streams.clone() {
+    for st in out_conn.streams.clone() {
         if st.endpoint == "$$events" {
             events_stream = st.stream_id.clone()
         }
     }
     if events_stream.len() == 0u64 {
-        return (sent.clone(), true)
+        return out_conn
     }
     let mdir: str = gateway.approvals_dir(cfg.clone())
     let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(mdir.clone()) {
         .Ok(v) => v,
-        .Err(_) => return (sent.clone(), true),
+        .Err(_) => return out_conn,
     }
     for entry in entries.clone() {
         let name: str = entry.name.clone()
@@ -1561,7 +1699,7 @@ priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, fd: std.os.Fd, stre
         }
         let event_id: str = name[0u64..name.len - 9u64].clone()
         let already: bool = false
-        for id in sent.clone() {
+        for id in out_conn.sent_waterfalls.clone() {
             if id == event_id {
                 already = true
             }
@@ -1602,212 +1740,801 @@ priv fn gateway.emit_pending_waterfalls(cfg: gateway.Config, fd: std.os.Fd, stre
         value.push(",\"request\":")
         value.push(body.clone())
         value.push("}")
-        if !gateway.ws_send_item(fd, events_stream.clone(), value.clone()) {
-            return (sent.clone(), false)
-        }
-        sent.push(ev.clone())
+        gateway.enqueue_item(mut out_conn.out, events_stream.clone(), value.clone())
+        out_conn.sent_waterfalls.push(ev.clone())
     }
-    (sent.clone(), true)
+    out_conn
 }
 
-/// Send a WS close frame carrying `code` (1000 normal, 1002
-/// protocol error, 1009 too big).
-priv fn gateway.ws_send_close(fd: std.os.Fd, code: u64) -> () needs { std.sys.Net } {
-    let payload: Vec<u8> = Vec.new()
-    payload.push_byte(((code >> 8u64) & 0xffu64).to_u8())
-    payload.push_byte((code & 0xffu64).to_u8())
-    let _sent: bool = gateway.send_bytes(fd, gateway.ws_encode_frame(0x8u8, payload.view_of(), .None))
+// ---------------------------------------------------------------- conn / child slots
+
+priv fn gateway.abandon_conn(move c: gateway.Conn) needs { std.sys.Net } {
+    let gateway.Conn { fd, buf: _buf, out: _out, out_off: _oo, is_ws: _ws, head_done: _hd, head_len: _hl, head: _head, routed: _r, close_after_write: _caw, dead: _d, streams: _s, sent_waterfalls: _sw, reassembler: _re, last_ping_ms: _lp, ping_outstanding: _po, missed_pings: _mp, parked_sid: _ps, parked_rpc_id: _pr, parked_prompt_id: _pp } = move c
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => (),
+    }
 }
 
-/// Serve one upgraded mux socket: heartbeat ping every 2 s (close
-/// after 2 missed pongs), mux open/cancel, follow tailing by
-/// re-reading the session file and forwarding new seqs.
-priv fn gateway.serve_ws(cfg: gateway.Config, move fd: std.os.Fd, move initial: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    defer std.sys.Net.close_quiet(move fd)
-    match try std.sys.Net.set_nonblocking(fd, true) {
-        .Ok(_) => (),
-        .Err(_) => return,
+priv fn gateway.take_conn_at(mut conns: Vec<gateway.Conn>, idx: u64) -> gateway.Conn {
+    let placeholder: gateway.Conn = gateway.Conn {}
+    std.mem.replace(mut conns[idx], move placeholder)
+}
+
+priv fn gateway.put_conn_back(mut conns: Vec<gateway.Conn>, idx: u64, move c: gateway.Conn) needs { std.sys.Net } {
+    let placeholder: gateway.Conn = std.mem.replace(mut conns[idx], move c)
+    gateway.abandon_conn(move placeholder)
+}
+
+priv fn gateway.close_all_conns(move reg: Vec<gateway.Conn>) needs { std.sys.Net } {
+    for c in move reg {
+        gateway.abandon_conn(c)
     }
-    let buf: std.bytes.Bytes = initial
-    let streams: Vec<gateway.WsStream> = Vec.new()
-    let sent_waterfalls: Vec<str> = Vec.new()
-    let reassembler: gateway.WsReassembler = gateway.WsReassembler {}
-    let last_ping: u64 = gateway.now_ms()
-    let outstanding: bool = false
-    let missed: u64 = 0u64
-    while true {
-        match try std.sys.Net.recv_upto(fd, mut buf, 65536u64) {
-            .Ok(0u64) => return,
-            .Ok(_) => (),
-            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
-            .Err(_) => return,
-        }
-        if buf.len() > gateway.WS_MAX_BUFFER {
-            gateway.ws_send_close(fd, 1009u64)
-            return
-        }
-        // Drain complete frames out of buf.
-        let view: [u8] = buf.view_of()
-        let (msgs, consumed, decode_code): (Vec<gateway.WsMessage>, u64, u64) = gateway.ws_decode_all(view.clone())
-        if consumed > 0u64 {
-            let rest: std.bytes.Bytes = std.bytes.Bytes.new()
-            let j: u64 = consumed
-            while j < buf.len() {
-                rest.push_byte(buf.byte(j))
-                j = j + 1u64
+}
+
+priv fn gateway.close_all_kids(move reg: Vec<gateway.ChildSess>) needs { std.sys.Process } {
+    for k in move reg {
+        gateway.abandon_kid(k)
+    }
+}
+
+priv fn gateway.abandon_kid(move k: gateway.ChildSess) needs { std.sys.Process } {
+    let gateway.ChildSess { gateway_sid: _gs, child_sid: _cs, cwd: _cwd, child, buf: _buf, ready: _r, dead: _d, prompt_active: _pa, new_id: _ni, prompt_id: _pi, next_id: _nx, pending_texts: _pt } = move k
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
+    }
+}
+
+priv fn gateway.take_kid_at(mut kids: Vec<gateway.ChildSess>, idx: u64) -> gateway.ChildSess {
+    let placeholder: gateway.ChildSess = gateway.ChildSess {}
+    std.mem.replace(mut kids[idx], move placeholder)
+}
+
+priv fn gateway.put_kid_back(mut kids: Vec<gateway.ChildSess>, idx: u64, move k: gateway.ChildSess) needs { std.sys.Process } {
+    let placeholder: gateway.ChildSess = std.mem.replace(mut kids[idx], move k)
+    gateway.abandon_kid(move placeholder)
+}
+
+// ---------------------------------------------------------------- child plumbing
+
+/// Split a byte buffer into complete `\n`-terminated lines plus
+/// the partial tail. Pure.
+pub fn gateway.split_lines(buf: std.bytes.Bytes) -> (Vec<str>, std.bytes.Bytes) {
+    let lines: Vec<str> = Vec.new()
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf.byte(i) == 10u8 {
+            if i > start {
+                lines.push(gateway.buf_str_range(buf.clone(), start, i))
+            } else {
+                lines.push("".clone())
             }
-            buf = rest
+            start = i + 1u64
         }
-        if decode_code != 0u64 {
-            gateway.ws_send_close(fd, decode_code)
+        i = i + 1u64
+    }
+    let j: u64 = start
+    while j < buf.len() {
+        rest.push_byte(buf.byte(j))
+        j = j + 1u64
+    }
+    (lines, rest)
+}
+
+/// Pop the front text of a queue, rebuilding the remainder. Pure.
+pub fn gateway.pop_front_texts(texts: Vec<str>) -> (str, Vec<str>) {
+    let first: str = texts.get_cloned(0u64) ?? ""
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < texts.len() {
+        rest.push(texts.get_cloned(i) ?? "")
+        i = i + 1u64
+    }
+    (first, rest)
+}
+
+priv fn gateway.spawn_child_process(
+    cfg: gateway.Config,
+    self_bin: str,
+    cwd: str,
+    snapshot: Vec<str>,
+) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<str> = gateway.child_argv(self_bin.clone())
+    let cmd: std.sys.Command = std.sys.command(argv.get_cloned(0u64) ?? "")
+    let ai: u64 = 1u64
+    while ai < argv.len() {
+        std.sys.arg(mut cmd, (argv.get_cloned(ai) ?? "").clone())
+        ai = ai + 1u64
+    }
+    let pairs: Vec<str> = gateway.child_env_pairs(snapshot.clone(), cfg.api_key.clone(), cfg.base_url.clone(), cfg.model.clone(), cfg.session_root.clone(), cwd.clone())
+    cmd.env = Option.Some { value: pairs }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => Option.Some { value: c },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("gateway: acp child spawn failed kind=${e.kind} path=${e.path} self=${self_bin} cwd=${cwd}\n")
+            Option.None
+        },
+    }
+}
+
+/// Writes one NDJSON line to a child handle. False on failure.
+priv fn gateway.write_child_line(mut c: std.sys.IoChild, line: str) -> bool {
+    let wire_line: str = line.clone()
+    wire_line.push("\n")
+    try {
+        c.write_all(wire_line.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn gateway.find_kid(kids: Vec<gateway.ChildSess>, sid: str) -> i64 {
+    let i: u64 = 0u64
+    while i < kids.len() {
+        if kids[i].gateway_sid == sid {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+/// Ensures a live child for `sid` (spawning one and sending
+/// `session/new` when needed). Returns the child slot index, or
+/// -1 when spawn/write failed (the slot is marked dead).
+priv fn gateway.ensure_child(
+    mut kids: Vec<gateway.ChildSess>,
+    cfg: gateway.Config,
+    self_bin: str,
+    snapshot: Vec<str>,
+    sid: str,
+    cwd: str,
+) -> i64 needs { std.sys.Process, std.sys.Stdio } {
+    let found: i64 = gateway.find_kid(kids, sid.clone())
+    if found >= 0i64 {
+        let idx: u64 = found.to_u64()
+        if kids[idx].dead {
+            let stale: gateway.ChildSess = gateway.take_kid_at(mut kids, idx)
+            gateway.abandon_kid(move stale)
+            match gateway.spawn_child_process(cfg.clone(), self_bin.clone(), cwd.clone(), snapshot.clone()) {
+                .None => {
+                    let dead_kid: gateway.ChildSess = gateway.ChildSess { gateway_sid: sid.clone(), child_sid: "".clone(), cwd: cwd.clone(), child: Option.None, buf: std.bytes.Bytes.new(), ready: false, dead: true, prompt_active: false, new_id: 0u64, prompt_id: 0u64, next_id: 1u64, pending_texts: Vec.new() }
+                    gateway.put_kid_back(mut kids, idx, dead_kid)
+                    return -1i64
+                },
+                .Some(c0) => {
+                    let c: std.sys.IoChild = c0
+                    let sent: bool = gateway.write_child_line(mut c, gateway.acp_new_line(1u64, cwd.clone(), sid.clone()))
+                    let kid: gateway.ChildSess = gateway.ChildSess { gateway_sid: sid.clone(), child_sid: "".clone(), cwd: cwd.clone(), child: Option.Some { value: move c }, buf: std.bytes.Bytes.new(), ready: false, dead: !sent, prompt_active: false, new_id: 1u64, prompt_id: 0u64, next_id: 2u64, pending_texts: Vec.new() }
+                    gateway.put_kid_back(mut kids, idx, kid)
+                    if sent { idx.to_i64() } else { -1i64 }
+                },
+            }
+        } else {
+            found
+        }
+    } else {
+        match gateway.spawn_child_process(cfg.clone(), self_bin.clone(), cwd.clone(), snapshot.clone()) {
+            .None => -1i64,
+            .Some(c0) => {
+                let c: std.sys.IoChild = c0
+                let sent: bool = gateway.write_child_line(mut c, gateway.acp_new_line(1u64, cwd.clone(), sid.clone()))
+                let kid: gateway.ChildSess = gateway.ChildSess { gateway_sid: sid.clone(), child_sid: "".clone(), cwd: cwd.clone(), child: Option.Some { value: move c }, buf: std.bytes.Bytes.new(), ready: false, dead: !sent, prompt_active: false, new_id: 1u64, prompt_id: 0u64, next_id: 2u64, pending_texts: Vec.new() }
+                let reuse_kid: u64 = kids.len()
+                let scan_k: u64 = 0u64
+                while scan_k < kids.len() {
+                    if reuse_kid == kids.len() && kids[scan_k].dead {
+                        reuse_kid = scan_k
+                    }
+                    scan_k = scan_k + 1u64
+                }
+                if reuse_kid < kids.len() {
+                    let stale2: gateway.ChildSess = gateway.take_kid_at(mut kids, reuse_kid)
+                    gateway.abandon_kid(move stale2)
+                    gateway.put_kid_back(mut kids, reuse_kid, kid)
+                    if sent { reuse_kid.to_i64() } else { -1i64 }
+                } else {
+                    kids.push(kid)
+                    if sent { (kids.len() - 1u64).to_i64() } else { -1i64 }
+                }
+            },
+        }
+    }
+}
+
+/// Queues a prompt text on a child, sending it immediately when
+/// the child is ready and idle. Returns the assigned child prompt
+/// id, or 0 when queued behind session/new or an active prompt.
+priv fn gateway.queue_or_send_prompt(mut kids: Vec<gateway.ChildSess>, idx: u64, text: str) -> u64 needs { std.sys.Process } {
+    let taken: gateway.ChildSess = gateway.take_kid_at(mut kids, idx)
+    let gateway.ChildSess { gateway_sid, child_sid, cwd, child, buf, ready, dead, prompt_active, new_id, prompt_id, next_id, pending_texts } = move taken
+    let assigned: u64 = 0u64
+    let new_dead: bool = dead
+    match move child {
+        .None => {
+            let pend: Vec<str> = pending_texts
+            pend.push(text.clone())
+            gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.None, buf, ready, dead: true, prompt_active, new_id, prompt_id, next_id, pending_texts: pend })
+        },
+        .Some(c) => {
+            let cc: std.sys.IoChild = c
+            if ready && !prompt_active && !dead {
+                let pid: u64 = next_id
+                let sid_eff: str = if child_sid.len() > 0u64 { child_sid.clone() } else { gateway_sid.clone() }
+                if gateway.write_child_line(mut cc, gateway.acp_prompt_line(pid, sid_eff.clone(), text.clone())) {
+                    assigned = pid
+                    gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.Some { value: move cc }, buf, ready, dead: false, prompt_active: true, new_id, prompt_id: pid, next_id: pid + 1u64, pending_texts })
+                } else {
+                    new_dead = true
+                    gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.Some { value: move cc }, buf, ready, dead: true, prompt_active, new_id, prompt_id, next_id, pending_texts })
+                }
+            } else {
+                let pend2: Vec<str> = pending_texts
+                pend2.push(text.clone())
+                gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.Some { value: move cc }, buf, ready, dead, prompt_active, new_id, prompt_id, next_id, pending_texts: pend2 })
+            }
+        },
+    }
+    assigned
+}
+
+priv fn gateway.write_cancel_to_child(mut kids: Vec<gateway.ChildSess>, idx: u64) needs { std.sys.Process } {
+    let taken: gateway.ChildSess = gateway.take_kid_at(mut kids, idx)
+    let gateway.ChildSess { gateway_sid, child_sid, cwd, child, buf, ready, dead, prompt_active, new_id, prompt_id, next_id, pending_texts } = move taken
+    match move child {
+        .None => {
+            gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.None, buf, ready, dead, prompt_active, new_id, prompt_id, next_id, pending_texts })
+        },
+        .Some(c) => {
+            let cc: std.sys.IoChild = c
+            let sid_eff: str = if child_sid.len() > 0u64 { child_sid.clone() } else { gateway_sid.clone() }
+            let _sent: bool = gateway.write_child_line(mut cc, gateway.acp_cancel_line(sid_eff.clone()))
+            gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid, child_sid, cwd, child: Option.Some { value: move cc }, buf, ready, dead, prompt_active, new_id, prompt_id, next_id, pending_texts })
+        },
+    }
+}
+
+// ---------------------------------------------------------------- parked prompt completion
+
+priv fn gateway.unpark_sid_all(mut conns: Vec<gateway.Conn>, sid: str, body: str) needs { std.sys.Net } {
+    let n: u64 = conns.len()
+    let i: u64 = 0u64
+    while i < n {
+        if conns[i].parked_sid == sid {
+            let conn: gateway.Conn = gateway.take_conn_at(mut conns, i)
+            conn.parked_sid = "".clone()
+            conn.parked_rpc_id = "".clone()
+            conn.parked_prompt_id = 0u64
+            gateway.enqueue_http(mut conn.out, 200u16, "application/json".clone(), body.clone())
+            conn.close_after_write = true
+            gateway.put_conn_back(mut conns, i, conn)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn gateway.assign_queued_parked(mut conns: Vec<gateway.Conn>, sid: str, prompt_id: u64) needs { std.sys.Net } {
+    let n: u64 = conns.len()
+    let i: u64 = 0u64
+    while i < n {
+        if conns[i].parked_sid == sid && conns[i].parked_prompt_id == 0u64 {
+            let conn: gateway.Conn = gateway.take_conn_at(mut conns, i)
+            conn.parked_prompt_id = prompt_id
+            gateway.put_conn_back(mut conns, i, conn)
             return
         }
-        if consumed > 0u64 {
-            for msg in msgs {
-                let (next_state, ready, feed_code): (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) = gateway.ws_feed(reassembler.clone(), msg.clone())
-                reassembler = next_state
-                if feed_code != 0u64 {
-                    gateway.ws_send_close(fd, feed_code)
-                    return
+        i = i + 1u64
+    }
+}
+
+priv fn gateway.broadcast_child_update(mut conns: Vec<gateway.Conn>, params_json: str) needs { std.sys.Net } {
+    let n: u64 = conns.len()
+    let i: u64 = 0u64
+    while i < n {
+        let events_stream: str = ""
+        for st in conns[i].streams.clone() {
+            if st.endpoint == "$$events" {
+                events_stream = st.stream_id.clone()
+            }
+        }
+        if events_stream.len() > 0u64 {
+            let conn: gateway.Conn = gateway.take_conn_at(mut conns, i)
+            let value: str = "{\"type\":\"emit\",\"event\":\"session/update\",\"args\":["
+            value.push(params_json.clone())
+            value.push("]}")
+            gateway.enqueue_item(mut conn.out, events_stream.clone(), value.clone())
+            gateway.put_conn_back(mut conns, i, conn)
+        }
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------- child polling
+
+priv fn gateway.poll_children(mut kids: Vec<gateway.ChildSess>, mut conns: Vec<gateway.Conn>) needs { std.sys.Process, std.sys.Net } {
+    let n: u64 = kids.len()
+    let idx: u64 = 0u64
+    while idx < n {
+        if kids[idx].dead {
+            idx = idx + 1u64
+            continue
+        }
+        let taken: gateway.ChildSess = gateway.take_kid_at(mut kids, idx)
+        let gateway.ChildSess { gateway_sid, child_sid, cwd, child, buf, ready, dead, prompt_active, new_id, prompt_id, next_id, pending_texts } = move taken
+        match move child {
+            .None => {
+                gateway.put_kid_back(mut kids, idx, gateway.ChildSess { gateway_sid: gateway_sid.clone(), child_sid, cwd, child: Option.None, buf, ready, dead: true, prompt_active, new_id, prompt_id, next_id, pending_texts })
+                gateway.unpark_sid_all(mut conns, gateway_sid.clone(), gateway.err_envelope("".clone(), "gateway/internal".clone(), "acp child exited".clone()))
+            },
+            .Some(c0) => {
+                let c: std.sys.IoChild = c0
+                let cbuf: std.bytes.Bytes = buf
+                let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+                let n_read: u64 = 0u64
+                let kid_dead: bool = dead
+                try {
+                    n_read = c.read_stdout_within(mut scratch, 0u64)?
+                } catch {
+                    std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => n_read = 0u64,
+                    std.sys.IoError { .. } => kid_dead = true,
                 }
-                for done in ready {
-                    if done.opcode == 0x1u8 || done.opcode == 0x2u8 {
-                        let (next_streams, keep): (Vec<gateway.WsStream>, bool) = gateway.handle_mux_text(cfg, fd, done.payload.clone(), mut streams.clone())
-                        streams = next_streams
-                        if !keep {
-                            return
-                        }
-                    } else if done.opcode == 0x8u8 {
-                        gateway.ws_send_close(fd, 1000u64)
-                        return
-                    } else if done.opcode == 0x9u8 {
-                        if !gateway.send_bytes(fd, gateway.ws_encode_frame(0xau8, std.bytes.of_str(done.payload.clone()).view_of(), .None)) {
-                            return
-                        }
-                    } else if done.opcode == 0xau8 {
-                        outstanding = false
-                        missed = 0u64
+                if n_read > 0u64 {
+                    cbuf.push_bytes(scratch.view_of())
+                }
+                if !kid_dead {
+                    match try c.try_wait() {
+                        .Ok(.Some(_exit)) => kid_dead = true,
+                        .Ok(.None) => (),
+                        .Err(_) => kid_dead = true,
                     }
                 }
-            }
-        }
-        let now: u64 = gateway.now_ms()
-        if gateway.heartbeat_due(now, last_ping) {
-            if outstanding {
-                missed = missed + 1u64
-                if missed >= 2u64 {
-                    return
+                let (lines, rest): (Vec<str>, std.bytes.Bytes) = gateway.split_lines(cbuf.clone())
+                cbuf = rest
+                let updates: Vec<str> = Vec.new()
+                let completed_id: u64 = 0u64
+                let completed_ok: bool = true
+                let cur_ready: bool = ready
+                let cur_active: bool = prompt_active
+                let cur_prompt_id: u64 = prompt_id
+                let cur_next: u64 = next_id
+                let cur_child_sid: str = child_sid.clone()
+                let cur_pending: Vec<str> = pending_texts
+                let li: u64 = 0u64
+                while li < lines.len() {
+                    let line: str = lines.get(li) ?? ""
+                    li = li + 1u64
+                    if line.trim().len() == 0u64 {
+                        continue
+                    }
+                    let v: std.json.Value = match try std.json.Value.parse(line.clone()) {
+                        .Ok(x) => x,
+                        .Err(_) => std.json.Value.Null,
+                    }
+                    if v is .Null {
+                        continue
+                    }
+                    let method: str = gateway.vstr(v.clone(), "method")
+                    if method == "session/update" {
+                        match gateway.vget(v.clone(), "params") {
+                            .Some(p) => updates.push(p.encode()),
+                            .None => (),
+                        }
+                        continue
+                    }
+                    let idp: (bool, u64) = gateway.vu64(v.clone(), "id")
+                    if !idp.0 {
+                        continue
+                    }
+                    let rid: u64 = idp.1
+                    if rid == new_id && new_id != 0u64 && !cur_ready {
+                        cur_ready = true
+                        match gateway.vget(v.clone(), "result") {
+                            .Some(r) => {
+                                let cs2: str = gateway.vstr(r.clone(), "sessionId")
+                                if cs2.len() > 0u64 {
+                                    cur_child_sid = cs2
+                                }
+                            },
+                            .None => (),
+                        }
+                        if cur_pending.len() > 0u64 && !cur_active && !kid_dead {
+                            let (first_text, rest_texts): (str, Vec<str>) = gateway.pop_front_texts(cur_pending.clone())
+                            cur_pending = rest_texts
+                            let pid: u64 = cur_next
+                            cur_next = pid + 1u64
+                            let sid_eff: str = if cur_child_sid.len() > 0u64 { cur_child_sid.clone() } else { gateway_sid.clone() }
+                            if gateway.write_child_line(mut c, gateway.acp_prompt_line(pid, sid_eff.clone(), first_text.clone())) {
+                                cur_active = true
+                                cur_prompt_id = pid
+                                gateway.assign_queued_parked(mut conns, gateway_sid.clone(), pid)
+                            } else {
+                                kid_dead = true
+                            }
+                        }
+                        continue
+                    }
+                    if rid == cur_prompt_id && cur_active {
+                        completed_id = rid
+                        match gateway.vget(v.clone(), "error") {
+                            .Some(_) => completed_ok = false,
+                            .None => completed_ok = true,
+                        }
+                        cur_active = false
+                        cur_prompt_id = 0u64
+                        if cur_pending.len() > 0u64 && !kid_dead {
+                            let (first_text2, rest_texts2): (str, Vec<str>) = gateway.pop_front_texts(cur_pending.clone())
+                            cur_pending = rest_texts2
+                            let pid2: u64 = cur_next
+                            cur_next = pid2 + 1u64
+                            let sid_eff2: str = if cur_child_sid.len() > 0u64 { cur_child_sid.clone() } else { gateway_sid.clone() }
+                            if gateway.write_child_line(mut c, gateway.acp_prompt_line(pid2, sid_eff2.clone(), first_text2.clone())) {
+                                cur_active = true
+                                cur_prompt_id = pid2
+                                gateway.assign_queued_parked(mut conns, gateway_sid.clone(), pid2)
+                            } else {
+                                kid_dead = true
+                            }
+                        }
+                        continue
+                    }
                 }
-            }
-            let ping_sent: bool = gateway.send_bytes(fd, gateway.ws_encode_frame(0x9u8, std.bytes.of_str("".clone()).view_of(), .None))
-            if !ping_sent {
-                return
-            }
-            outstanding = true
-            last_ping = now
+                let rebuilt: gateway.ChildSess = gateway.ChildSess { gateway_sid: gateway_sid.clone(), child_sid: cur_child_sid.clone(), cwd: cwd.clone(), child: Option.Some { value: move c }, buf: cbuf.clone(), ready: cur_ready, dead: kid_dead, prompt_active: cur_active, new_id, prompt_id: cur_prompt_id, next_id: cur_next, pending_texts: cur_pending.clone() }
+                gateway.put_kid_back(mut kids, idx, rebuilt)
+                for u in updates.clone() {
+                    gateway.broadcast_child_update(mut conns, u.clone())
+                }
+                if completed_id != 0u64 {
+                    gateway.unpark_conn_rpc(mut conns, gateway_sid.clone(), completed_id, completed_ok)
+                }
+                if kid_dead {
+                    gateway.unpark_sid_all(mut conns, gateway_sid.clone(), gateway.err_envelope("".clone(), "gateway/internal".clone(), "acp child exited".clone()))
+                }
+            },
         }
-        let (tailed, tail_ok): (Vec<gateway.WsStream>, bool) = gateway.tail_streams(cfg, fd, streams.clone())
-        streams = tailed
-        if !tail_ok {
-            return
-        }
-        let (sent2, emit_ok): (Vec<str>, bool) = gateway.emit_pending_waterfalls(cfg, fd, streams.clone(), mut sent_waterfalls.clone())
-        sent_waterfalls = sent2
-        if !emit_ok {
-            return
-        }
-        std.time.sleep(std.time.millis(20i64))
+        idx = idx + 1u64
     }
 }
 
-priv fn gateway.handle_conn(cfg: gateway.Config, move fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let head_len: u64 = 0u64
-    while head_len == 0u64 {
-        if !gateway.read_more(fd, mut buf) {
-            std.sys.Net.close_quiet(move fd)
+priv fn gateway.unpark_conn_rpc(mut conns: Vec<gateway.Conn>, sid: str, prompt_id: u64, ok: bool) needs { std.sys.Net } {
+    let n: u64 = conns.len()
+    let i: u64 = 0u64
+    while i < n {
+        if conns[i].parked_sid == sid && conns[i].parked_prompt_id == prompt_id && prompt_id != 0u64 {
+            let conn: gateway.Conn = gateway.take_conn_at(mut conns, i)
+            let rpc_id: str = conn.parked_rpc_id.clone()
+            conn.parked_sid = "".clone()
+            conn.parked_rpc_id = "".clone()
+            conn.parked_prompt_id = 0u64
+            let body: str = if ok {
+                gateway.ok_envelope(rpc_id.clone(), "{\"accepted\":true,\"approvalsMode\":\"mailbox\"}".clone())
+            } else {
+                gateway.err_envelope(rpc_id.clone(), "gateway/internal".clone(), "acp child prompt failed".clone())
+            }
+            gateway.enqueue_http(mut conn.out, 200u16, "application/json".clone(), body.clone())
+            conn.close_after_write = true
+            gateway.put_conn_back(mut conns, i, conn)
             return
         }
-        head_len = gateway.head_len(buf.view_of())
-        if buf.len() > 1048576u64 {
-            std.sys.Net.close_quiet(move fd)
-            return
-        }
+        i = i + 1u64
     }
-    let head_text: str = ""
-    let head_ok: bool = true
-    try {
-        head_text = buf.to_str_range(0u64, head_len)?
-    } catch {
-        std.Malformed { .. } => head_ok = false,
-    }
-    if !head_ok {
-        std.sys.Net.close_quiet(move fd)
-        return
-    }
-    let head: gateway.HttpHead = gateway.parse_http_head(head_text.clone())
-    match try std.sys.Net.set_nonblocking(fd, false) {
-        .Ok(_) => (),
+}
+
+// ---------------------------------------------------------------- rpc body + prompt start
+
+priv fn gateway.parse_rpc_body(body_text: str) -> (str, std.json.Value) {
+    let rpc_id: str = ""
+    let args: std.json.Value = std.json.Value.Null
+    match try std.json.Value.parse(body_text.clone()) {
+        .Ok(v) => {
+            rpc_id = gateway.vstr(v.clone(), "rpcId")
+            match gateway.vget(v.clone(), "payload") {
+                .Some(p) => {
+                    match gateway.vget(p.clone(), "args") {
+                        .Some(a) => args = a,
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
         .Err(_) => (),
     }
-    if head.path == "/api/remote.mux" && head.upgrade_ws {
-        // Same accept logic as HTTP (finding 1): Bearer header or
-        // the dsh_blood_token cookie; `?token=` no longer upgrades.
-        let authed: bool = gateway.request_authed(cfg.token.clone(), head.authorization.clone(), head.cookie.clone())
-        if !authed {
-            gateway.send_bytes(fd, gateway.http_response(401u16, "text/plain", std.bytes.of_str("unauthorized\n".clone())))
-            std.sys.Net.close_quiet(move fd)
-            return
+    let eff_args: std.json.Value = match args.clone() {
+        .Null => match try std.json.Value.parse("{}".clone()) {
+            .Ok(v) => v,
+            .Err(_) => std.json.Value.Null,
+        },
+        other => other,
+    }
+    (rpc_id, eff_args)
+}
+
+priv fn gateway.start_prompt(
+    move conn: gateway.Conn,
+    mut kids: Vec<gateway.ChildSess>,
+    cfg: gateway.Config,
+    self_bin: str,
+    snapshot: Vec<str>,
+    body_text: str,
+) -> gateway.Conn needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let out_conn: gateway.Conn = move conn
+    let (rpc_id, args): (str, std.json.Value) = gateway.parse_rpc_body(body_text.clone())
+    let sid: str = gateway.vstr(args.clone(), "sessionId")
+    let text: str = gateway.prompt_text(args.clone())
+    if text.len() == 0u64 {
+        gateway.enqueue_http(mut out_conn.out, 200u16, "application/json".clone(), gateway.err_envelope(rpc_id.clone(), "gateway/bad-request".clone(), "session/prompt needs a text content part".clone()))
+        out_conn.close_after_write = true
+        return out_conn
+    }
+    let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
+        .Some(i) => i,
+        .None => {
+            gateway.enqueue_http(mut out_conn.out, 200u16, "application/json".clone(), gateway.err_envelope(rpc_id.clone(), "gateway/internal".clone(), "session not found: ${sid}".clone()))
+            out_conn.close_after_write = true
+            return out_conn
+        },
+    }
+    let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
+    let mailbox_dir: str = gateway.approvals_dir(cfg.clone())
+    try {
+        std.sys.Fs.make_dir_all(mailbox_dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let idx_signed: i64 = gateway.ensure_child(mut kids, cfg.clone(), self_bin.clone(), snapshot.clone(), sid.clone(), cwd.clone())
+    if idx_signed < 0i64 {
+        gateway.enqueue_http(mut out_conn.out, 200u16, "application/json".clone(), gateway.err_envelope(rpc_id.clone(), "gateway/internal".clone(), "failed to spawn acp child for session ${sid}".clone()))
+        out_conn.close_after_write = true
+        return out_conn
+    }
+    let idx: u64 = idx_signed.to_u64()
+    let assigned: u64 = gateway.queue_or_send_prompt(mut kids, idx, text.clone())
+    out_conn.parked_sid = sid.clone()
+    out_conn.parked_rpc_id = rpc_id.clone()
+    out_conn.parked_prompt_id = assigned
+    out_conn
+}
+
+priv fn gateway.handle_cancel(
+    move conn: gateway.Conn,
+    mut kids: Vec<gateway.ChildSess>,
+    body_text: str,
+) -> gateway.Conn needs { std.sys.Process } {
+    let out_conn: gateway.Conn = move conn
+    let (rpc_id, args): (str, std.json.Value) = gateway.parse_rpc_body(body_text.clone())
+    let sid: str = gateway.vstr(args.clone(), "sessionId")
+    let found: i64 = gateway.find_kid(kids, sid.clone())
+    if found >= 0i64 {
+        gateway.write_cancel_to_child(mut kids, found.to_u64())
+    }
+    gateway.enqueue_http(mut out_conn.out, 200u16, "application/json".clone(), gateway.ok_envelope(rpc_id.clone(), "{\"accepted\":true}".clone()))
+    out_conn.close_after_write = true
+    out_conn
+}
+
+// ---------------------------------------------------------------- per-connection processing
+
+priv fn gateway.flush_conn(move conn: gateway.Conn) -> gateway.Conn needs { std.sys.Net } {
+    let out_conn: gateway.Conn = move conn
+    if out_conn.fd is .Some(fd) {
+        while out_conn.out_off < out_conn.out.len() {
+            let sent: u64 = 0u64
+            let failed: bool = false
+            try {
+                sent = std.sys.Net.send_from(fd, out_conn.out.clone(), out_conn.out_off)?
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => sent = 0u64,
+                std.sys.IoError { .. } => failed = true,
+            }
+            if failed {
+                out_conn.dead = true
+                break
+            }
+            if sent == 0u64 {
+                break
+            }
+            out_conn.out_off = out_conn.out_off + sent
         }
-        let accept: str = gateway.ws_accept_key(head.ws_key.clone())
-        if accept.len() == 0u64 {
-            gateway.send_bytes(fd, gateway.http_response(400u16, "text/plain", std.bytes.of_str("bad websocket key\n".clone())))
-            std.sys.Net.close_quiet(move fd)
-            return
+    }
+    if out_conn.out_off >= out_conn.out.len() && out_conn.out.len() > 0u64 {
+        out_conn.out = std.bytes.Bytes.new()
+        out_conn.out_off = 0u64
+    }
+    if out_conn.close_after_write && out_conn.out.len() == 0u64 {
+        out_conn.dead = true
+    }
+    out_conn
+}
+
+priv fn gateway.strip_head_bytes(buf: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    let j: u64 = from
+    while j < buf.len() {
+        rest.push_byte(buf.byte(j))
+        j = j + 1u64
+    }
+    rest
+}
+
+priv fn gateway.process_ws_conn(
+    cfg: gateway.Config,
+    move conn: gateway.Conn,
+) -> gateway.Conn needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let out_conn: gateway.Conn = move conn
+    if out_conn.buf.len() > gateway.WS_MAX_BUFFER {
+        gateway.enqueue_close(mut out_conn.out, 1009u64)
+        out_conn.close_after_write = true
+        return out_conn
+    }
+    let view: [u8] = out_conn.buf.view_of()
+    let (msgs, consumed, decode_code): (Vec<gateway.WsMessage>, u64, u64) = gateway.ws_decode_all(view.clone())
+    if consumed > 0u64 {
+        out_conn.buf = gateway.strip_head_bytes(out_conn.buf.clone(), consumed)
+    }
+    if decode_code != 0u64 {
+        gateway.enqueue_close(mut out_conn.out, decode_code)
+        out_conn.close_after_write = true
+        return out_conn
+    }
+    if consumed > 0u64 {
+        for msg in msgs {
+            let (next_state, ready, feed_code): (gateway.WsReassembler, Vec<gateway.WsMessage>, u64) = gateway.ws_feed(out_conn.reassembler.clone(), msg.clone())
+            out_conn.reassembler = next_state
+            if feed_code != 0u64 {
+                gateway.enqueue_close(mut out_conn.out, feed_code)
+                out_conn.close_after_write = true
+                return out_conn
+            }
+            for done in ready {
+                if done.opcode == 0x1u8 || done.opcode == 0x2u8 {
+                    let (next_conn, keep): (gateway.Conn, bool) = gateway.handle_mux_text(cfg.clone(), move out_conn, done.payload.clone())
+                    out_conn = next_conn
+                    if !keep {
+                        return out_conn
+                    }
+                } else if done.opcode == 0x8u8 {
+                    gateway.enqueue_close(mut out_conn.out, 1000u64)
+                    out_conn.close_after_write = true
+                    return out_conn
+                } else if done.opcode == 0x9u8 {
+                    gateway.enqueue_ws_frame(mut out_conn.out, 0xau8, std.bytes.of_str(done.payload.clone()).view_of())
+                } else if done.opcode == 0xau8 {
+                    out_conn.ping_outstanding = false
+                    out_conn.missed_pings = 0u64
+                }
+            }
         }
-        let resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
-        if !gateway.send_bytes(fd, std.bytes.of_str(resp.clone())) {
-            std.sys.Net.close_quiet(move fd)
-            return
+    }
+    let now: u64 = gateway.now_ms()
+    if gateway.heartbeat_due(now, out_conn.last_ping_ms) {
+        if out_conn.ping_outstanding {
+            out_conn.missed_pings = out_conn.missed_pings + 1u64
+            if out_conn.missed_pings >= 2u64 {
+                out_conn.dead = true
+                return out_conn
+            }
         }
-        let rest: std.bytes.Bytes = std.bytes.Bytes.new()
-        let j: u64 = head_len
-        while j < buf.len() {
-            rest.push_byte(buf.byte(j))
-            j = j + 1u64
-        }
-        // fd ownership moves into serve_ws, whose defer closes it.
-        // This frame closes explicitly on every other exit path.
-        gateway.serve_ws(cfg.clone(), move fd, move rest)
+        gateway.enqueue_ws_frame(mut out_conn.out, 0x9u8, std.bytes.of_str("".clone()).view_of())
+        out_conn.ping_outstanding = true
+        out_conn.last_ping_ms = now
+    }
+    out_conn = gateway.tail_streams(move out_conn)
+    out_conn = gateway.emit_pending_waterfalls(cfg.clone(), move out_conn)
+    out_conn
+}
+
+priv fn gateway.process_conn_at(
+    mut conns: Vec<gateway.Conn>,
+    mut kids: Vec<gateway.ChildSess>,
+    cfg: gateway.Config,
+    self_bin: str,
+    snapshot: Vec<str>,
+    idx: u64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if conns[idx].fd is .None {
         return
     }
-    // Unary/static: read the body, route, respond, close.
-    let body_start: u64 = head_len
-    while buf.len() < body_start + head.content_length {
-        if !gateway.read_more(fd, mut buf) {
-            break
-        }
-        if buf.len() > 33554432u64 {
-            break
+    let conn: gateway.Conn = gateway.take_conn_at(mut conns, idx)
+    let dead_now: bool = false
+    if conn.fd is .Some(fd) {
+        match try std.sys.Net.recv_upto(fd, mut conn.buf, 65536u64) {
+            .Ok(0u64) => dead_now = true,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+            .Err(_) => dead_now = true,
         }
     }
-    let body_text: str = if buf.len() > body_start { gateway.buf_str_range(buf.clone(), body_start, buf.len()) } else { "".clone() }
-    let response: Vec<u8> = gateway.route_http(cfg.clone(), head.clone(), body_text.clone())
-    let _sent: bool = gateway.send_bytes(fd, response.view_of())
-    std.sys.Net.close_quiet(move fd)
-}
-
-priv fn gateway.buf_str_range(buf: std.bytes.Bytes, from: u64, to: u64) -> str {
-    match try buf.to_str_range(from, to) {
-        .Ok(s) => s,
-        .Err(_) => "".clone(),
+    if dead_now {
+        gateway.abandon_conn(move conn)
+        return
+    }
+    if conn.buf.len() > 33554432u64 {
+        gateway.abandon_conn(move conn)
+        return
+    }
+    if !conn.is_ws && !conn.head_done && conn.parked_sid.len() == 0u64 && !conn.routed {
+        let hl: u64 = gateway.head_len(conn.buf.view_of())
+        if hl > 0u64 {
+            let head_text: str = ""
+            let head_ok: bool = true
+            try {
+                head_text = conn.buf.to_str_range(0u64, hl)?
+            } catch {
+                std.Malformed { .. } => head_ok = false,
+            }
+            if !head_ok {
+                gateway.abandon_conn(move conn)
+                return
+            }
+            conn.head = gateway.parse_http_head(head_text.clone())
+            conn.head_len = hl
+            if conn.head.path == "/api/remote.mux" && conn.head.upgrade_ws {
+                let authed: bool = gateway.request_authed(cfg.token.clone(), conn.head.authorization.clone(), conn.head.cookie.clone())
+                if !authed {
+                    gateway.enqueue_bytes(mut conn.out, gateway.http_response(401u16, "text/plain".clone(), std.bytes.of_str("unauthorized\n".clone())).view_of())
+                    conn.close_after_write = true
+                } else {
+                    let accept: str = gateway.ws_accept_key(conn.head.ws_key.clone())
+                    if accept.len() == 0u64 {
+                        gateway.enqueue_bytes(mut conn.out, gateway.http_response(400u16, "text/plain".clone(), std.bytes.of_str("bad websocket key\n".clone())).view_of())
+                        conn.close_after_write = true
+                    } else {
+                        let resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                        gateway.enqueue_bytes(mut conn.out, std.bytes.of_str(resp.clone()).view_of())
+                        conn.is_ws = true
+                        conn.head_done = true
+                        conn.buf = gateway.strip_head_bytes(conn.buf.clone(), hl)
+                        conn.last_ping_ms = gateway.now_ms()
+                    }
+                }
+            } else {
+                conn.head_done = true
+            }
+        } else if conn.buf.len() > 1048576u64 {
+            gateway.abandon_conn(move conn)
+            return
+        }
+    }
+    if conn.is_ws {
+        conn = gateway.process_ws_conn(cfg.clone(), move conn)
+    } else if conn.head_done && !conn.routed {
+        let need: u64 = conn.head_len + conn.head.content_length
+        if conn.buf.len() >= need {
+            let body_text: str = if conn.buf.len() > conn.head_len { gateway.buf_str_range(conn.buf.clone(), conn.head_len, need) } else { "".clone() }
+            let endpoint: str = if conn.head.path.starts_with("/api/") { conn.head.path[5u64..conn.head.path.len()].clone() } else { "".clone() }
+            conn.buf = std.bytes.Bytes.new()
+            if conn.head.method == "POST" && endpoint == "session/prompt" {
+                conn.routed = true
+                conn = gateway.start_prompt(move conn, mut kids, cfg.clone(), self_bin.clone(), snapshot.clone(), body_text.clone())
+            } else if conn.head.method == "POST" && endpoint == "session/cancel" {
+                conn.routed = true
+                conn = gateway.handle_cancel(move conn, mut kids, body_text.clone())
+            } else {
+                conn.routed = true
+                let resp: Vec<u8> = gateway.route_http(cfg.clone(), conn.head.clone(), body_text.clone())
+                conn.out.push_bytes(resp.view_of())
+                conn.close_after_write = true
+            }
+        }
+    }
+    conn = gateway.flush_conn(move conn)
+    if conn.dead {
+        gateway.abandon_conn(move conn)
+    } else {
+        gateway.put_conn_back(mut conns, idx, conn)
     }
 }
 
-/// Blocking serve loop (see header limitation). Prints one ready
-/// line with the URL and no secrets, then blocks serving forever.
-/// Creates the approval mailbox subdir up front so consults and
-/// result routing never race its creation.
+// ---------------------------------------------------------------- serve
+
+/// Poll-based serve loop (v2): one `dsh-blood acp` child per
+/// gateway session, 5ms cooperative slices (see the section
+/// header). Blocks forever serving; prints one ready line.
 pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let addr: std.sys.SocketAddr = match try std.sys.SocketAddr.parse_ip(cfg.host.clone(), cfg.port.to_u16()) {
         .Ok(a) => a,
@@ -1824,27 +2551,155 @@ pub fn gateway.serve(cfg: gateway.Config) -> u8 needs { std.sys.Net, std.sys.Fs,
         },
     }
     defer std.sys.Net.close_quiet(move listener)
+    match try std.sys.Net.set_nonblocking(listener, true) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: listener set_nonblocking failed")
+            return 1u8
+        },
+    }
     try {
         std.sys.Fs.make_dir_all(gateway.approvals_dir(cfg.clone()))?
     } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: cannot create approvals dir (continuing)"),
     }
+    // Self binary for children: DSH_BLOOD_SELF env, else argv0
+    // absolutized against the gateway cwd, else PATH lookup.
+    let env_self: str = match std.sys.Env.var("DSH_BLOOD_SELF") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let argv0: str = match std.sys.Env.arg0_bytes() {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .None => "".clone(),
+    }
+    let which_found: str = match std.sys.which("dsh-blood".clone(), std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    let self_bin: str = gateway.pick_self_binary(env_self.clone(), argv0.clone(), cfg.cwd.clone(), which_found.clone())
+    let snapshot: Vec<str> = Vec.new()
+    for (k2, v2) in std.sys.Env.vars() {
+        snapshot.push("${k2}=${v2}".clone())
+    }
     let ready: str = "dsh-blood gateway listening on http://${cfg.host}:"
     ready.push_u64(cfg.port)
     ready.push("/ (gui: ${cfg.gui_dir}, auth: ")
     ready.push(if cfg.token.len() > 0u64 { "bearer token required" } else { "localhost trust (DSH_BLOOD_GUI_TOKEN unset)" })
-    ready.push("); approvals via mailbox (single-thread v1)\n")
+    ready.push("); approvals via mailbox (poll loop v2, acp child per session)\n")
     match try std.sys.Stdio.write_out(ready.clone()) {
         .Ok(_) => (),
         .Err(_) => (),
     }
+    let conns: Vec<gateway.Conn> = Vec.new()
+    let kids: Vec<gateway.ChildSess> = Vec.new()
     while true {
-        match try std.sys.Net.accept(listener) {
-            .Ok(fd) => gateway.handle_conn(cfg, move fd),
-            .Err(_) => std.time.sleep(std.time.millis(10i64)),
+        loop {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => {
+                    match try std.sys.Net.set_nonblocking(fd, true) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    let c: gateway.Conn = gateway.Conn { fd: Option.Some { value: move fd }, buf: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), out_off: 0u64, is_ws: false, head_done: false, head_len: 0u64, head: gateway.HttpHead {}, routed: false, close_after_write: false, dead: false, streams: Vec.new(), sent_waterfalls: Vec.new(), reassembler: gateway.WsReassembler {}, last_ping_ms: 0u64, ping_outstanding: false, missed_pings: 0u64, parked_sid: "".clone(), parked_rpc_id: "".clone(), parked_prompt_id: 0u64 }
+                    let reuse_idx: u64 = conns.len()
+                    let scan_i: u64 = 0u64
+                    while scan_i < conns.len() {
+                        if reuse_idx == conns.len() && conns[scan_i].fd is .None {
+                            reuse_idx = scan_i
+                        }
+                        scan_i = scan_i + 1u64
+                    }
+                    if reuse_idx < conns.len() {
+                        gateway.put_conn_back(mut conns, reuse_idx, c)
+                    } else {
+                        conns.push(c)
+                    }
+                },
+                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break,
+                .Err(_) => break,
+            }
         }
+        let cn: u64 = conns.len()
+        let ci: u64 = 0u64
+        while ci < cn {
+            gateway.process_conn_at(mut conns, mut kids, cfg.clone(), self_bin.clone(), snapshot.clone(), ci)
+            ci = ci + 1u64
+        }
+        gateway.poll_children(mut kids, mut conns)
+        std.time.sleep(std.time.millis(gateway.POLL_SLICE_MS))
     }
+    gateway.close_all_conns(move conns)
+    gateway.close_all_kids(move kids)
     1u8
+}
+
+test "pick_self_binary precedence: env, absolute argv0, relative argv0, which, literal" {
+    assert gateway.pick_self_binary("/opt/self".clone(), "dsh-blood".clone(), "/work".clone(), "/usr/bin/dsh-blood".clone()) == "/opt/self"
+    assert gateway.pick_self_binary("".clone(), "/abs/dsh-blood".clone(), "/work".clone(), "/usr/bin/dsh-blood".clone()) == "/abs/dsh-blood"
+    assert gateway.pick_self_binary("".clone(), "out/dsh-blood".clone(), "/work".clone(), "/usr/bin/dsh-blood".clone()) == "/work/out/dsh-blood"
+    assert gateway.pick_self_binary("".clone(), "dsh-blood".clone(), "/work".clone(), "/usr/bin/dsh-blood".clone()) == "/usr/bin/dsh-blood"
+    assert gateway.pick_self_binary("".clone(), "".clone(), "/work".clone(), "".clone()) == "dsh-blood"
+    assert gateway.pick_self_binary("".clone(), "dsh-blood".clone(), "".clone(), "".clone()) == "dsh-blood"
+}
+
+test "child_env_pairs whitelists passthrough and applies overrides" {
+    let snap: Vec<str> = Vec.new()
+    snap.push("DEEPSEEK_API_KEY=env-key".clone())
+    snap.push("DEEPSEEK_BASE_URL=http://env.example".clone())
+    snap.push("DSH_BLOOD_PROVIDER=prov".clone())
+    snap.push("DSH_BLOOD_WIRE=responses".clone())
+    snap.push("MY_SECRET_TOKEN=nope".clone())
+    snap.push("DSH_BLOOD_GUI_TOKEN=nope".clone())
+    snap.push("PATH=/usr/bin".clone())
+    snap.push("DEEPSEEK_API_KEY=dup-key".clone())
+    let out: Vec<str> = gateway.child_env_pairs(snap.clone(), "cfg-key".clone(), "".clone(), "cfg-model".clone(), "/tmp/root".clone(), "/work/ws".clone())
+    let joined: str = ""
+    for entry in out.clone() {
+        joined.push(entry.clone())
+        joined.push("\n")
+    }
+    assert joined.contains("DEEPSEEK_API_KEY=cfg-key")
+    assert !joined.contains("env-key")
+    assert !joined.contains("dup-key")
+    assert joined.contains("DEEPSEEK_BASE_URL=http://env.example")
+    assert joined.contains("DSH_BLOOD_MODEL=cfg-model")
+    assert joined.contains("DSH_BLOOD_PROVIDER=prov")
+    assert joined.contains("DSH_BLOOD_WIRE=responses")
+    assert joined.contains("PATH=/usr/bin")
+    assert joined.contains("DSH_BLOOD_SESSION_ROOT=/tmp/root")
+    assert joined.contains("DSH_BLOOD_APPROVAL_MODE=mailbox")
+    assert joined.contains("PWD=/work/ws")
+    assert !joined.contains("MY_SECRET_TOKEN")
+    assert !joined.contains("DSH_BLOOD_GUI_TOKEN")
+    let argv: Vec<str> = gateway.child_argv("/self/dsh-blood".clone())
+    assert argv.len() == 2u64
+    assert (argv.get(0) ?? "") == "/self/dsh-blood"
+    assert (argv.get(1) ?? "") == "acp"
+    assert gateway.env_name_of("A=1".clone()) == "A"
+    assert gateway.env_name_of("NOEQ".clone()) == "NOEQ"
+}
+
+test "acp child line builders and line splitting" {
+    assert gateway.acp_new_line(1u64, "/work".clone(), "s-1".clone()) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"sessionId\":\"s-1\",\"mcpServers\":[]}}"
+    let pl: str = gateway.acp_prompt_line(7u64, "s-1".clone(), "hi \"there\"".clone())
+    assert pl.contains("\"id\":7")
+    assert pl.contains("hi \\\"there\\\"")
+    assert gateway.acp_cancel_line("s-1".clone()).contains("\"method\":\"session/cancel\"")
+    let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_bytes.push_bytes(std.bytes.of_str("one\ntwo\npar".clone()).view_of())
+    let (lines, rest): (Vec<str>, std.bytes.Bytes) = gateway.split_lines(raw_bytes.clone())
+    assert lines.len() == 2u64
+    assert (lines.get(0) ?? "") == "one"
+    assert gateway.buf_str_range(rest.clone(), 0u64, rest.len()) == "par"
+    let texts: Vec<str> = Vec.new()
+    texts.push("a".clone())
+    texts.push("b".clone())
+    texts.push("c".clone())
+    let (first, rem): (str, Vec<str>) = gateway.pop_front_texts(texts.clone())
+    assert first == "a"
+    assert rem.len() == 2u64
+    assert (rem.get(0) ?? "") == "b"
 }
 
 // ---------------------------------------------------------------- tests

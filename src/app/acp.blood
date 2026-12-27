@@ -66,6 +66,19 @@
 ///   agent run (no multi-turn history carryover yet);
 ///   MCP servers supplied to `session/new` are rejected, not mounted.
 /// - `session/list` covers sessions created on this connection only.
+///
+/// Gateway-child mode (v2): when the process env carries
+/// `DSH_BLOOD_APPROVAL_MODE=mailbox`, `run_loop` wires the gateway
+/// mailbox approval policy (`agent.gateway_policy`, mailbox under
+/// `<session_root>/.approvals/`) instead of the stdio client policy,
+/// so a gateway-spawned `acp` child never consults on its stdio
+/// pipe (which is reserved for ACP protocol). The gateway forwards
+/// `$events` waterfall answers into that mailbox. Also,
+/// `session/new` accepts a client-supplied `sessionId` params field
+/// (charset `[A-Za-z0-9_-]`, max 128) and uses it verbatim as the
+/// session-file id, which lets the gateway child keep the gateway
+/// session id (one session file per gateway session). Absent or
+/// invalid supplied ids keep the historic minting behavior.
 namespace acp
 
 pub const acp.PROTOCOL_VERSION: u64 = 1u64;
@@ -110,6 +123,39 @@ pub fn acp.new_server(api_key: str, base_url: str, model: str, root: str) -> acp
         root: root.clone(),
         policy: agent.client_policy(""),
     }
+}
+
+/// Approval policy for an ACP server from the
+/// `DSH_BLOOD_APPROVAL_MODE` env value: `"mailbox"` selects the
+/// gateway mailbox policy (mailbox dir `<root>/.approvals`, the same
+/// layout the gateway scans); every other value keeps the stdio
+/// client-mediated policy. Pure.
+pub fn acp.approval_policy_for_env(mode_env: str, root: str) -> agent.ApprovalPolicy {
+    if mode_env == "mailbox" {
+        agent.gateway_policy("".clone(), std.path.join(root.clone(), ".approvals".clone()))
+    } else {
+        agent.client_policy("")
+    }
+}
+
+/// True when a client-supplied `session/new` sessionId may be used
+/// verbatim as the session-file id: 1..128 chars of
+/// `[A-Za-z0-9_-]`. Pure (confinement: no `/`, no dots, so the id can
+/// never escape the session dir in session.blood's path layout).
+pub fn acp.valid_supplied_session_id(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
 }
 
 /// Legacy pure permission vocabulary (phase 2): the default answer to a
@@ -871,19 +917,45 @@ pub fn acp.Server.handle_line(
                     } else if acp.has_nonempty_list(params.clone(), "additionalDirectories") {
                         out.push(acp.error_line(id_token, acp.ERR_INVALID_PARAMS, "additionalDirectories is not supported"))
                     } else {
-                        s.counter = s.counter + 1u64
-                        let session_id: str = "acp-${s.counter}"
-                        try {
-                            session_id = session.new_session_id()?
-                        } catch {
-                            std.os.Errno { .. } => session_id = "acp-${s.counter}",
+                        // Gateway-child mode: a valid client-supplied
+                        // sessionId is used verbatim (and a repeat new
+                        // for an id this server already created is
+                        // idempotent), so the child session file is
+                        // the gateway session file.
+                        let supplied: str = acp.jstr(params.clone(), "sessionId")
+                        let session_id: str = ""
+                        match acp.find_session(s.clone(), supplied.clone()) {
+                            .Some(_) => {
+                                if supplied.len() > 0u64 && acp.valid_supplied_session_id(supplied.clone()) {
+                                    session_id = supplied.clone()
+                                }
+                            },
+                            .None => (),
                         }
-                        s.sessions.push(acp.SessionRec {
-                            session_id: session_id.clone(),
-                            cwd: cwd.clone(),
-                            model: s.model.clone(),
-                            prompt_count: 0u64,
-                        })
+                        if session_id.len() == 0u64 && acp.valid_supplied_session_id(supplied.clone()) {
+                            session_id = supplied.clone()
+                        }
+                        if session_id.len() == 0u64 {
+                            s.counter = s.counter + 1u64
+                            session_id = "acp-${s.counter}"
+                            try {
+                                session_id = session.new_session_id()?
+                            } catch {
+                                std.os.Errno { .. } => session_id = "acp-${s.counter}",
+                            }
+                        }
+                        let already: bool = match acp.find_session(s.clone(), session_id.clone()) {
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                        if !already {
+                            s.sessions.push(acp.SessionRec {
+                                session_id: session_id.clone(),
+                                cwd: cwd.clone(),
+                                model: s.model.clone(),
+                                prompt_count: 0u64,
+                            })
+                        }
                         let result: str = "{\"sessionId\":"
                         result.push(acp.js(session_id.clone()))
                         result.push(",\"configOptions\":")
@@ -1341,6 +1413,15 @@ pub fn acp.run_loop() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.
     let root: str = app.effective_session_root(s.clone())
     let srv: acp.Server = acp.new_server(api_key, base_url, model, root.clone())
     srv.credential_error = cred_err.clone()
+    // Gateway-child mode: DSH_BLOOD_APPROVAL_MODE=mailbox swaps the
+    // stdio client consult for the gateway mailbox consult (the
+    // gateway process owns the GUI round-trip and writes result
+    // files under <root>/.approvals).
+    let approval_env: str = match std.sys.Env.var("DSH_BLOOD_APPROVAL_MODE") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    srv.policy = acp.approval_policy_for_env(approval_env.clone(), root.clone())
     // Concurrent stdin reader (sole Stdio reader): publishes lines
     // as files under a per-run queue dir; the loop and client-mode
     // consults poll by cursor. Threads wiring: this fn holds
@@ -1811,6 +1892,35 @@ test "replay stays graceful on legacy shapes, missing fields and content fallbac
     assert (out.get_cloned(3u64) ?? "").contains("\"status\":\"failed\"")
     assert (out.get_cloned(3u64) ?? "").contains("old err")
     assert stop_reason == "max_turn_requests"
+}
+
+test "approval_policy_for_env: mailbox selects gateway policy, others keep client" {
+    let mb: agent.ApprovalPolicy = acp.approval_policy_for_env("mailbox".clone(), "/tmp/root".clone())
+    assert mb.mode == "gateway"
+    assert mb.mailbox_dir == "/tmp/root/.approvals"
+    assert acp.approval_policy_for_env("".clone(), "/tmp/root".clone()).mode == "client"
+    assert acp.approval_policy_for_env("stdio".clone(), "/tmp/root".clone()).mode == "client"
+    assert acp.valid_supplied_session_id("s-gw-123".clone())
+    assert acp.valid_supplied_session_id("Abc_DEF-9".clone())
+    assert !acp.valid_supplied_session_id("".clone())
+    assert !acp.valid_supplied_session_id("../escape".clone())
+    assert !acp.valid_supplied_session_id("a/b".clone())
+    assert !acp.valid_supplied_session_id("a.b".clone())
+    assert !acp.valid_supplied_session_id("a b".clone())
+}
+
+test "session/new with supplied sessionId uses it verbatim and idempotently" {
+    provide { std.sys.Host } {
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "m", "/tmp/acp-test-root")
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"sessionId\":\"gw-sess-1\",\"mcpServers\":[]}}")
+        assert (created.get_cloned(0u64) ?? "").contains("\"sessionId\":\"gw-sess-1\"")
+        let again: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"sessionId\":\"gw-sess-1\",\"mcpServers\":[]}}")
+        assert (again.get_cloned(0u64) ?? "").contains("\"sessionId\":\"gw-sess-1\"")
+        assert srv.sessions.len() == 1u64
+        let bad: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/work\",\"sessionId\":\"../x\",\"mcpServers\":[]}}")
+        assert !(bad.get_cloned(0u64) ?? "").contains("\"sessionId\":\"../x\"")
+        assert srv.sessions.len() == 2u64
+    }
 }
 
 test "server defaults to client-mediated approval; cancel sets flag and next prompt clears it" {

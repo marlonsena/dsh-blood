@@ -63,22 +63,31 @@ report.
   `<session_root>/.approvals/` and only an explicit allow outcome
   (`$events/result` with a `result` value naming allow) executes the
   tool; expiry (`DSH_BLOOD_PERMISSION_TIMEOUT_S`), `next`/`rejected`
-  outcomes and malformed answers deny by default. Known limitation:
-  the gateway is single-threaded, so while a prompt run is parked
-  awaiting approval the same process cannot accept the mux socket
-  or the `$events/result` call that would answer it; with a live
-  GUI the consult currently times out and denies (fail-closed)
-  unless the mailbox is answered by another writer. Worker-thread
-  execution is blocked by the toolchain confining `std.sys.Env`
-  (read throughout the agent run path) to a single thread; see the
-  probe note in `src/gateway/gateway.blood`.
+  outcomes and malformed answers deny by default. Concurrency (v2):
+  the gateway is one process running a cooperative poll loop, and
+  each gateway session's prompt runs in its own `dsh-blood acp`
+  child process (mailbox approval mode), so concurrent prompts on
+  different sessions proceed independently and the live GUI
+  approval round-trip works: while a child consult is parked on
+  the mailbox, the gateway keeps accepting connections, emits the
+  `$events` waterfall, and routes `$events/result` answers back
+  into the mailbox. Remaining limits: a second prompt on a busy
+  session queues until the active prompt settles; `session/cancel`
+  reaches the child as an ACP cancel (honored at the child's
+  existing step/tool/transport boundaries); a crashed child fails
+  its parked prompt closed (error reply, no tool executes).
+  Worker threads inside the gateway process remain blocked by the
+  toolchain confining `std.sys.Env` (read throughout the agent run
+  path) to a single thread, which is why the run path lives in
+  child processes; see `src/gateway/gateway.blood`.
 - Trust boundaries, explicitly: the gateway binds `127.0.0.1` by
   default (expose it only with a token set); GUI approvals are
   mailbox-based (0700 dir, O_EXCL 0600 request files, nonce-bearing
-  event ids, single-user local trust) and the live GUI round-trip is
-  blocked in single-thread v1 because a parked prompt blocks the
-  gateway loop, so consults deny by default on timeout unless an
-  external writer answers the mailbox; project-layer settings
+  event ids, single-user local trust); acp children spawned by the
+  gateway receive a scrubbed-whitelist environment (provider keys,
+  session root, approval mode) and run the session workspace as
+  their cwd with the operator's privileges, same trust as the
+  tools they execute; project-layer settings
   cannot set `base_url`, `credentials`, `hooks`, or `sandbox_cmd`
   (user layer and process env only), so a cloned repo cannot point
   a named credential at an attacker server or execute code through
