@@ -1,0 +1,24 @@
+# Build output
+out/
+.blood/
+.blood-cache/
+*.b2-link-*/
+.b2-link-*/
+
+# Runtime state
+.env
+.env.*
+!.env.example
+*.log
+sessions/
+*.jsonl
+*.jsonl.zst
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Benchmark raw runs (summaries belong in benchmarks/*.md)
+benchmarks/raw/

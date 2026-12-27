@@ -1,0 +1,20 @@
+dsh-blood
+Copyright (c) 2026 Marlon Sena
+
+This project is an independent implementation in the Blood language of
+an agent motor ported from DeepSeek Harness.
+
+DeepSeek Harness
+Copyright (c) 2026 DeepSeek
+Licensed under the MIT License. See LICENSES/DeepSeek-Harness-MIT.txt.
+
+This project is built with the Blood language and toolchain,
+Copyright (c) 2026 Anomaly, licensed under the MIT License.
+See LICENSES/Blood-MIT.txt.
+
+dsh-blood is not affiliated with, sponsored by, or endorsed by DeepSeek.
+"DeepSeek" and "DeepSeek Harness" are trademarks of their respective
+owners, referenced here only to identify the upstream project from
+which this port derives. This project was not produced by DeepSeek.
+
+The software is provided "AS IS", without warranty of any kind.
