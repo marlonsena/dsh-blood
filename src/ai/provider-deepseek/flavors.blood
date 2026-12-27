@@ -116,10 +116,15 @@ pub fn deepseek.url_for(base_url: str, flavor: str) -> str {
 /// (byte-identical to the historic build_curl_config), x-api-key plus
 /// anthropic-version for anthropic. Secret hygiene (0600 file, never
 /// argv) is unchanged — this only changes header lines.
-pub fn deepseek.build_curl_config_for(flavor: str, api_key: str, url: str, body_path: str) -> str {
+pub fn deepseek.build_curl_config_for(flavor: str, api_key: str, url: str, body_path: str, session_id: str) -> str {
     let out: str = "url = \""
     out.push(deepseek.fconfig_quote(url))
-    out.push("\"\nrequest = \"POST\"\n")
+    out.push("\"\nrequest = \"POST\"\nuser-agent = \"dsh-blood/0.1.0\"\n")
+    if session_id.len() > 0u64 && deepseek.config_value_clean(session_id.clone()) {
+        out.push("header = \"x-opencode-session: ")
+        out.push(deepseek.fconfig_quote(session_id))
+        out.push("\"\n")
+    }
     if flavor == "anthropic" {
         out.push("header = \"x-api-key: ")
         out.push(deepseek.fconfig_quote(api_key))
@@ -966,11 +971,13 @@ test "url_for and auth headers per flavor" {
     assert deepseek.url_for("https://api.anthropic.com/v1/", "anthropic") == "https://api.anthropic.com/v1/messages"
     assert deepseek.url_for("", "anthropic") == "https://api.anthropic.com/v1/messages"
     assert deepseek.url_for("https://api.openai.com/v1", "responses") == "https://api.openai.com/v1/responses"
-    let anth: str = deepseek.build_curl_config_for("anthropic", "sk-ant", "https://api.anthropic.com/v1/messages", "/tmp/x/body.json")
+    let anth: str = deepseek.build_curl_config_for("anthropic", "sk-ant", "https://api.anthropic.com/v1/messages", "/tmp/x/body.json", "sess-xyz")
     assert anth.contains("x-api-key: sk-ant")
     assert anth.contains("anthropic-version: 2023-06-01")
     assert !anth.contains("Bearer")
-    let ds: str = deepseek.build_curl_config_for("deepseek", "sk-ds", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json")
+    assert anth.contains("x-opencode-session: sess-xyz")
+    assert anth.contains("user-agent = \"dsh-blood/0.1.0\"")
+    let ds: str = deepseek.build_curl_config_for("deepseek", "sk-ds", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json", "")
     assert ds.contains("Authorization: Bearer sk-ds")
     assert !ds.contains("x-api-key")
 }

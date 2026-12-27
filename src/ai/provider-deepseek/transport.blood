@@ -28,6 +28,10 @@ pub const deepseek.STATUS_MARKER: str = "__DSH_BLOOD_HTTP__:";
 pub struct deepseek.CurlTransport {
     pub curl_path: str = "/usr/bin/curl",
     pub base_url: str = "https://api.deepseek.com",
+    /// Stable per-conversation session id sent as
+    /// `x-opencode-session` (OpenCode Go routing requirement; also
+    /// harmless on other endpoints). Empty = header omitted.
+    pub session_id: str = "",
 }
 
 /// Cooperative cancel token for one model call (phase 4). The agent loop
@@ -312,12 +316,18 @@ pub fn deepseek.base_url_allowed(base_url: str) -> bool {
     false
 }
 
-priv fn deepseek.build_curl_config(api_key: str, url: str, body_path: str) -> str {
+priv fn deepseek.build_curl_config(api_key: str, url: str, body_path: str, session_id: str) -> str {
     let out: str = "url = \""
     out.push(deepseek.config_quote(url))
-    out.push("\"\nrequest = \"POST\"\nheader = \"Authorization: Bearer ")
+    out.push("\"\nrequest = \"POST\"\nuser-agent = \"dsh-blood/0.1.0\"\nheader = \"Authorization: Bearer ")
     out.push(deepseek.config_quote(api_key))
-    out.push("\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: text/event-stream\"\ndata-binary = \"@")
+    out.push("\"\n")
+    if session_id.len() > 0u64 && deepseek.config_value_clean(session_id.clone()) {
+        out.push("header = \"x-opencode-session: ")
+        out.push(deepseek.config_quote(session_id))
+        out.push("\"\n")
+    }
+    out.push("header = \"Content-Type: application/json\"\nheader = \"Accept: text/event-stream\"\ndata-binary = \"@")
     out.push(deepseek.config_quote(body_path))
     out.push("\"\n")
     out
@@ -808,7 +818,10 @@ priv fn attempt_files(
     if !deepseek.curl_config_values_clean(api_key.clone(), url.clone(), body_path.clone()) {
         fail deepseek.ProviderError { kind: deepseek.ErrKind.InvalidRequest, message: "curl config value contains CR/LF/control characters; refusing to write config" }
     }
-    let config: str = deepseek.build_curl_config_for(cfg.flavor.clone(), api_key, url, body_path.clone())
+    if t.session_id.len() > 0u64 && !deepseek.config_value_clean(t.session_id.clone()) {
+        fail deepseek.ProviderError { kind: deepseek.ErrKind.InvalidRequest, message: "session id contains CR/LF/control characters; refusing to write curl config" }
+    }
+    let config: str = deepseek.build_curl_config_for(cfg.flavor.clone(), api_key, url, body_path.clone(), t.session_id.clone())
     try {
         deepseek.write_private_file(config_path.clone(), config)?
     } catch {
@@ -1137,8 +1150,14 @@ test "curl argv never contains the API key" {
     for a in args {
         assert !a.contains("sk-test-secret")
     }
-    let config: str = deepseek.build_curl_config("sk-test-secret", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json")
+    let nosess: str = deepseek.build_curl_config("sk-test-secret", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json", "")
+    assert !nosess.contains("x-opencode-session")
+    assert nosess.contains("user-agent = \"dsh-blood/0.1.0\"")
+    let config: str = deepseek.build_curl_config("sk-test-secret", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json", "sess-123")
     assert config.contains("Authorization: Bearer sk-test-secret")
+    assert config.contains("x-opencode-session: sess-123")
+    let dirty: str = deepseek.build_curl_config("sk-test-secret", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json", "bad\nsess")
+    assert !dirty.contains("x-opencode-session")
     assert config.contains("data-binary = \"@/tmp/x/body.json\"")
 }
 

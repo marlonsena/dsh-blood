@@ -3590,7 +3590,7 @@ priv fn agent.run_once_impl(
         },
     }
     writer.append("turn/start", agent.now_ms(), "{\"turn\":${turn_no}}", false, Vec.new())?
-    let transport: deepseek.CurlTransport = deepseek.CurlTransport { base_url: base_url.clone() }
+    let transport: deepseek.CurlTransport = deepseek.CurlTransport { base_url: base_url.clone(), session_id: session_id.clone() }
     // Provider flavor (phase 4 multi-provider): DSH_BLOOD_PROVIDER wins
     // (deepseek|openai|anthropic|responses), legacy DSH_BLOOD_WIRE is
     // honored when unset, else deepseek/openai is inferred from a

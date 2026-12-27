@@ -161,3 +161,28 @@ and opencode/-prefixed ids with this key), i.e. flavor selection is
 proven live; model availability on that endpoint for this key is a
 separate routing matter. Precedence pinned by unit tests:
 env > base_url heuristic > catalog > openai default.
+
+## Update: OpenCode Go endpoint (2026-12-27)
+
+Go requires a stable `x-opencode-session` header per conversation and
+a client-identified User-Agent (docs/console/go). dsh-blood now sends
+`User-Agent: dsh-blood/0.1.0` and `x-opencode-session: <session_id>`
+on provider requests (session id sanitized; dirty ids fail closed).
+
+Live against https://opencode.ai/inference/go/openai/v1 with the
+maintainer's existing workspace key (in-memory only, never printed):
+- responses flavor, muse-ember-1.1: PASS, 1.97s wall, bash pwd tool
+  round-trip, no leak.
+- openai flavor, muse-ember-1.1: PASS, 1.94s wall, same assertion.
+
+Official arm on Go: isolated-home ACP profile only offers
+deepseek-official models; with the real profile config the catalog
+is still deepseek-official only, and the stored DeepSeek credential
+returns "Insufficient Balance" from api.deepseek.com. The official
+ACP server therefore cannot be driven to a live Ember turn from a
+bare ACP profile without registering the opencode-go provider route
+in profile config (GUI profile holds that selection elsewhere).
+Memory measured anyway, real profile, single session:
+idle VmRSS 299.0 MB / PSS 250.7 MB; peak during (failed) turn
+307.3 MB / 258.7 MB. Blood single session same protocol:
+idle 3.7/2.1 MB, peak during real tool turn 5.6/4.0 MB.
