@@ -25,8 +25,9 @@ const SESSION_ID = 'compat-fixture-1'
 const CWD = '/tmp/dsh-blood-compat-cwd'
 const EXPECTED_TYPES = [
   'turn/start',
-  'user/message',
   'step/start',
+  'system/message',
+  'user/message',
   'request/header',
   'assistant/message',
   'tool/call',

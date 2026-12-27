@@ -15,6 +15,10 @@ priv fn err_outcome(message: str) -> tools.Outcome {
 /// body or an edit result past these sizes is refused, not written.
 pub const tools.MAX_WRITE_BYTES: u64 = 4194304u64;
 pub const tools.MAX_EDIT_BYTES: u64 = 8388608u64;
+/// Read cap (finding 26): `read` stats the target first and refuses a
+/// regular file over this size before reading a single byte, directing
+/// the caller to bash head/tail instead of loading it whole.
+pub const tools.MAX_READ_BYTES: u64 = 8388608u64;
 
 /// Workspace confinement (review finding 2): canonicalize `root` and the
 /// target with `Fs.resolve` (folds `.`/`..` and expands symlinks, keeping
@@ -63,8 +67,48 @@ priv fn resolve_maybe(root: str, file_path: str) -> Result<str, str> needs { std
 }
 
 priv fn read_file_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    // Kind check before open-read (finding 26): Fs.stat follows links, so
+    // a symlink to a regular file still reads, but a FIFO, device, socket
+    // or directory is refused here instead of blocking on open/read.
+    let st: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err("Error: cannot read ${path}"),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return Result.Err("Error: cannot read ${path}: not a regular file")
+    }
     try {
         Result.Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("Error: cannot read ${path}"),
+        std.Malformed { .. } => Result.Err("Error: cannot read ${path} as UTF-8 text"),
+    }
+}
+
+/// Bounded read for the `read` tool (finding 26). Blood std has no
+/// line-iteration API, so instead of loading the whole file and only then
+/// applying the line cap: (1) stat (following links) refuses non-regular
+/// files (FIFO/device/socket/dir, kind != File) and regular files over
+/// MAX_READ_BYTES before any open-read, so a writerless FIFO cannot hang
+/// the tool and a huge/sparse file costs one stat; (2) Fs.read_regular_bounded
+/// re-checks kind and size on the open descriptor (opened non-blocking, so
+/// even a FIFO swapped in after the stat cannot hang) and fails if the file
+/// grew past the cap between stat and read. Only then is the bounded bytes
+/// decoded as strict UTF-8, preserving the prior error surface.
+priv fn read_file_bounded(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err("Error: cannot read ${path}"),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return Result.Err("Error: cannot read ${path}: not a regular file")
+    }
+    if st.len > tools.MAX_READ_BYTES {
+        return Result.Err("Error: file ${path} is ${st.len} bytes, over the ${tools.MAX_READ_BYTES} byte read limit; use bash with head or tail to inspect it instead")
+    }
+    try {
+        let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path.clone(), tools.MAX_READ_BYTES)?
+        Result.Ok(std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes))?)
     } catch {
         std.sys.IoError { .. } => Result.Err("Error: cannot read ${path}"),
         std.Malformed { .. } => Result.Err("Error: cannot read ${path} as UTF-8 text"),
@@ -81,7 +125,7 @@ priv fn tools.read_core(root: str, requested: str, offset: u64, limit: u64) -> t
     }
     let start_line: u64 = if offset == 0u64 { 1u64 } else { offset }
     let cap: u64 = if limit == 0u64 || limit > 2000u64 { 2000u64 } else { limit }
-    match tools.read_file_text(file_path.clone()) {
+    match tools.read_file_bounded(file_path.clone()) {
         .Err(message) => tools.err_outcome(message),
         .Ok(text) => {
             let lines: Vec<str> = text.lines()
@@ -214,8 +258,15 @@ priv fn tools.edit_core(
             if updated.len() > tools.MAX_EDIT_BYTES {
                 return tools.err_outcome("Error: edited content exceeds maximum size of ${tools.MAX_EDIT_BYTES} bytes")
             }
+            // Atomic publish (finding 26): Fs.write writes a sibling temp
+            // file in the same directory, fsyncs it, renames it over the
+            // target and syncs the parent dir (std save_atomic). A crash
+            // mid-write leaves the original file intact, never a torn one;
+            // any failure before the rename unlinks the temp, so no
+            // leftovers remain. On POSIX an existing regular file's mode
+            // bits are preserved across the rename.
             let failure: Option<str> = try {
-                std.sys.write_text(file_path.clone(), updated.clone())?
+                std.sys.Fs.write(file_path.clone(), std.bytes.of_str(updated.clone()))?
                 Option.None
             } catch {
                 std.sys.IoError { .. } => Option.Some { value: "Error: cannot write ${file_path}" },
@@ -409,5 +460,60 @@ test "write rejects absurd content size" {
         let out: tools.Outcome = tools.write_in_root(td.path(), "big.txt", big.clone())
         assert out.is_error
         assert !std.sys.Fs.exists(std.path.join(td.path(), "big.txt"))?
+    }
+}
+
+/// Finding 26 guards. Fixtures are created through the bash tool (same
+/// namespace). A hang regression here (stat check removed) would block
+/// forever on the FIFO open, so this suite must be run under an outer
+/// timeout; Fs.read_regular_bounded is the second line of defence.
+test "read rejects FIFO directory and oversized sparse file before reading" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-tools-readguard")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fifo: str = std.path.join(td.path(), "pipe")
+        let mk: tools.Outcome = tools.bash("mkfifo ${fifo}", "create fifo fixture", 5000u64, "")
+        assert !mk.is_error
+        let fifo_out: tools.Outcome = tools.read(fifo.clone(), 1u64, 10u64)
+        assert fifo_out.is_error
+        assert fifo_out.text.contains("not a regular file")
+        let dir_out: tools.Outcome = tools.read(td.path(), 1u64, 10u64)
+        assert dir_out.is_error
+        assert dir_out.text.contains("not a regular file")
+        let sparse: str = std.path.join(td.path(), "sparse.txt")
+        std.sys.write_text(sparse.clone(), "")?
+        let tr: tools.Outcome = tools.bash("truncate -s 16M ${sparse}", "create sparse fixture", 5000u64, "")
+        assert !tr.is_error
+        let big_out: tools.Outcome = tools.read(sparse.clone(), 1u64, 10u64)
+        assert big_out.is_error
+        assert big_out.text.contains("read limit")
+        assert big_out.text.contains("head")
+        // A normal small file still reads with unchanged output shape.
+        let small: str = std.path.join(td.path(), "small.txt")
+        std.sys.write_text(small.clone(), "still here\n")?
+        let small_out: tools.Outcome = tools.read(small.clone(), 1u64, 10u64)
+        assert !small_out.is_error
+        assert small_out.text == "1: still here\n\n(End of file - total 1 lines)"
+    }
+}
+
+test "edit publishes atomically preserving mode and leaves no temp file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-tools-editatomic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "c2.txt")
+        std.sys.write_text(path.clone(), "alpha beta alpha")?
+        let before: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))?
+        let done: tools.Outcome = tools.edit(path.clone(), "beta", "gamma", false)
+        assert !done.is_error
+        assert std.sys.Fs.read_text(path.clone())? == "alpha gamma alpha"
+        let after: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))?
+        assert (before.mode & 511u16) == (after.mode & 511u16)
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(td.path())?
+        assert entries.len() == 1u64
+        for entry in entries.clone() {
+            assert !entry.name.contains("blood-tmp")
+            assert !entry.name.contains(".tmp")
+        }
     }
 }

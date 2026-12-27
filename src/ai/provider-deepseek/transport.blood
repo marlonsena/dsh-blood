@@ -11,10 +11,11 @@
 /// files are created 0600 atomically (open_mode_os + CreateNew) before any
 /// secret byte is written, the temp dir carries an OS-random suffix, and
 /// cleanup failures propagate in the attempt error instead of being
-/// swallowed (main prints that error to stderr). Idle timeout
-/// is 300s between chunks (per-read); residual: a slow-drip stream that
-/// sends at least one chunk per 300s window never trips it within one
-/// attempt (no total wall-clock deadline by design here).
+/// swallowed (main prints that error to stderr). Bounds (findings 12/25):
+/// idle timeout 300s between chunks (per-read), curl --max-time 600s per
+/// attempt, and a 64 MiB total cap on accumulated raw response bytes
+/// enforced incrementally in the read loop (abort on exceed). A slow-drip
+/// stream is therefore bounded by both the wall clock and the byte cap.
 namespace deepseek
 
 pub const deepseek.STATUS_MARKER: str = "__DSH_BLOOD_HTTP__:";
@@ -22,6 +23,16 @@ pub const deepseek.STATUS_MARKER: str = "__DSH_BLOOD_HTTP__:";
 pub struct deepseek.CurlTransport {
     pub curl_path: str = "/usr/bin/curl",
     pub base_url: str = "https://api.deepseek.com",
+}
+
+/// Total accumulated response byte cap per attempt (64 MiB). Covers the
+/// SSE body, error bodies and the trailing status marker, all of which
+/// ride in the same raw buffer.
+pub const deepseek.MAX_RESPONSE_BYTES: u64 = 67108864u64;
+
+/// True once the accumulated raw response exceeds MAX_RESPONSE_BYTES.
+pub fn deepseek.response_over_cap(total: u64) -> bool {
+    total > deepseek.MAX_RESPONSE_BYTES
 }
 
 priv fn config_quote(s: str) -> str {
@@ -58,27 +69,79 @@ pub fn deepseek.curl_config_values_clean(api_key: str, url: str, body_path: str)
     deepseek.config_value_clean(api_key) && deepseek.config_value_clean(url) && deepseek.config_value_clean(body_path)
 }
 
+/// Proper authority parse (finding 6): authority is the segment after
+/// `scheme://` up to the first '/', '?' or '#'. ANY '@' (userinfo), '%'
+/// (percent-encoded host) or '\' in the authority rejects (empty host),
+/// as do a '[' host with junk after ']', a non-digit/empty port, and
+/// stray brackets. Returning "" is the rejection signal: https requires
+/// a non-empty host and http requires an exact loopback match, so ""
+/// fails both. This kills the `127.0.0.1:8080@evil.test` trick, where
+/// stopping at the first ':' mistook userinfo for a loopback host while
+/// curl sent the Bearer token to evil.test.
 priv fn host_of(base_url: str, scheme_len: u64) -> str {
     let rest: str = base_url[scheme_len..base_url.len()].clone()
     let end: u64 = rest.len()
     for i in 0u64..rest.len() {
         let b: u8 = rest.byte(i)
-        if b == 47u8 || b == 58u8 {
+        if b == 92u8 {
+            return ""
+        }
+        if b == 47u8 || b == 63u8 || b == 35u8 {
             end = i
             break
         }
     }
-    // Bracketed IPv6 ([::1]): the colon scan above would cut inside the
-    // brackets, so take everything through the closing bracket instead.
-    if rest.starts_with("[") {
-        for i in 0u64..rest.len() {
-            if rest.byte(i) == 93u8 {
-                return rest[0u64..i + 1u64].clone()
+    let auth: str = rest[0u64..end].clone()
+    for i in 0u64..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b == 64u8 || b == 37u8 || b == 92u8 {
+            return ""
+        }
+    }
+    if auth.starts_with("[") {
+        for i in 0u64..auth.len() {
+            if auth.byte(i) == 93u8 {
+                // After ']' only an optional ":port" (digits) may follow.
+                if i + 1u64 < auth.len() {
+                    if auth.byte(i + 1u64) != 58u8 || i + 2u64 >= auth.len() {
+                        return ""
+                    }
+                    for j in i + 2u64..auth.len() {
+                        let b: u8 = auth.byte(j)
+                        if b < 48u8 || b > 57u8 {
+                            return ""
+                        }
+                    }
+                }
+                return auth[0u64..i + 1u64].clone()
             }
         }
-        return rest.clone()
+        return ""
     }
-    rest[0u64..end].clone()
+    let hend: u64 = auth.len()
+    for i in 0u64..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b == 91u8 || b == 93u8 {
+            return ""
+        }
+        if b == 58u8 {
+            hend = i
+            break
+        }
+    }
+    if hend < auth.len() {
+        // Port after the first ':': non-empty, digits only.
+        if hend + 1u64 >= auth.len() {
+            return ""
+        }
+        for j in hend + 1u64..auth.len() {
+            let b: u8 = auth.byte(j)
+            if b < 48u8 || b > 57u8 {
+                return ""
+            }
+        }
+    }
+    auth[0u64..hend].clone()
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -133,6 +196,9 @@ pub fn deepseek.build_curl_config(api_key: str, url: str, body_path: str) -> str
 /// without HOME because CA trust comes from the system bundle (plus any
 /// SSL_CERT_FILE/SSL_CERT_DIR the operator deliberately exports).
 /// `-D dump` captures response headers (Retry-After) into the private dir.
+/// `--max-time 600` bounds total wall clock per attempt and
+/// `--max-filesize` mirrors MAX_RESPONSE_BYTES as a curl-side backstop;
+/// the read loop enforces the same cap incrementally regardless.
 pub fn deepseek.curl_argv(config_path: str, dump_path: str) -> Vec<str> {
     let args: Vec<str> = Vec.new()
     args.push("-q")
@@ -142,6 +208,10 @@ pub fn deepseek.curl_argv(config_path: str, dump_path: str) -> Vec<str> {
     args.push(config_path.clone())
     args.push("-D")
     args.push(dump_path.clone())
+    args.push("--max-time")
+    args.push("600")
+    args.push("--max-filesize")
+    args.push("67108864")
     args.push("-w")
     args.push("\n__DSH_BLOOD_HTTP__:%{http_code}\n")
     args
@@ -255,6 +325,12 @@ priv fn days_from_civil(y0: i64, m0: i64, d0: i64) -> i64 {
 }
 
 priv fn digits_at(s: str, start: u64, len: u64) -> i64 {
+    // Cap BEFORE accumulating (finding 14): 15 digits max is < 2^63, so a
+    // server-supplied 30-digit Retry-After returns -1 instead of
+    // overflowing/trapping i64. Callers treat -1 as unparseable.
+    if len > 15u64 {
+        return -1i64
+    }
     let v: i64 = 0i64
     for i in start..start + len {
         let b: u8 = s.byte(i)
@@ -637,6 +713,15 @@ priv fn attempt_files(
         if n == 0u64 {
             break
         }
+        // Total response cap (finding 12): checked incrementally on every
+        // chunk before feeding the parser, so a slow-drip stream of
+        // individually-capped events cannot grow `raw` without bound.
+        // Breaking here falls into the read_err path below, which aborts
+        // (kills) the child and skips any further reads.
+        if deepseek.response_over_cap(raw.len()) {
+            read_err = Option.Some { value: deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "response exceeds ${deepseek.MAX_RESPONSE_BYTES} byte cap" } }
+            break
+        }
         let chunk: Vec<u8> = raw.view_of()[before..raw.len()].to_vec()
         let events: Vec<wire.SseEvent> = try {
             parser.feed(chunk.view_of())?
@@ -789,12 +874,23 @@ test "curl argv never contains the API key" {
 
 test "-q is the first curl argv and header dump is requested" {
     let args: Vec<str> = deepseek.curl_argv("/tmp/x/curl.conf", "/tmp/x/headers.dump")
-    assert args.len() == 9u64
+    assert args.len() == 13u64
     assert args[0u64] == "-q"
     assert args[1u64] == "-N"
     assert args[3u64] == "-K"
     assert args[5u64] == "-D"
     assert args[6u64] == "/tmp/x/headers.dump"
+    assert args[7u64] == "--max-time"
+    assert args[8u64] == "600"
+    assert args[9u64] == "--max-filesize"
+    assert args[10u64] == "67108864"
+}
+
+test "total response cap constant and predicate" {
+    assert deepseek.MAX_RESPONSE_BYTES == 67108864u64
+    assert !deepseek.response_over_cap(0u64)
+    assert !deepseek.response_over_cap(deepseek.MAX_RESPONSE_BYTES)
+    assert deepseek.response_over_cap(deepseek.MAX_RESPONSE_BYTES + 1u64)
 }
 
 test "CR LF and control chars in config values are rejected" {
@@ -822,6 +918,20 @@ test "https enforced with loopback http exception only" {
     assert !deepseek.base_url_allowed("https://")
     assert !deepseek.base_url_allowed("")
     assert !deepseek.base_url_allowed("https://api.deepseek.com\ninsecure")
+    // Finding 6 bypass family: userinfo must never masquerade as loopback.
+    assert !deepseek.base_url_allowed("http://127.0.0.1:8080@evil.test/")
+    assert !deepseek.base_url_allowed("http://user:pass@127.0.0.1:8080/")
+    assert !deepseek.base_url_allowed("http://localhost@evil.test/")
+    assert !deepseek.base_url_allowed("http://[::1]:80@evil.test/")
+    assert !deepseek.base_url_allowed("https://user@api.deepseek.com/")
+    assert !deepseek.base_url_allowed("http://%31%32%37.0.0.1:8080/")
+    assert !deepseek.base_url_allowed("http://127.0.0.1\\@evil.test/")
+    assert !deepseek.base_url_allowed("http://[::1]junk/")
+    assert !deepseek.base_url_allowed("http://127.0.0.1:/")
+    assert !deepseek.base_url_allowed("http://127.0.0.1:80x/")
+    assert deepseek.base_url_allowed("http://LOCALHOST:4317/")
+    assert deepseek.base_url_allowed("http://LocalHost/")
+    assert deepseek.base_url_allowed("http://[::1]")
 }
 
 test "minimal env keeps whitelist and drops the API key" {
@@ -880,6 +990,9 @@ test "retry-after parses delta-seconds and HTTP-date" {
     assert deepseek.parse_retry_after_ms("garbage", now) is Option.None
     assert deepseek.parse_retry_after_ms("", now) is Option.None
     assert deepseek.parse_retry_after_ms("-5", now) is Option.None
+    // Finding 14: >15 digits must not overflow i64; falls back to None.
+    assert deepseek.parse_retry_after_ms("123456789012345678901234567890", now) is Option.None
+    assert deepseek.parse_retry_after_ms("1234567890123456", now) is Option.None
 }
 
 test "retry-after extracted from header dump case-insensitively, last wins" {

@@ -1,5 +1,8 @@
 /// SSE framing per SPEC-motor section 1.3: incremental UTF-8 decode over
 /// arbitrary byte chunk splits, dispatch on blank line only, [DONE] required.
+/// Line terminators: LF, CRLF and lone CR (finding 25 residual) all end a
+/// line; a CRLF split across chunks is still one terminator (skip_lf
+/// swallows the LF that starts the next chunk).
 /// Caps (REVIEW-code-2026-12-26 finding 25): a single line may not exceed
 /// MAX_LINE_BYTES and one event's accumulated data may not exceed
 /// MAX_EVENT_DATA_BYTES; exceeding either fails with the distinct
@@ -34,10 +37,14 @@ pub struct wire.SseParser {
     pub done: bool = false,
     pub bom_checked: bool = false,
     // Scan offset invariant: p.buf[p.scan..] is unscanned; p.buf[..p.scan]
-    // holds no newline. Lines are consumed by offset and the consumed
+    // holds no line terminator. Lines are consumed by offset and the consumed
     // prefix is compacted once per feed, instead of rescanning from 0
     // and cloning the remainder per line (O(n^2) on many-line chunks).
     pub scan: u64 = 0u64,
+    // True when the previous chunk ended exactly on a CR terminator: if
+    // the next chunk starts with LF it is the second half of one CRLF
+    // terminator and is swallowed instead of reading as a blank line.
+    pub skip_lf: bool = false,
 }
 
 pub fn wire.SseParser.new() -> wire.SseParser {
@@ -107,6 +114,13 @@ pub fn wire.SseParser.feed(mut p: wire.SseParser, chunk: [u8]) -> Vec<wire.SseEv
     // much of that partial line was already searched. `ls` is the current
     // line's start; searches resume at `sfrom` so a long partial line fed
     // byte-by-byte is not rescanned from zero on every chunk.
+    if p.skip_lf {
+        p.skip_lf = false
+        if p.buf.len() > 0u64 && p.buf.byte(0u64) == 10u8 {
+            p.buf = p.buf[1u64..p.buf.len()].clone()
+            p.scan = 0u64
+        }
+    }
     if p.scan > p.buf.len() {
         p.scan = p.buf.len()
     }
@@ -115,15 +129,18 @@ pub fn wire.SseParser.feed(mut p: wire.SseParser, chunk: [u8]) -> Vec<wire.SseEv
     while true {
         let found: bool = false
         let idx: u64 = 0u64
+        let term: u8 = 10u8
         for i in sfrom..p.buf.len() {
-            if p.buf.byte(i) == 10u8 {
+            let b: u8 = p.buf.byte(i)
+            if b == 10u8 || b == 13u8 {
                 found = true
                 idx = i
+                term = b
                 break
             }
         }
         if !found {
-            // No newline in the unscanned tail: enforce the line cap on
+            // No terminator in the unscanned tail: enforce the line cap on
             // the partial line before it can grow without bound.
             if p.buf.len() - ls > wire.MAX_LINE_BYTES {
                 fail wire.SseError.Oversized { message: "SSE line exceeds ${wire.MAX_LINE_BYTES} bytes" }
@@ -135,7 +152,18 @@ pub fn wire.SseParser.feed(mut p: wire.SseParser, chunk: [u8]) -> Vec<wire.SseEv
             fail wire.SseError.Oversized { message: "SSE line exceeds ${wire.MAX_LINE_BYTES} bytes" }
         }
         let line: str = p.buf[ls..idx].clone()
-        ls = idx + 1u64
+        if term == 13u8 {
+            // CR or CRLF: consume CRLF as one terminator when the LF is
+            // already here; at buffer end defer via skip_lf for a split.
+            if idx + 1u64 < p.buf.len() {
+                ls = if p.buf.byte(idx + 1u64) == 10u8 { idx + 2u64 } else { idx + 1u64 }
+            } else {
+                ls = idx + 1u64
+                p.skip_lf = true
+            }
+        } else {
+            ls = idx + 1u64
+        }
         sfrom = ls
         if line.ends_with("\r") {
             line = line[0u64..line.len() - 1u64].clone()
@@ -176,7 +204,8 @@ pub fn wire.SseParser.feed(mut p: wire.SseParser, chunk: [u8]) -> Vec<wire.SseEv
         }
     }
     // One compaction per feed: drop consumed lines, keep the unscanned
-    // tail (which contains no newline, by the scan invariant).
+    // tail (which contains no terminator, by the scan invariant; a
+    // trailing CR already consumed above survives via skip_lf).
     if ls > 0u64 {
         p.buf = p.buf[ls..p.buf.len()].clone()
         p.scan = 0u64
@@ -316,4 +345,34 @@ test "small events still dispatch after scan-offset compaction" {
     assert evs.len() == 2u64
     assert evs[0].data == "one"
     assert evs[1].data == "two"
+}
+
+test "CR-only line endings dispatch like LF" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let evs: Vec<wire.SseEvent> = p.feed(std.bytes.of_str("data: one\r\rdata: [DONE]\r\r").view_of())?
+    assert evs.len() == 2u64
+    assert evs[0].data == "one"
+    assert !evs[0].is_done
+    assert evs[1].is_done
+    wire.SseParser.finish(p)?
+}
+
+test "CRLF split across chunks is one terminator, not a blank line" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let evs1: Vec<wire.SseEvent> = p.feed(std.bytes.of_str("data: one\r").view_of())?
+    assert evs1.len() == 0u64
+    // The LF starting this chunk completes the CRLF; it must not dispatch.
+    let evs2: Vec<wire.SseEvent> = p.feed(std.bytes.of_str("\ndata: two\r\n\r\n").view_of())?
+    assert evs2.len() == 1u64
+    assert evs2[0].data == "one\ntwo"
+}
+
+test "CR-only split across chunks dispatches on the blank CR" {
+    let p: wire.SseParser = wire.SseParser.new()
+    let _ = p.feed(std.bytes.of_str("data: x\r").view_of())?
+    let evs: Vec<wire.SseEvent> = p.feed(std.bytes.of_str("\rdata: [DONE]\r\r").view_of())?
+    assert evs.len() == 2u64
+    assert evs[0].data == "x"
+    assert evs[1].is_done
+    wire.SseParser.finish(p)?
 }

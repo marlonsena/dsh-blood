@@ -118,13 +118,19 @@ priv fn map_usage(u: std.json.Value) -> wire.Usage {
     let total: Option<u64> = Option.None
     match vnum(u, "total_tokens") {
         .Some(wire_total) => {
-            if prompt + completion == wire_total {
-                total = Option.Some { value: prompt + completion }
+            // Checked total cross-check without u64 addition (review 28b):
+            // prompt+completion matches the wire total iff the total
+            // covers prompt and the remainder is exactly completion. The
+            // naive addition could overflow-trap on hostile usage values.
+            if wire_total >= prompt && wire_total - prompt == completion {
+                total = Option.Some { value: wire_total }
             }
         },
         .None => (),
     }
     wire.Usage {
+        // Cache subtraction clamped at 0 (review 28b): a hit count above
+        // prompt_tokens is provider nonsense, not a negative input size.
         input_tokens: if hit > prompt { 0u64 } else { prompt - hit },
         output_tokens: completion,
         cache_read_tokens: hit,
@@ -207,7 +213,14 @@ pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Del
         .Some(.List { items }) => {
             for i in 0u64..items.len() {
                 let tc: std.json.Value = items.get(i).clone()
-                let idx: u64 = vnum_or(tc.clone(), "index", 0u64)
+                // Index is the merge key (review 28a): a missing, negative,
+                // float, or overflowing index must not silently fall back
+                // to 0 and merge into another call; vnum yields None for
+                // all of those, so fail Malformed instead.
+                let idx: u64 = match vnum(tc.clone(), "index") {
+                    .Some(n) => n,
+                    .None => fail wire.SseError.Malformed { message: "tool_calls delta missing or invalid index" },
+                }
                 let id_opt: Option<str> = match vopt_str(tc.clone(), "id") {
                     .Some(s) => if s.len() > 0u64 { Option.Some { value: s } } else { Option.None },
                     .None => Option.None,
@@ -286,7 +299,19 @@ pub fn wire.Assembler.finish(move a: wire.Assembler) -> wire.Assembled fails { w
     }
     let out: wire.Assembled = acc
     match pending_finish {
-        .Some(f) => out.finish = f,
+        .Some(f) => {
+            out.finish = f
+            // Finish-vs-calls cross-check (review 28c): tool_calls with
+            // zero assembled calls, or stop with pending calls, is a
+            // malformed stream, not a successful response. Absent
+            // finish_reason keeps the historic count-based dispatch.
+            if (f is wire.FinishKind.ToolCalls) && out.calls.len() == 0u64 {
+                fail wire.SseError.Malformed { message: "finish_reason tool_calls with no tool calls assembled" }
+            }
+            if (f is wire.FinishKind.Stop) && out.calls.len() > 0u64 {
+                fail wire.SseError.Malformed { message: "finish_reason stop with pending tool calls" }
+            }
+        },
         .None => (),
     }
     match pending_usage {
@@ -342,4 +367,41 @@ test "reasoning then text accumulate" {
     let done: wire.Assembled = a.finish()?
     assert done.reasoning == "think"
     assert done.text == "answer"
+}
+
+test "tool-call delta without valid index is Malformed, never index 0" {
+    let missing: wire.Assembler = wire.Assembler.new()
+    let r1: Result<Vec<wire.Delta>, wire.SseError> = try missing.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")
+    assert r1 is .Err(wire.SseError.Malformed { .. })
+    let negative: wire.Assembler = wire.Assembler.new()
+    let r2: Result<Vec<wire.Delta>, wire.SseError> = try negative.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")
+    assert r2 is .Err(wire.SseError.Malformed { .. })
+    let float: wire.Assembler = wire.Assembler.new()
+    let r3: Result<Vec<wire.Delta>, wire.SseError> = try float.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0.5,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")
+    assert r3 is .Err(wire.SseError.Malformed { .. })
+    let textual: wire.Assembler = wire.Assembler.new()
+    let r4: Result<Vec<wire.Delta>, wire.SseError> = try textual.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":\"0\",\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")
+    assert r4 is .Err(wire.SseError.Malformed { .. })
+}
+
+test "usage arithmetic is checked and cache subtraction clamps at zero" {
+    let a: wire.Assembler = wire.Assembler.new()
+    let _ = a.apply("{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":18446744073709551615,\"prompt_cache_hit_tokens\":50,\"total_tokens\":18446744073709551615}}")?
+    let done: wire.Assembled = a.finish()?
+    let u: wire.Usage = done.usage ?? wire.Usage {}
+    assert u.input_tokens == 0u64
+    assert u.cache_read_tokens == 50u64
+    assert u.total_tokens is Option.None
+}
+
+test "finish_reason cross-check rejects tool_calls without calls and stop with calls" {
+    let no_calls: wire.Assembler = wire.Assembler.new()
+    let _ = no_calls.apply("{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"tool_calls\"}]}")?
+    let r1: Result<wire.Assembled, wire.SseError> = try no_calls.finish()
+    assert r1 is .Err(wire.SseError.Malformed { .. })
+    let pending: wire.Assembler = wire.Assembler.new()
+    let _ = pending.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")?
+    let _ = pending.apply("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")?
+    let r2: Result<wire.Assembled, wire.SseError> = try pending.finish()
+    assert r2 is .Err(wire.SseError.Malformed { .. })
 }
