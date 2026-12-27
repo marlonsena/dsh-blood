@@ -39,8 +39,13 @@
 /// EVERY function (`Get-ChildItem Function:`) as
 /// `__DSH_PWSH_FN__:<name>:<base64>` lines, where the base64 decodes
 /// to the full reconstructed definition text `function <name>
-/// <definition>` (`FunctionInfo.Definition` is the scriptblock text
-/// including braces). On the FIRST run only, a baseline block is
+/// {<definition>}` (`FunctionInfo.Definition` is the scriptblock
+/// BODY text WITHOUT the outer braces, so the dump re-wraps it in
+/// `{...}`; emitting it bare was the CI 2026-12-27 regression:
+/// `function Get-Greeting "hi-..."` is a parameter-binding error,
+/// the restore's `Invoke-Expression` threw, the silent `catch {}`
+/// swallowed it, and the function never came back). On the FIRST
+/// run only, a baseline block is
 /// dumped BEFORE the user command (between random BASESTART/BASEEND
 /// markers) capturing the fresh-pwsh builtin set (`prompt` etc.).
 /// The pure diff then persists only functions that are new or
@@ -911,11 +916,15 @@ pub fn pwsh_persistent.fn_seed_lines(tombstones: Vec<str>, fns: Vec<pwsh_persist
 }
 
 /// pwsh trailer line dumping every function as
-/// `__DSH_PWSH_FN__:<name>:<base64-of-"function <name> <definition>">`.
+/// `__DSH_PWSH_FN__:<name>:<base64-of-"function <name> {<definition>}">`.
+/// `FunctionInfo.Definition` excludes the outer braces (it is the
+/// scriptblock body), so the dump MUST re-wrap it in `{...}` or the
+/// reconstructed text is not a valid function definition and the
+/// seed `Invoke-Expression` fails (silently, under `catch {}`).
 /// A function whose Definition is unavailable is skipped (try/catch).
 /// Pure (builds the script text).
 pub fn pwsh_persistent.fn_dump_line() -> str {
-    "Get-ChildItem Function: | ForEach-Object { try { $$dsh_fn_full = \"function \" + $$_.Name + \" \" + $$_.Definition; $$dsh_fn_b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($$dsh_fn_full)); Write-Output \"__DSH_PWSH_FN__:$$($$_.Name):$$dsh_fn_b64\" } catch {} }\n".clone()
+    "Get-ChildItem Function: | ForEach-Object { try { $$dsh_fn_full = \"function \" + $$_.Name + \" {\" + $$_.Definition + \"}\"; $$dsh_fn_b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($$dsh_fn_full)); Write-Output \"__DSH_PWSH_FN__:$$($$_.Name):$$dsh_fn_b64\" } catch {} }\n".clone()
 }
 
 /// Starts a snapshot pwsh session rooted at `root` (the initial cwd;
