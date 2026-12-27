@@ -925,6 +925,10 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     // lives in terminal.blood (terminal.resize_spec()); dispatch
     // in agent.blood via terminal.dispatch.
     specs.push(terminal.resize_spec())
+    // LSP references, appended last. Spec body lives in lsp.blood
+    // (lsp.references_spec()); dispatch in agent.blood via the
+    // persistent LSP registry.
+    specs.push(lsp.references_spec())
     specs
 }
 

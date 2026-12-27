@@ -32,7 +32,7 @@ pub fn app.version_string() -> str {
 }
 
 pub fn app.usage_string() -> str {
-    "usage: dsh-blood <command> [args]\n  --version      print version\n  doctor         check curl, config and session root (no secrets printed)\n  print <prompt> run one prompt and print the assistant response\n  acp            ACP subprocess mode (NDJSON JSON-RPC over stdio)\n  serve [--port N] [--host ADDR] [--gui-dir DIR]  Typert gateway v1 (env: DSH_BLOOD_GUI_PORT/HOST/GUI_DIR/TOKEN)\n"
+    "usage: dsh-blood <command> [args]\n  --version      print version\n  doctor         check curl, config and session root (no secrets printed)\n  print [--image <path>...] <prompt> run one prompt and print the assistant response (--image: png/jpg/jpeg/gif/webp inside cwd, max 10 files x 5MiB; also --image=<path>)\n  acp            ACP subprocess mode (NDJSON JSON-RPC over stdio)\n  serve [--port N] [--host ADDR] [--gui-dir DIR]  Typert gateway v1 (env: DSH_BLOOD_GUI_PORT/HOST/GUI_DIR/TOKEN)\n"
 }
 
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
@@ -180,6 +180,170 @@ priv fn doctor() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if curl_ok { 0u8 } else { 1u8 }
 }
 
+/// Parsed `print` argv: prompt words joined with single spaces
+/// (historical behavior), `--image` paths in order, and `error`
+/// ("" when clean) for usage failures. Pure data, see
+/// [[app.parse_print_args]].
+pub struct app.PrintArgs {
+    pub prompt: str = "",
+    pub images: Vec<str> = Vec.new(),
+    pub error: str = "",
+}
+
+/// Pure `print` argv parser: `--image <path>` and `--image=<path>`
+/// collect image paths wherever they appear; every other word joins
+/// the prompt. A missing `--image` value or any other `--flag` is a
+/// usage error in `error` (the partial parse is returned as-is).
+pub fn app.parse_print_args(args: Vec<str>) -> app.PrintArgs {
+    let out: app.PrintArgs = app.PrintArgs {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let word: str = args.get_cloned(i) ?? ""
+        if word == "--image" {
+            if i + 1u64 >= args.len() {
+                out.error = "print: --image needs a path argument"
+                return out
+            }
+            out.images.push(args.get_cloned(i + 1u64) ?? "")
+            i = i + 2u64
+            continue
+        }
+        if word.starts_with("--image=") {
+            let p: str = word[8u64..word.len()].clone()
+            if p.len() == 0u64 {
+                out.error = "print: --image needs a path argument"
+                return out
+            }
+            out.images.push(p.clone())
+            i = i + 1u64
+            continue
+        }
+        if word.starts_with("--") {
+            out.error = "print: unknown flag ${word}"
+            return out
+        }
+        if out.prompt.len() > 0u64 {
+            out.prompt.push(" ")
+        }
+        out.prompt.push(word.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Image mime implied by the path extension (case-insensitive):
+/// .png, .jpg/.jpeg, .gif, .webp; "" for anything else. Pure.
+pub fn app.image_mime_for_path(path: str) -> str {
+    let low: str = app.lower_ascii(path.clone())
+    if low.ends_with(".png") {
+        return "image/png"
+    }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        return "image/jpeg"
+    }
+    if low.ends_with(".gif") {
+        return "image/gif"
+    }
+    if low.ends_with(".webp") {
+        return "image/webp"
+    }
+    ""
+}
+
+/// Magic-byte sniff for the allowlisted image types (png/jpeg/gif/
+/// webp); "" when the leading bytes match none of them. Pure.
+pub fn app.sniff_image_mime(bytes: Vec<u8>) -> str {
+    let n: u64 = bytes.len()
+    if n >= 8u64 && (bytes.get_cloned(0u64) ?? 0u8) == 137u8 && (bytes.get_cloned(1u64) ?? 0u8) == 80u8 && (bytes.get_cloned(2u64) ?? 0u8) == 78u8 && (bytes.get_cloned(3u64) ?? 0u8) == 71u8 && (bytes.get_cloned(4u64) ?? 0u8) == 13u8 && (bytes.get_cloned(5u64) ?? 0u8) == 10u8 && (bytes.get_cloned(6u64) ?? 0u8) == 26u8 && (bytes.get_cloned(7u64) ?? 0u8) == 10u8 {
+        return "image/png"
+    }
+    if n >= 3u64 && (bytes.get_cloned(0u64) ?? 0u8) == 255u8 && (bytes.get_cloned(1u64) ?? 0u8) == 216u8 && (bytes.get_cloned(2u64) ?? 0u8) == 255u8 {
+        return "image/jpeg"
+    }
+    if n >= 4u64 && (bytes.get_cloned(0u64) ?? 0u8) == 71u8 && (bytes.get_cloned(1u64) ?? 0u8) == 73u8 && (bytes.get_cloned(2u64) ?? 0u8) == 70u8 && (bytes.get_cloned(3u64) ?? 0u8) == 56u8 {
+        return "image/gif"
+    }
+    if n >= 12u64 && (bytes.get_cloned(0u64) ?? 0u8) == 82u8 && (bytes.get_cloned(1u64) ?? 0u8) == 73u8 && (bytes.get_cloned(2u64) ?? 0u8) == 70u8 && (bytes.get_cloned(3u64) ?? 0u8) == 70u8 && (bytes.get_cloned(8u64) ?? 0u8) == 87u8 && (bytes.get_cloned(9u64) ?? 0u8) == 69u8 && (bytes.get_cloned(10u64) ?? 0u8) == 66u8 && (bytes.get_cloned(11u64) ?? 0u8) == 80u8 {
+        return "image/webp"
+    }
+    ""
+}
+
+/// Loads and validates `print --image` files into hydrated
+/// attachment refs, under the SAME caps as ACP ingest
+/// ([[acp.MAX_IMAGE_BYTES]] 5 MiB/file, [[acp.MAX_IMAGES_PER_PROMPT]]
+/// 10 files): extension mime (png/jpg/jpeg/gif/webp), magic-byte
+/// sniff must agree with the extension, size cap enforced by stat
+/// before any read. Confinement: every path resolves through
+/// `tools.resolve_rooted` against `cwd`, so relative escapes
+/// (`../x.png`) and absolute paths outside `cwd` (including symlink
+/// escapes) are rejected with the "escapes workspace root" error.
+/// Returns (refs, "") on success or ([], error) on the first
+/// violation; refs carry base64 `data` for the agent impl, exactly
+/// like ACP-hydrated refs.
+pub fn app.load_print_images(cwd: str, paths: Vec<str>) -> (Vec<wire.AttachmentRef>, str) needs { std.sys.Fs } {
+    let refs: Vec<wire.AttachmentRef> = Vec.new()
+    if paths.len() > acp.MAX_IMAGES_PER_PROMPT {
+        return (Vec.new(), "too many images in prompt (max 10)")
+    }
+    for i in 0u64..paths.len() {
+        let requested: str = paths.get_cloned(i) ?? ""
+        if requested.len() == 0u64 {
+            return (Vec.new(), "print --image: needs a path argument")
+        }
+        let mime: str = app.image_mime_for_path(requested.clone())
+        if mime.len() == 0u64 {
+            return (Vec.new(), "print --image: unsupported image extension in ${requested} (expected .png, .jpg, .jpeg, .gif, or .webp)")
+        }
+        let canon: str = match tools.resolve_rooted(cwd.clone(), requested.clone()) {
+            .Ok(p) => p,
+            .Err(message) => return (Vec.new(), "print --image: ${message}"),
+        }
+        let st: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(canon.clone())) {
+            .Ok(s) => s,
+            .Err(_) => return (Vec.new(), "print --image: cannot read ${requested}: no such file"),
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            return (Vec.new(), "print --image: cannot read ${requested}: not a regular file")
+        }
+        if st.len == 0u64 {
+            return (Vec.new(), "print --image: image file is empty: ${requested}")
+        }
+        if st.len > acp.MAX_IMAGE_BYTES {
+            return (Vec.new(), "print --image: image exceeds the 5MiB size cap (${requested} is ${st.len} bytes)")
+        }
+        let raw: Vec<u8> = match try std.sys.Fs.read_regular_bounded(canon.clone(), acp.MAX_IMAGE_BYTES) {
+            .Ok(b) => std.bytes.Bytes.into_vec(move b),
+            .Err(_) => return (Vec.new(), "print --image: cannot read ${requested}"),
+        }
+        let sniffed: str = app.sniff_image_mime(raw.clone())
+        if sniffed != mime {
+            let shown: str = if sniffed.len() > 0u64 { sniffed.clone() } else { "unknown".clone() }
+            return (Vec.new(), "print --image: image content (${shown}) does not match extension in ${requested} (expected ${mime})")
+        }
+        let dims: (u64, u64) = session.image_dimensions(raw.clone(), mime.clone())
+        refs.push(wire.AttachmentRef {
+            mime: mime.clone(),
+            path: session.attachment_relpath(session.attachment_hash(raw.clone()), mime.clone()),
+            data: std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard),
+            bytes: raw.len(),
+            width: dims.0,
+            height: dims.1,
+        })
+    }
+    (refs, "".clone())
+}
+
 priv fn run_mapped(
     api_key: str,
     base_url: str,
@@ -188,6 +352,7 @@ priv fn run_mapped(
     root: str,
     session_id: str,
     prompt: str,
+    attachments: Vec<wire.AttachmentRef>,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { deepseek.ProviderError } {
     let pol: agent.ApprovalPolicy = match app.PRINT_POLICY_MODE.clone() {
         "allow_all" => agent.allow_all_policy(),
@@ -197,7 +362,7 @@ priv fn run_mapped(
     // the caller always receives the evolved policy; print discards it
     // (single-shot) and maps the Err arm back to ProviderError exactly
     // as the old catch did.
-    let (r, _pol): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy(api_key, base_url, model, cwd, root, session_id, prompt, pol.clone())
+    let (r, _pol): (Result<str, agent.RunError>, agent.ApprovalPolicy) = agent.run_once_with_policy_attachments(api_key, base_url, model, cwd, root, session_id, prompt, attachments.clone(), pol.clone())
     match r {
         .Ok(t) => t,
         .Err(e) => match e {
@@ -209,25 +374,38 @@ priv fn run_mapped(
 }
 
 priv fn print_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let prompt: str = ""
+    let argv: Vec<str> = Vec.new()
     let i: u64 = 1u64
     while true {
         match std.sys.Env.arg(i) {
             .Some(word) => {
-                if prompt.len() > 0u64 {
-                    prompt.push(" ")
-                }
-                prompt.push(word)
+                argv.push(word.clone())
             },
             .None => break,
         }
         i = i + 1u64
     }
+    let parsed: app.PrintArgs = app.parse_print_args(argv.clone())
+    if parsed.error.len() > 0u64 {
+        std.sys.Stdio.eprintln("error: ${parsed.error}")
+        return 2u8
+    }
+    let prompt: str = parsed.prompt.clone()
     if prompt.len() == 0u64 {
         std.sys.Stdio.eprintln("error: print needs a prompt argument")
         return 2u8
     }
     let cwd: str = app.env_or("PWD", "")
+    // Validate + hydrate --image files BEFORE any credential or
+    // provider work, so a validation error is distinguishable from
+    // a provider-stage failure. Confinement root is the cwd ("."
+    // only when PWD is unset/empty).
+    let conf_root: str = if cwd.len() > 0u64 { cwd.clone() } else { ".".clone() }
+    let (attachments, img_err): (Vec<wire.AttachmentRef>, str) = app.load_print_images(conf_root.clone(), parsed.images.clone())
+    if img_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("error: ${img_err}")
+        return 1u8
+    }
     let (s, load_err): (settings.Settings, str) = app.load_settings_or_error(cwd.clone())
     if load_err.len() > 0u64 {
         std.sys.Stdio.eprintln("error: ${load_err}")
@@ -257,6 +435,7 @@ priv fn print_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.s
         root.clone(),
         session_id,
         prompt.clone(),
+        attachments.clone(),
     )
     let text: str = match result {
         .Ok(t) => t,
@@ -405,7 +584,8 @@ priv fn serve_mode() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.s
 test "version and usage strings are stable" {
     assert app.version_string() == "dsh-blood 0.1.0"
     assert app.usage_string().contains("doctor")
-    assert app.usage_string().contains("print <prompt>")
+    assert app.usage_string().contains("print [--image <path>...] <prompt>")
+    assert app.usage_string().contains("--image=<path>")
     assert app.usage_string().contains("serve [--port N]")
     // Phase-4 CTO decision: CLI print runs the named permissive policy.
     assert app.PRINT_POLICY_MODE == "allow_all"
@@ -423,4 +603,196 @@ test "env precedence: pick_env prefers non-empty env, credential_name defaults" 
     assert s.base_url == "https://settings.example"
     assert s.session_root == "/tmp/settings-root"
     assert s.compression == "none"
+}
+/// 1x1 PNG header bytes (signature + IHDR dims), shared fixture for
+/// the print --image tests below.
+priv fn tiny_png_bytes() -> Vec<u8> {
+    let png: Vec<u8> = Vec.new()
+    for b in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8] {
+        png.push(b)
+    }
+    png
+}
+
+test "print --image flag parsing: multiple, equals form, unknown and missing value" {
+    let argv: Vec<str> = Vec.new()
+    argv.push("--image")
+    argv.push("a.png")
+    argv.push("look")
+    argv.push("at")
+    argv.push("--image=b.jpg")
+    argv.push("this")
+    argv.push("--image")
+    argv.push("c.gif")
+    let parsed: app.PrintArgs = app.parse_print_args(argv.clone())
+    assert parsed.error == ""
+    assert parsed.prompt == "look at this"
+    assert parsed.images.len() == 3u64
+    assert parsed.images.get_cloned(0u64) == Option.Some { value: "a.png" }
+    assert parsed.images.get_cloned(1u64) == Option.Some { value: "b.jpg" }
+    assert parsed.images.get_cloned(2u64) == Option.Some { value: "c.gif" }
+    // Plain prompt (historical behavior) is unchanged.
+    let plain_argv: Vec<str> = Vec.new()
+    plain_argv.push("hello")
+    plain_argv.push("world")
+    let plain: app.PrintArgs = app.parse_print_args(plain_argv.clone())
+    assert plain.error == ""
+    assert plain.prompt == "hello world"
+    assert plain.images.len() == 0u64
+    // Unknown flag is a usage error naming the flag.
+    let bad_argv: Vec<str> = Vec.new()
+    bad_argv.push("--wat")
+    bad_argv.push("hi")
+    let bad: app.PrintArgs = app.parse_print_args(bad_argv.clone())
+    assert bad.error.contains("unknown flag")
+    assert bad.error.contains("--wat")
+    // Missing value: trailing --image and bare --image=.
+    let miss_argv: Vec<str> = Vec.new()
+    miss_argv.push("hi")
+    miss_argv.push("--image")
+    let miss: app.PrintArgs = app.parse_print_args(miss_argv.clone())
+    assert miss.error.contains("--image needs a path")
+    let eq_argv: Vec<str> = Vec.new()
+    eq_argv.push("--image=")
+    eq_argv.push("hi")
+    let eq: app.PrintArgs = app.parse_print_args(eq_argv.clone())
+    assert eq.error.contains("--image needs a path")
+}
+
+test "print --image validation: caps, extension, sniff, confinement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-print-image")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let png: Vec<u8> = app.tiny_png_bytes()
+        std.sys.Fs.write(std.path.join(root.clone(), "a.png"), png.clone())?
+        std.sys.Fs.write(std.path.join(root.clone(), "UP.PNG"), png.clone())?
+        std.sys.Fs.write(std.path.join(root.clone(), "bad.txt"), png.clone())?
+        std.sys.Fs.write(std.path.join(root.clone(), "fake.png"), std.bytes.of_str("not an image".clone()))?
+        let gif: Vec<u8> = Vec.new()
+        for b in [71u8, 73u8, 70u8, 56u8, 57u8, 97u8, 1u8, 0u8, 1u8, 0u8] {
+            gif.push(b)
+        }
+        std.sys.Fs.write(std.path.join(root.clone(), "wrong.png"), gif.clone())?
+        let outside: str = std.path.join(td.path(), "outside.png")
+        std.sys.Fs.write(outside.clone(), png.clone())?
+        // Happy path: relative and in-root absolute both hydrate.
+        let one: Vec<str> = Vec.new()
+        one.push("a.png")
+        let (refs, err): (Vec<wire.AttachmentRef>, str) = app.load_print_images(root.clone(), one.clone())
+        assert err == ""
+        assert refs.len() == 1u64
+        let r0: wire.AttachmentRef = refs.get_cloned(0u64) ?? wire.AttachmentRef {}
+        assert r0.mime == "image/png"
+        assert r0.path.starts_with("attachments/")
+        assert r0.path.ends_with(".png")
+        assert r0.bytes == png.len()
+        assert r0.width == 1u64 && r0.height == 1u64
+        assert r0.data.len() > 0u64
+        let abs_paths: Vec<str> = Vec.new()
+        abs_paths.push(std.path.join(root.clone(), "UP.PNG"))
+        let (arefs, aerr): (Vec<wire.AttachmentRef>, str) = app.load_print_images(root.clone(), abs_paths.clone())
+        assert aerr == ""
+        assert arefs.len() == 1u64
+        // Missing file.
+        let miss: Vec<str> = Vec.new()
+        miss.push("missing.png")
+        let (mrefs, merr): (Vec<wire.AttachmentRef>, str) = app.load_print_images(root.clone(), miss.clone())
+        assert mrefs.len() == 0u64
+        assert merr.contains("cannot read")
+        // Bad extension (even with png content).
+        let badext: Vec<str> = Vec.new()
+        badext.push("bad.txt")
+        assert app.load_print_images(root.clone(), badext.clone()).1.contains("extension")
+        // Sniff mismatch: text bytes in a .png, gif bytes in a .png.
+        let fake: Vec<str> = Vec.new()
+        fake.push("fake.png")
+        assert app.load_print_images(root.clone(), fake.clone()).1.contains("does not match")
+        let wrong: Vec<str> = Vec.new()
+        wrong.push("wrong.png")
+        let (wrefs, werr): (Vec<wire.AttachmentRef>, str) = app.load_print_images(root.clone(), wrong.clone())
+        assert wrefs.len() == 0u64
+        assert werr.contains("does not match")
+        assert werr.contains("image/gif")
+        // Confinement: ../ escape and absolute outside path.
+        let esc: Vec<str> = Vec.new()
+        esc.push("../outside.png")
+        assert app.load_print_images(root.clone(), esc.clone()).1.contains("escapes workspace root")
+        let esabs: Vec<str> = Vec.new()
+        esabs.push(outside.clone())
+        assert app.load_print_images(root.clone(), esabs.clone()).1.contains("escapes workspace root")
+        // Count cap (same constant/message family as ACP ingest):
+        // 11 files are refused before any read.
+        let many: Vec<str> = Vec.new()
+        for _i in 0u64..11u64 {
+            many.push("a.png")
+        }
+        assert app.load_print_images(root.clone(), many.clone()).1.contains("too many images")
+        assert acp.MAX_IMAGES_PER_PROMPT == 10u64
+        assert acp.MAX_IMAGE_BYTES == 5242880u64
+        // Size cap: a >5MiB file is refused by stat, message shared
+        // with the ACP cap wording.
+        let big: Vec<u8> = png.clone()
+        while big.len() <= acp.MAX_IMAGE_BYTES {
+            big.push(0u8)
+        }
+        std.sys.Fs.write(std.path.join(root.clone(), "big.png"), big.clone())?
+        let bigp: Vec<str> = Vec.new()
+        bigp.push("big.png")
+        let (brefs, berr): (Vec<wire.AttachmentRef>, str) = app.load_print_images(root.clone(), bigp.clone())
+        assert brefs.len() == 0u64
+        assert berr.contains("5MiB")
+    }
+}
+
+test "print --image dispatch: valid image reaches provider stage, invalid stops at validation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-print-image-dispatch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let sess_root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(sess_root.clone())?
+        std.sys.Fs.write(std.path.join(root.clone(), "a.png"), app.tiny_png_bytes())?
+        // Validation stage: a bad file yields a validation error and
+        // no refs, so the provider is never called (no session).
+        let badp: Vec<str> = Vec.new()
+        badp.push("missing.png")
+        let (brefs, berr): (Vec<wire.AttachmentRef>, str) = app.load_print_images(root.clone(), badp.clone())
+        assert brefs.len() == 0u64
+        assert berr.contains("cannot read")
+        assert !std.sys.Fs.exists(session.session_path(sess_root.clone(), root.clone(), "sess-print-img-1"))?
+        // Valid image: refs hydrate, then run_mapped passes them
+        // into the same agent attachments plumbing ACP uses. The
+        // dead loopback fails at the PROVIDER stage: the error
+        // carries no validation markers, and the session proves the
+        // turn got past ingest (sidecar + user/message logged).
+        let okp: Vec<str> = Vec.new()
+        okp.push("a.png")
+        let (refs, err): (Vec<wire.AttachmentRef>, str) = app.load_print_images(root.clone(), okp.clone())
+        assert err == ""
+        assert refs.len() == 1u64
+        let result: Result<str, deepseek.ProviderError> = try app.run_mapped("sk-test".clone(), "http://127.0.0.1:9".clone(), "deepseek-v4-flash".clone(), root.clone(), sess_root.clone(), "sess-print-img-1".clone(), "look at this".clone(), refs.clone())
+        match result {
+            .Err(e) => {
+                assert !e.message.contains("--image")
+                assert !e.message.contains("5MiB")
+                assert !e.message.contains("escapes workspace root")
+            },
+            .Ok(_) => assert false,
+        }
+        let r0: wire.AttachmentRef = refs.get_cloned(0u64) ?? wire.AttachmentRef {}
+        let sidecar: str = std.path.join(session.attachment_dir(sess_root.clone(), root.clone(), "sess-print-img-1".clone()), r0.path[12u64..r0.path.len()].clone())
+        assert std.sys.Fs.exists(sidecar.clone())?
+        let spath: str = session.session_path(sess_root.clone(), root.clone(), "sess-print-img-1".clone())
+        let lines: Vec<str> = session.read_lines(spath.clone())?
+        let saw_image: bool = false
+        for line in lines.clone() {
+            if line.contains("user/message") && line.contains("[image: attachments/") {
+                saw_image = true
+            }
+        }
+        assert saw_image
+    }
 }

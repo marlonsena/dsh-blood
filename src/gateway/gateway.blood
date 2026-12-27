@@ -1096,6 +1096,710 @@ pub fn gateway.acp_cancel_line(sid: str) -> str {
     s
 }
 
+// ---------------------------------------------------------------- settings/describe + commands (qw 5+6)
+//
+// Upstream wire shapes (evidence in deepseek-harness/packages/client +
+// packages/settings/settings/src/types.ts +
+// packages/interaction/commands/src/types.ts):
+// - settings/describe value is exactly SettingsDescribeValue
+//   {writable, hasDocument, namespaces: [{ns, schema, value, applies,
+//   secrets: [{path, set}], revision}]}. The fixture implementation
+//   (client/connection/src/client/fixture.ts settingsRemotes.describe)
+//   returns exactly those fields, so this builder emits no extra
+//   top-level or namespace fields (strict-schema safe either way);
+//   the effective dsh-blood fields (model/effort/provider/base_url/
+//   credential/summary/...) live inside the free-form namespace
+//   `value`, secrets are reported by path + `set` bool only.
+// - commands/list value is a bare array of CommandDescriptor
+//   {name, description, input?: {hint, attachments?}} (fixture
+//   commandRemotes.list), addressed by {agentId} (also accepting
+//   sessionId/request.sessionId/address.sessionId spellings).
+// - commands/execute args are {agentId, line, images?} and the value
+//   is CommandExecution {commandId, result: {kind: "success", text?}
+//   | {kind: "error", text}}; an unknown session is the error
+//   envelope code "session/not-found" (fixture requireGoalSession).
+//   Unknown command names answer a kind:"error" result (named, not a
+//   crash), mirroring the fixture permission-error style.
+// Execute coverage in gateway v1: doctor (settings summary +
+// credential presence by name), model (echo of the existing
+// session/selectModel semantics; selection is not persisted),
+// echo, goal/goal_start/goal_complete/goal_block (+ pause/resume/
+// clear subcommands) and plan (enter/exit/propose) by appending a
+// tool/call+tool/result pair to the session log, exactly the shapes
+// agent.tool_call_data/tool_result_data write (agent.blood, priv
+// there, replicated here): goal/plan state then re-derives from
+// tool RESULT texts on the next prompt (goal.derive_from_results /
+// plan.derive_from_results). compact and todo return a structured
+// kind:"error" "not implemented in gateway v1" result.
+
+/// Value of env var `name` in `K=V` pairs ("" when absent). Pure.
+pub fn gateway.env_pair_value(pairs: Vec<str>, name: str) -> str {
+    for pair in pairs.clone() {
+        if gateway.env_name_of(pair.clone()) == name.clone() {
+            let n: u64 = name.len
+            if pair.len > n + 1u64 {
+                return pair[n + 1u64..pair.len].clone()
+            }
+            return "".clone()
+        }
+    }
+    "".clone()
+}
+
+/// True when `name` is present in `pairs` with a non-empty value.
+/// Presence only: the value itself never enters any payload this
+/// helper feeds. Pure.
+pub fn gateway.env_pair_present(pairs: Vec<str>, name: str) -> bool {
+    gateway.env_pair_value(pairs.clone(), name.clone()).len > 0u64
+}
+
+/// Live process env as `K=V` pairs (for the pure builders below).
+priv fn gateway.live_env_pairs() -> Vec<str> needs { std.sys.Env } {
+    let pairs: Vec<str> = Vec.new()
+    for (k, v) in std.sys.Env.vars() {
+        pairs.push("${k}=${v}".clone())
+    }
+    pairs
+}
+
+/// Layered settings for the gateway cwd (user+project merged, plus
+/// the DSH_BLOOD_PRESET overlay) as (settings, "") or (defaults,
+/// secret-free error message). Mirrors app.load_settings.
+priv fn gateway.load_gateway_settings(cwd: str) -> (settings.Settings, str) needs { std.sys.Fs, std.sys.Env } {
+    let s: settings.Settings = settings.default()
+    let err: str = ""
+    try {
+        let loaded: settings.Settings = settings.load(cwd.clone())?
+        let preset: str = match std.sys.Env.var("DSH_BLOOD_PRESET") {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        if preset.len() > 0u64 {
+            s = settings.with_preset(loaded.clone(), preset.clone())?
+        } else {
+            s = loaded.clone()
+        }
+    } catch {
+        e => err = e.message(),
+    }
+    (s, err)
+}
+
+/// Effective model: env DSH_BLOOD_MODEL over the gateway-resolved
+/// cfg.model (serve_mode already applied env>settings) over the
+/// settings file value. Pure.
+pub fn gateway.describe_model(cfg: gateway.Config, s: settings.Settings, pairs: Vec<str>) -> str {
+    let env_model: str = gateway.env_pair_value(pairs.clone(), "DSH_BLOOD_MODEL".clone())
+    if env_model.len() > 0u64 {
+        return env_model
+    }
+    if cfg.model.len() > 0u64 {
+        return cfg.model.clone()
+    }
+    s.model.clone()
+}
+
+/// Effective base URL: env DEEPSEEK_BASE_URL over cfg.base_url over
+/// the settings file value. Pure.
+pub fn gateway.describe_base_url(cfg: gateway.Config, s: settings.Settings, pairs: Vec<str>) -> str {
+    let env_base: str = gateway.env_pair_value(pairs.clone(), "DEEPSEEK_BASE_URL".clone())
+    if env_base.len() > 0u64 {
+        return env_base
+    }
+    if cfg.base_url.len() > 0u64 {
+        return cfg.base_url.clone()
+    }
+    s.base_url.clone()
+}
+
+/// Provider name: env DSH_BLOOD_PROVIDER or "deepseek". Pure.
+pub fn gateway.describe_provider(pairs: Vec<str>) -> str {
+    let p: str = gateway.env_pair_value(pairs.clone(), "DSH_BLOOD_PROVIDER".clone())
+    if p.len() > 0u64 { p } else { "deepseek".clone() }
+}
+
+/// settings/describe payload (see the section header for the exact
+/// upstream shape). `pairs` is the env snapshot used ONLY for
+/// presence checks: secret values never enter the output, only
+/// credential/env NAMES and present booleans. writable=false (the
+/// gateway serves no settings write RPC) and hasDocument=false
+/// (no openSettingsDocument RPC), so the GUI hides write controls
+/// and the open-document action. Pure.
+pub fn gateway.settings_describe_json(cfg: gateway.Config, s: settings.Settings, pairs: Vec<str>) -> str {
+    let cred_env: str = match settings.credential_env_var(s.clone(), s.credential.clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let api_present: bool = cfg.api_key.len() > 0u64
+        || gateway.env_pair_present(pairs.clone(), "DEEPSEEK_API_KEY".clone())
+        || (cred_env.len() > 0u64 && gateway.env_pair_present(pairs.clone(), cred_env.clone()))
+    let secrets: str = "{\"path\":[\"apiKey\"],\"set\":"
+    secrets.push(if api_present { "true" } else { "false" })
+    secrets.push("}")
+    let creds: str = "["
+    let first_cred: bool = true
+    for pair in s.credentials.clone() {
+        if !first_cred {
+            creds.push(",")
+        }
+        first_cred = false
+        creds.push("{\"name\":")
+        creds.push(gateway.json_string(pair.0.clone()))
+        creds.push(",\"env\":")
+        creds.push(gateway.json_string(pair.1.clone()))
+        creds.push(",\"present\":")
+        creds.push(if gateway.env_pair_present(pairs.clone(), pair.1.clone()) { "true" } else { "false" })
+        creds.push("}")
+        let sec: str = ",{\"path\":["
+        sec.push(gateway.json_string(pair.0.clone()))
+        sec.push("],\"set\":")
+        sec.push(if gateway.env_pair_present(pairs.clone(), pair.1.clone()) { "true" } else { "false" })
+        sec.push("}")
+        secrets.push(sec.clone())
+    }
+    creds.push("]")
+    let presets: str = "["
+    let first_preset: bool = true
+    for pair in s.presets.clone() {
+        if !first_preset {
+            presets.push(",")
+        }
+        first_preset = false
+        presets.push(gateway.json_string(pair.0.clone()))
+    }
+    presets.push("]")
+    let mcps: str = "["
+    let first_mcp: bool = true
+    for srv in s.mcp_servers.clone() {
+        if !first_mcp {
+            mcps.push(",")
+        }
+        first_mcp = false
+        mcps.push(gateway.json_string(srv.name.clone()))
+    }
+    mcps.push("]")
+    let root_eff: str = if s.session_root.len() > 0u64 { s.session_root.clone() } else { cfg.session_root.clone() }
+    let value: str = "{\"model\":"
+    value.push(gateway.json_string(gateway.describe_model(cfg.clone(), s.clone(), pairs.clone())))
+    value.push(",\"effort\":")
+    value.push(gateway.json_string(s.effort.clone()))
+    value.push(",\"provider\":")
+    value.push(gateway.json_string(gateway.describe_provider(pairs.clone())))
+    value.push(",\"base_url\":")
+    value.push(gateway.json_string(gateway.describe_base_url(cfg.clone(), s.clone(), pairs.clone())))
+    value.push(",\"credential\":")
+    value.push(gateway.json_string(s.credential.clone()))
+    value.push(",\"permission_timeout_s\":")
+    value.push_u64(s.permission_timeout_s)
+    value.push(",\"stream_max_s\":")
+    value.push_u64(s.stream_max_s)
+    value.push(",\"session_root\":")
+    value.push(gateway.json_string(root_eff.clone()))
+    value.push(",\"compression\":")
+    value.push(gateway.json_string(s.compression.clone()))
+    value.push(",\"goal_max_rounds\":")
+    value.push_u64(s.goal_max_rounds)
+    value.push(",\"telemetry_endpoint\":")
+    value.push(gateway.json_string(settings.user_telemetry_endpoint(s.clone())))
+    value.push(",\"title_llm\":")
+    value.push(if s.title_llm { "true" } else { "false" })
+    value.push(",\"credentials\":")
+    value.push(creds.clone())
+    value.push(",\"presets\":")
+    value.push(presets.clone())
+    value.push(",\"hooks_count\":")
+    value.push_u64(s.hooks.len())
+    value.push(",\"mcp_servers\":")
+    value.push(mcps.clone())
+    value.push(",\"summary\":")
+    value.push(gateway.json_string(settings.summary(s.clone())))
+    value.push("}")
+    let out: str = "{\"writable\":false,\"hasDocument\":false,\"namespaces\":[{\"ns\":\"dsh-blood\",\"schema\":{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"base_url\":{\"type\":\"string\"},\"credential\":{\"type\":\"string\"},\"permission_timeout_s\":{\"type\":\"integer\"},\"stream_max_s\":{\"type\":\"integer\"},\"session_root\":{\"type\":\"string\"},\"compression\":{\"type\":\"string\"},\"goal_max_rounds\":{\"type\":\"integer\"},\"telemetry_endpoint\":{\"type\":\"string\"},\"title_llm\":{\"type\":\"boolean\"},\"credentials\":{\"type\":\"array\"},\"presets\":{\"type\":\"array\"},\"hooks_count\":{\"type\":\"integer\"},\"mcp_servers\":{\"type\":\"array\"},\"summary\":{\"type\":\"string\"}}},\"value\":"
+    out.push(value.clone())
+    out.push(",\"applies\":\"live\",\"secrets\":[")
+    out.push(secrets.clone())
+    out.push("],\"revision\":0}]}")
+    out
+}
+
+/// Doctor report text for `/doctor`: settings summary plus
+/// effective routing and credential presence by NAME only (never a
+/// secret value; the GUI token is reported as configured-or-not).
+/// Pure.
+pub fn gateway.doctor_text(cfg: gateway.Config, s: settings.Settings, pairs: Vec<str>, load_err: str) -> str {
+    let cred_name: str = if s.credential.len() > 0u64 { s.credential.clone() } else { "default".clone() }
+    let cred_env: str = match settings.credential_env_var(s.clone(), s.credential.clone()) {
+        .Some(v) => v,
+        .None => "DEEPSEEK_API_KEY".clone(),
+    }
+    let cred_present: bool = cfg.api_key.len() > 0u64 || gateway.env_pair_present(pairs.clone(), cred_env.clone())
+    let cred_present_s: str = if cred_present { "true".clone() } else { "false".clone() }
+    let tok_s: str = if cfg.token.len() > 0u64 { "true".clone() } else { "false".clone() }
+    let model_eff: str = gateway.describe_model(cfg.clone(), s.clone(), pairs.clone())
+    let provider_eff: str = gateway.describe_provider(pairs.clone())
+    let base_eff: str = gateway.describe_base_url(cfg.clone(), s.clone(), pairs.clone())
+    let text: str = "dsh-blood gateway doctor\nsettings: ${settings.summary(s.clone())}"
+    text.push("\nmodel=${model_eff} provider=${provider_eff} base_url=${base_eff}")
+    text.push("\nsession_root=${cfg.session_root} cwd=${cfg.cwd} gui_token_configured=${tok_s}")
+    text.push("\ncredential=${cred_name} env=${cred_env} present=${cred_present_s}")
+    for pair in s.credentials.clone() {
+        let present_s: str = if gateway.env_pair_present(pairs.clone(), pair.1.clone()) { "true".clone() } else { "false".clone() }
+        text.push("\ncredential ${pair.0}: env=${pair.1} present=${present_s}")
+    }
+    if load_err.len() > 0u64 {
+        text.push("\nsettings_error: ${load_err}")
+    }
+    text
+}
+
+/// Parse one slash-command line into (name, raw args with the
+/// separator whitespace verbatim, trimmed rest), mirroring the
+/// upstream structured split. A non-slash or empty line yields an
+/// empty name. Pure.
+pub fn gateway.parse_command(line: str) -> (str, str, str) {
+    let t: str = line.trim().clone()
+    if t.len == 0u64 || t.byte(0u64) != 47u8 {
+        return ("".clone(), "".clone(), t.clone())
+    }
+    let i: u64 = 1u64
+    while i < t.len {
+        let b: u8 = t.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    let raw: str = if i < t.len { t[i..t.len].clone() } else { "".clone() }
+    (t[1u64..i].clone(), raw.clone(), raw.trim().clone())
+}
+
+/// Split a trimmed string into (first word, trimmed remainder).
+/// Pure.
+pub fn gateway.split_first(s: str) -> (str, str) {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    let rest: str = if i < s.len { s[i..s.len].trim().clone() } else { "".clone() }
+    (s[0u64..i].clone(), rest)
+}
+
+/// commands/list payload: CommandDescriptor array (upstream shape,
+/// bare array, no envelope fields of our own). Pure.
+pub fn gateway.commands_list_json() -> str {
+    let s: str = "[{\"name\":\"compact\",\"description\":\"Compact this session context (not implemented in gateway v1)\"},"
+    s.push("{\"name\":\"doctor\",\"description\":\"Show gateway configuration and credential presence (names only)\"},")
+    s.push("{\"name\":\"echo\",\"description\":\"Echo the command arguments\",\"input\":{\"hint\":\"text to echo\"}},")
+    s.push("{\"name\":\"goal\",\"description\":\"Set or view the long-running goal: /goal <objective>, /goal complete <evidence>, /goal block <reason>\",\"input\":{\"hint\":\"<objective>|complete <evidence>|block <reason>\",\"attachments\":true}},")
+    s.push("{\"name\":\"goal_start\",\"description\":\"Start a goal with an objective\",\"input\":{\"hint\":\"<objective>\"}},")
+    s.push("{\"name\":\"goal_complete\",\"description\":\"Mark the active goal complete with evidence\",\"input\":{\"hint\":\"<evidence>\"}},")
+    s.push("{\"name\":\"goal_block\",\"description\":\"Mark the active goal blocked with a reason\",\"input\":{\"hint\":\"<reason>\"}},")
+    s.push("{\"name\":\"model\",\"description\":\"Show or select the session model\",\"input\":{\"hint\":\"[provider/]model\"}},")
+    s.push("{\"name\":\"plan\",\"description\":\"Enter or leave plan mode: /plan [message] or /plan off\",\"input\":{\"hint\":\"[off|message]\",\"attachments\":true}},")
+    s.push("{\"name\":\"todo\",\"description\":\"Manage the todo list (not implemented in gateway v1; use the todo tool in a prompt)\",\"input\":{\"hint\":\"<task text>\"}}]")
+    s
+}
+
+/// Session id addressed by a commands call: agentId (upstream),
+/// then sessionId, request.sessionId, address.sessionId. Pure.
+pub fn gateway.command_sid(args: std.json.Value) -> str {
+    let direct: str = gateway.vstr(args.clone(), "agentId")
+    if direct.len() > 0u64 {
+        return direct
+    }
+    let by_session: str = gateway.vstr(args.clone(), "sessionId")
+    if by_session.len() > 0u64 {
+        return by_session
+    }
+    let req: std.json.Value = match gateway.vget(args.clone(), "request") {
+        .Some(r) => r,
+        .None => std.json.Value.Null,
+    }
+    let by_req: str = gateway.vstr(req.clone(), "sessionId")
+    if by_req.len() > 0u64 {
+        return by_req
+    }
+    let addr: std.json.Value = match gateway.vget(args.clone(), "address") {
+        .Some(a) => a,
+        .None => std.json.Value.Null,
+    }
+    gateway.vstr(addr.clone(), "sessionId")
+}
+
+/// True when the execute args carry a non-empty images or
+/// attachments list. Pure.
+pub fn gateway.args_has_attachments(args: std.json.Value) -> bool {
+    let imgs: bool = match gateway.vget(args.clone(), "images") {
+        .Some(.List { items }) => items.len() > 0u64,
+        _ => false,
+    }
+    if imgs {
+        return true
+    }
+    match gateway.vget(args.clone(), "attachments") {
+        .Some(.List { items }) => items.len() > 0u64,
+        _ => false,
+    }
+}
+
+/// CommandExecution payload {commandId, result:{kind, text?}}.
+/// Pure.
+pub fn gateway.execution_json(command_id: str, kind: str, text: str) -> str {
+    let s: str = "{\"commandId\":"
+    s.push(gateway.json_string(command_id.clone()))
+    s.push(",\"result\":{\"kind\":")
+    s.push(gateway.json_string(kind.clone()))
+    if text.len() > 0u64 {
+        s.push(",\"text\":")
+        s.push(gateway.json_string(text.clone()))
+    }
+    s.push("}}")
+    s
+}
+
+/// v4 `tool/call` data, byte-shaped exactly like the agent loop's
+/// builder (agent.tool_call_data, priv): {turn, step, callId, name,
+/// arguments(raw JSON string)}. Pure.
+pub fn gateway.tool_call_data(turn_no: u64, step1: u64, call_id: str, name: str, arguments: str) -> str {
+    let out: str = "{\"turn\":${turn_no},\"step\":"
+    out.push_u64(step1)
+    out.push(",\"callId\":")
+    out.push(gateway.json_string(call_id.clone()))
+    out.push(",\"name\":")
+    out.push(gateway.json_string(name.clone()))
+    out.push(",\"arguments\":")
+    out.push(gateway.json_string(arguments.clone()))
+    out.push("}")
+    out
+}
+
+/// v4 `tool/result` data, byte-shaped exactly like the agent
+/// loop's builder (agent.tool_result_data, priv). Pure.
+pub fn gateway.tool_result_data(turn_no: u64, step1: u64, call_id: str, text: str, is_error: bool) -> str {
+    let out: str = "{\"turn\":${turn_no},\"step\":"
+    out.push_u64(step1)
+    let msg_id: str = "msg-tool-${call_id}"
+    out.push(",\"message\":{\"id\":")
+    out.push(gateway.json_string(msg_id.clone()))
+    out.push(",\"role\":\"tool\",\"source\":{\"kind\":\"tool\",\"callId\":")
+    out.push(gateway.json_string(call_id.clone()))
+    out.push("},\"toolCallId\":")
+    out.push(gateway.json_string(call_id.clone()))
+    out.push(",\"content\":[{\"type\":\"text\",\"text\":")
+    out.push(gateway.json_string(text.clone()))
+    out.push("}],\"isError\":")
+    out.push(if is_error { "true" } else { "false" })
+    out.push("}}")
+    out
+}
+
+/// Tool-result texts of a session log in order (the derivation
+/// input for goal/plan state), via the shared projection fold.
+priv fn gateway.result_texts(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for entry in session.fold_lines(lines.clone()).entries.clone() {
+        if entry.kind == "tool_result" {
+            out.push(entry.text.clone())
+        }
+    }
+    out
+}
+
+/// Next turn number for a synthetic gateway tool pair: max logged
+/// data.turn + 1 (1 on an empty log). Pure.
+pub fn gateway.next_turn(lines: Vec<str>) -> u64 {
+    let max_turn: u64 = 0u64
+    for line in lines.clone() {
+        match try std.json.Value.parse(line.clone()) {
+            .Ok(v) => {
+                match gateway.vget(v.clone(), "data") {
+                    .Some(data) => {
+                        let t: (bool, u64) = gateway.vu64(data.clone(), "turn")
+                        if t.0 && t.1 > max_turn {
+                            max_turn = t.1
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    max_turn + 1u64
+}
+
+/// Append one tool/call+tool/result pair for `tool_name` to the
+/// session log (the same appends the agent loop makes for a tool
+/// step: call surface=false, result surface=true citing the call
+/// seq). Returns (appended, call_id); the call_id doubles as the
+/// CommandExecution commandId.
+priv fn gateway.append_tool_pair(cfg: gateway.Config, info: gateway.SessionInfo, tool_name: str, arguments: str, outcome_text: str, is_error: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+    let turn_no: u64 = gateway.next_turn(lines.clone())
+    let ts: u64 = gateway.now_ms()
+    let call_id: str = "gw-${info.session_id}-${ts}-${info.last_seq + 1u64}"
+    let cwd: str = if info.cwd.len() > 0u64 { info.cwd.clone() } else { cfg.cwd.clone() }
+    let ok: bool = true
+    try {
+        let w: session.Writer = session.open_append(cfg.session_root.clone(), cwd.clone(), info.session_id.clone(), ts)?
+        defer w.close_quiet()
+        let call_seq: u64 = w.seq
+        w.append("tool/call", ts, gateway.tool_call_data(turn_no, 1u64, call_id.clone(), tool_name.clone(), arguments.clone()), false, Vec.new())?
+        let cites: Vec<u64> = Vec.new()
+        cites.push(call_seq)
+        w.append("tool/result", ts, gateway.tool_result_data(turn_no, 1u64, call_id.clone(), outcome_text.clone(), is_error), true, cites)?
+    } catch {
+        std.sys.IoError { .. } => ok = false,
+        std.Malformed { .. } => ok = false,
+    }
+    (ok, call_id.clone())
+}
+
+/// Fresh commandId for executions that append nothing.
+priv fn gateway.mint_command_id(info: gateway.SessionInfo) -> str needs { std.sys.Clock } {
+    "gw-cmd-${info.session_id}-${gateway.now_ms()}-${info.last_seq + 1u64}".clone()
+}
+
+/// One-line JSON arguments object {"<field>": "<value>"} for a
+/// goal runner. Pure.
+priv fn gateway.args_json_field(field: str, value: str) -> str {
+    let s: str = "{\"${field}\":"
+    s.push(gateway.json_string(value.clone()))
+    s.push("}")
+    s
+}
+
+priv fn gateway.settings_describe_reply(cfg: gateway.Config, rpc_id: str) -> gateway.Reply needs { std.sys.Fs, std.sys.Env } {
+    let (s, err): (settings.Settings, str) = gateway.load_gateway_settings(cfg.cwd.clone())
+    if err.len() > 0u64 {
+        return gateway.err_reply(rpc_id.clone(), "gateway/internal".clone(), "settings/describe: ${err}".clone())
+    }
+    gateway.ok_reply(rpc_id.clone(), gateway.settings_describe_json(cfg.clone(), s.clone(), gateway.live_env_pairs()))
+}
+
+priv fn gateway.commands_list_reply(cfg: gateway.Config, rpc_id: str, args: std.json.Value) -> gateway.Reply needs { std.sys.Fs } {
+    let sid: str = gateway.command_sid(args.clone())
+    match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
+        .Some(_) => gateway.ok_reply(rpc_id.clone(), gateway.commands_list_json()),
+        .None => gateway.err_reply(rpc_id.clone(), "session/not-found".clone(), "no session ${sid}".clone()),
+    }
+}
+
+/// commands/execute: dispatch one slash line (see the section
+/// header for coverage). Returns the CommandExecution envelope;
+/// unknown sessions fold to session/not-found, unknown commands
+/// and not-yet-implemented commands to a kind:"error" result.
+priv fn gateway.commands_execute_reply(cfg: gateway.Config, rpc_id: str, args: std.json.Value) -> gateway.Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let sid: str = gateway.command_sid(args.clone())
+    let info: gateway.SessionInfo = match gateway.find_session(cfg.session_root.clone(), sid.clone()) {
+        .Some(i) => i,
+        .None => return gateway.err_reply(rpc_id.clone(), "session/not-found".clone(), "no session ${sid}".clone()),
+    }
+    let line: str = gateway.vstr(args.clone(), "line")
+    let (name, _raw, rest): (str, str, str) = gateway.parse_command(line.clone())
+    let cmd_id: str = gateway.mint_command_id(info.clone())
+    if name.len() == 0u64 {
+        let trimmed: str = line.trim().clone()
+        let shown: str = if trimmed.len() > 80u64 { trimmed[0u64..80u64].clone() } else { trimmed.clone() }
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), "not a slash command: ${shown}".clone()))
+    }
+    // Attachment policy mirroring the fixture/host grammar: only
+    // goal and plan declare attachments; bytes are acknowledged
+    // and dropped (the gateway has no image ingestion in v1).
+    if gateway.args_has_attachments(args.clone()) {
+        let declaring: bool = name.clone() == "goal" || name.clone() == "plan"
+        if name.clone() == "goal" && rest.len() == 0u64 {
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), "Attachments only accompany a goal objective: /goal <objective> or /goal edit <objective>.".clone()))
+        }
+        if name.clone() == "plan" && rest.clone() == "off" {
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), "Attachments cannot accompany /plan off.".clone()))
+        }
+        if !declaring {
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), "/${name} does not accept attachments".clone()))
+        }
+    }
+    if name.clone() == "doctor" {
+        let (s, err): (settings.Settings, str) = gateway.load_gateway_settings(cfg.cwd.clone())
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "success".clone(), gateway.doctor_text(cfg.clone(), s.clone(), gateway.live_env_pairs(), err.clone())))
+    }
+    if name.clone() == "echo" {
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "success".clone(), rest.clone()))
+    }
+    if name.clone() == "compact" {
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), "compact is not implemented in gateway v1".clone()))
+    }
+    if name.clone() == "todo" {
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), "todo is not implemented in gateway v1 (use the todo tool in a prompt)".clone()))
+    }
+    if name.clone() == "model" {
+        let pairs: Vec<str> = gateway.live_env_pairs()
+        let (s, _err): (settings.Settings, str) = gateway.load_gateway_settings(cfg.cwd.clone())
+        let tok: str = gateway.split_first(rest.clone()).0
+        if tok.len() == 0u64 {
+            let cur_model: str = gateway.describe_model(cfg.clone(), s.clone(), pairs.clone())
+            let cur_provider: str = gateway.describe_provider(pairs.clone())
+            let text: str = "current model=${cur_model} provider=${cur_provider}".clone()
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "success".clone(), text.clone()))
+        }
+        let slash: u64 = match try tok.find("/".clone()) {
+            .Ok(at) => at,
+            .Err(_) => tok.len,
+        }
+        let provider: str = if slash > 0u64 && slash < tok.len { tok[0u64..slash].clone() } else { gateway.describe_provider(pairs.clone()) }
+        let model_name: str = if slash > 0u64 && slash < tok.len { tok[slash + 1u64..tok.len].clone() } else { tok.clone() }
+        let text2: str = "selected model=${model_name} provider=${provider} (gateway v1 does not persist the selection; session/selectModel is echo-only)".clone()
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "success".clone(), text2.clone()))
+    }
+    if name.clone() == "goal" || name.clone().starts_with("goal_") {
+        let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+        let state: goal.GoalState = goal.derive_from_results(gateway.result_texts(lines.clone()))
+        let tool_name: str = "".clone()
+        let arguments: str = "".clone()
+        let usage_err: str = "".clone()
+        if name.clone() == "goal" && rest.len() == 0u64 {
+            let view: str = if state.status == "none" { "No goal is set. Usage: /goal <objective>".clone() } else { goal.render(state.clone()) }
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "success".clone(), view.clone()))
+        }
+        let (word, remainder): (str, str) = gateway.split_first(rest.clone())
+        if name.clone() == "goal" && word.clone() == "complete" {
+            if remainder.len() == 0u64 {
+                usage_err = "Usage: /goal complete <evidence>".clone()
+            } else {
+                tool_name = "goal_complete".clone()
+                arguments = gateway.args_json_field("evidence".clone(), remainder.clone())
+            }
+        } else if name.clone() == "goal" && word.clone() == "block" {
+            if remainder.len() == 0u64 {
+                usage_err = "Usage: /goal block <reason>".clone()
+            } else {
+                tool_name = "goal_block".clone()
+                arguments = gateway.args_json_field("reason".clone(), remainder.clone())
+            }
+        } else if name.clone() == "goal" && word.clone() == "pause" {
+            tool_name = "goal_pause".clone()
+            arguments = "{}".clone()
+        } else if name.clone() == "goal" && word.clone() == "resume" {
+            tool_name = "goal_resume".clone()
+            arguments = "{}".clone()
+        } else if name.clone() == "goal" && word.clone() == "clear" {
+            tool_name = "goal_clear".clone()
+            arguments = "{}".clone()
+        } else if name.clone() == "goal" && word.clone() == "edit" {
+            if remainder.len() == 0u64 {
+                usage_err = "Usage: /goal edit <objective>".clone()
+            } else if state.status != "none" && state.status != "complete" {
+                usage_err = "A goal already exists (${state.objective}). Clear it first with /goal clear.".clone()
+            } else {
+                tool_name = "goal_start".clone()
+                arguments = gateway.args_json_field("objective".clone(), remainder.clone())
+            }
+        } else if name.clone() == "goal_start" || (name.clone() == "goal" && word.clone() != "complete" && word.clone() != "block" && word.clone() != "pause" && word.clone() != "resume" && word.clone() != "clear" && word.clone() != "edit") {
+            if rest.len() == 0u64 {
+                usage_err = "Usage: /goal <objective>".clone()
+            } else {
+                tool_name = "goal_start".clone()
+                arguments = gateway.args_json_field("objective".clone(), rest.clone())
+            }
+        } else if name.clone() == "goal_complete" {
+            if rest.len() == 0u64 {
+                usage_err = "Usage: /goal_complete <evidence>".clone()
+            } else {
+                tool_name = "goal_complete".clone()
+                arguments = gateway.args_json_field("evidence".clone(), rest.clone())
+            }
+        } else if name.clone() == "goal_block" {
+            if rest.len() == 0u64 {
+                usage_err = "Usage: /goal_block <reason>".clone()
+            } else {
+                tool_name = "goal_block".clone()
+                arguments = gateway.args_json_field("reason".clone(), rest.clone())
+            }
+        } else if name.clone() == "goal_pause" {
+            tool_name = "goal_pause".clone()
+            arguments = "{}".clone()
+        } else if name.clone() == "goal_resume" {
+            tool_name = "goal_resume".clone()
+            arguments = "{}".clone()
+        } else if name.clone() == "goal_clear" {
+            tool_name = "goal_clear".clone()
+            arguments = "{}".clone()
+        } else {
+            usage_err = "unknown command: /${name}".clone()
+        }
+        if usage_err.len() > 0u64 {
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), usage_err.clone()))
+        }
+        let (s2, _e2): (settings.Settings, str) = gateway.load_gateway_settings(cfg.cwd.clone())
+        let cap: u64 = if s2.goal_max_rounds > 0u64 { s2.goal_max_rounds } else { goal.DEFAULT_MAX_ROUNDS }
+        let outcome: tools.Outcome = if tool_name.clone() == "goal_start" {
+            goal.run_start_arguments_with_fallback(state.clone(), arguments.clone(), cap).0
+        } else if tool_name.clone() == "goal_complete" {
+            goal.run_complete_arguments(state.clone(), arguments.clone()).0
+        } else if tool_name.clone() == "goal_block" {
+            goal.run_block_arguments(state.clone(), arguments.clone()).0
+        } else if tool_name.clone() == "goal_pause" {
+            goal.run_pause_arguments(state.clone(), arguments.clone()).0
+        } else if tool_name.clone() == "goal_resume" {
+            goal.run_resume_arguments(state.clone(), arguments.clone()).0
+        } else {
+            goal.run_clear_arguments(state.clone(), arguments.clone()).0
+        }
+        let (appended, call_id): (bool, str) = gateway.append_tool_pair(cfg.clone(), info.clone(), tool_name.clone(), arguments.clone(), outcome.text.clone(), outcome.is_error)
+        if !appended {
+            return gateway.err_reply(rpc_id.clone(), "gateway/internal".clone(), "commands/execute: could not append the goal tool pair to the session log".clone())
+        }
+        let kind: str = if outcome.is_error { "error".clone() } else { "success".clone() }
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(call_id.clone(), kind.clone(), outcome.text.clone()))
+    }
+    if name.clone() == "plan" {
+        let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+        let pstate: plan.PlanState = plan.derive_from_results(gateway.result_texts(lines.clone()))
+        if rest.clone() == "off" {
+            let (outcome, _next): (tools.Outcome, plan.PlanState) = plan.run_exit(pstate.clone())
+            let (appended, call_id): (bool, str) = gateway.append_tool_pair(cfg.clone(), info.clone(), "exit_plan".clone(), "{}".clone(), outcome.text.clone(), outcome.is_error)
+            if !appended {
+                return gateway.err_reply(rpc_id.clone(), "gateway/internal".clone(), "commands/execute: could not append the plan tool pair to the session log".clone())
+            }
+            let kind: str = if outcome.is_error { "error".clone() } else { "success".clone() }
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(call_id.clone(), kind.clone(), outcome.text.clone()))
+        }
+        if rest.len() == 0u64 {
+            let (outcome, _next): (tools.Outcome, plan.PlanState) = plan.run_enter(pstate.clone())
+            let (appended, call_id): (bool, str) = gateway.append_tool_pair(cfg.clone(), info.clone(), "enter_plan".clone(), "{}".clone(), outcome.text.clone(), outcome.is_error)
+            if !appended {
+                return gateway.err_reply(rpc_id.clone(), "gateway/internal".clone(), "commands/execute: could not append the plan tool pair to the session log".clone())
+            }
+            let kind: str = if outcome.is_error { "error".clone() } else { "success".clone() }
+            return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(call_id.clone(), kind.clone(), outcome.text.clone()))
+        }
+        let current: plan.PlanState = pstate.clone()
+        if current.mode != plan.MODE_PLAN {
+            let (enter_outcome, entered): (tools.Outcome, plan.PlanState) = plan.run_enter(current.clone())
+            let (appended, call_id): (bool, str) = gateway.append_tool_pair(cfg.clone(), info.clone(), "enter_plan".clone(), "{}".clone(), enter_outcome.text.clone(), enter_outcome.is_error)
+            if !appended {
+                return gateway.err_reply(rpc_id.clone(), "gateway/internal".clone(), "commands/execute: could not append the plan tool pair to the session log".clone())
+            }
+            if enter_outcome.is_error {
+                return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(call_id.clone(), "error".clone(), enter_outcome.text.clone()))
+            }
+            current = entered.clone()
+        }
+        let pargs: str = gateway.args_json_field("plan".clone(), rest.clone())
+        let (outcome, _next): (tools.Outcome, plan.PlanState) = plan.run_propose(current.clone(), rest.clone())
+        let (appended2, call_id2): (bool, str) = gateway.append_tool_pair(cfg.clone(), info.clone(), "propose_plan".clone(), pargs.clone(), outcome.text.clone(), outcome.is_error)
+        if !appended2 {
+            return gateway.err_reply(rpc_id.clone(), "gateway/internal".clone(), "commands/execute: could not append the plan tool pair to the session log".clone())
+        }
+        let kind2: str = if outcome.is_error { "error".clone() } else { "success".clone() }
+        return gateway.ok_reply(rpc_id.clone(), gateway.execution_json(call_id2.clone(), kind2.clone(), outcome.text.clone()))
+    }
+    gateway.ok_reply(rpc_id.clone(), gateway.execution_json(cmd_id.clone(), "error".clone(), "unknown command: /${name}".clone()))
+}
+
 /// Minimal-subset unary dispatch (spike section 3). Unknown methods
 /// fold to the gateway/internal error envelope so the client face
 /// degrades that lane instead of breaking boot.
@@ -1259,13 +1963,9 @@ pub fn gateway.dispatch_rpc(
             s.push("}]}],\"failures\":[]}")
             gateway.ok_reply(rpc_id.clone(), s.clone())
         },
-        "settings/describe" => {
-            // Thin stub: settings lane degrades on a shape it cannot
-            // use, which the spike accepts for the settings mirror.
-            gateway.ok_reply(rpc_id.clone(), "{}")
-        },
-        "commands/execute" => gateway.err_reply(rpc_id.clone(), "gateway/internal", "commands/execute not implemented in gateway v1"),
-        "commands/list" => gateway.err_reply(rpc_id.clone(), "gateway/internal", "commands/list not implemented in gateway v1"),
+        "settings/describe" => gateway.settings_describe_reply(cfg.clone(), rpc_id.clone()),
+        "commands/execute" => gateway.commands_execute_reply(cfg.clone(), rpc_id.clone(), args.clone()),
+        "commands/list" => gateway.commands_list_reply(cfg.clone(), rpc_id.clone(), args.clone()),
         "$$events/result" => {
             // Waterfall answer (spike section 1.3): args carry
             // {clientId, eventId, outcome}. Route by eventId into
@@ -2901,5 +3601,121 @@ test "resolve_confined rejects symlink escape, keeps in-root file" {
         assert gateway.resolve_confined(gui.clone(), std.path.join(gui.clone(), "link.txt").clone()) == ""
         assert gateway.resolve_confined(gui.clone(), std.path.join(std.path.join(gui.clone(), "linkdir").clone(), "secret.txt").clone()) == ""
         assert gateway.resolve_confined(gui.clone(), outside.clone()) == ""
+    }
+}
+
+test "parse_command and commands list/execution builders" {
+    let (n1, raw1, rest1): (str, str, str) = gateway.parse_command("/goal  ship it".clone())
+    assert n1 == "goal"
+    assert raw1 == "  ship it"
+    assert rest1 == "ship it"
+    let (n2, _r2, _rest2): (str, str, str) = gateway.parse_command("plain text".clone())
+    assert n2 == ""
+    let (n3, _r3, rest3): (str, str, str) = gateway.parse_command("/compact".clone())
+    assert n3 == "compact"
+    assert rest3 == ""
+    let (w1, rem1): (str, str) = gateway.split_first("complete done deal".clone())
+    assert w1 == "complete"
+    assert rem1 == "done deal"
+    let list: str = gateway.commands_list_json()
+    assert list.contains("\"name\":\"compact\"")
+    assert list.contains("\"name\":\"doctor\"")
+    assert list.contains("\"name\":\"goal\"")
+    assert list.contains("\"name\":\"goal_start\"")
+    assert list.contains("\"name\":\"goal_complete\"")
+    assert list.contains("\"name\":\"goal_block\"")
+    assert list.contains("\"name\":\"plan\"")
+    assert list.contains("\"name\":\"model\"")
+    assert list.contains("\"name\":\"todo\"")
+    let exec: str = gateway.execution_json("c1".clone(), "error".clone(), "unknown command: /nope".clone())
+    assert exec.contains("\"commandId\":\"c1\"")
+    assert exec.contains("\"kind\":\"error\"")
+    assert exec.contains("unknown command: /nope")
+    let call: str = gateway.tool_call_data(3u64, 1u64, "call-1".clone(), "goal_start".clone(), "{\"objective\":\"x\"}".clone())
+    assert call.contains("\"turn\":3")
+    assert call.contains("\"name\":\"goal_start\"")
+    let res: str = gateway.tool_result_data(3u64, 1u64, "call-1".clone(), "boom".clone(), true)
+    assert res.contains("\"toolCallId\":\"call-1\"")
+    assert res.contains("\"isError\":true")
+    assert gateway.next_turn(Vec.new()) == 1u64
+}
+
+test "settings describe builder never carries secret values" {
+    let s: settings.Settings = settings.Settings { model: "m-settings".clone(), effort: "low".clone(), credential: "mine".clone() }
+    s.credentials.push(("mine".clone(), "MY_KEY".clone()))
+    let cfg: gateway.Config = gateway.Config { model: "cfg-model".clone(), base_url: "https://example.test".clone(), api_key: "sk-secret-value".clone(), session_root: "/tmp/root".clone() }
+    let pairs: Vec<str> = Vec.new()
+    pairs.push("DEEPSEEK_API_KEY=sk-secret-value".clone())
+    pairs.push("MY_KEY=".clone())
+    let out: str = gateway.settings_describe_json(cfg.clone(), s.clone(), pairs.clone())
+    assert out.contains("\"writable\":false")
+    assert out.contains("\"hasDocument\":false")
+    assert out.contains("\"ns\":\"dsh-blood\"")
+    assert out.contains("\"model\":\"cfg-model\"")
+    assert out.contains("\"effort\":\"low\"")
+    assert out.contains("\"provider\":\"deepseek\"")
+    assert out.contains("\"base_url\":\"https://example.test\"")
+    assert out.contains("\"credential\":\"mine\"")
+    assert out.contains("\"path\":[\"apiKey\"],\"set\":true")
+    assert out.contains("\"name\":\"mine\"")
+    assert out.contains("\"env\":\"MY_KEY\"")
+    assert out.contains("\"present\":false")
+    assert out.contains("\"applies\":\"live\"")
+    assert out.contains("\"revision\":0")
+    assert out.contains("summary")
+    assert !out.contains("sk-secret-value")
+    let doctor: str = gateway.doctor_text(cfg.clone(), s.clone(), pairs.clone(), "".clone())
+    assert doctor.contains("gateway doctor")
+    assert doctor.contains("credential=mine")
+    assert !doctor.contains("sk-secret-value")
+}
+
+test "commands execute goal appends a derivable tool pair" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-gw-cmd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "sessions")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let cfg: gateway.Config = gateway.Config { session_root: root.clone(), cwd: td.path() }
+        let cwd_json: str = gateway.json_string(td.path())
+        let create_args: std.json.Value = std.json.Value.parse("{\"cwd\":${cwd_json},\"sessionId\":\"gw-cmd-sess\"}".clone())?
+        let created: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "session/create", "c0", create_args.clone())
+        assert created.body.contains("\"ok\":true")
+        let list_args: std.json.Value = std.json.Value.parse("{\"agentId\":\"gw-cmd-sess\"}".clone())?
+        let listed: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "commands/list", "c1", list_args.clone())
+        assert listed.body.contains("\"name\":\"goal\"")
+        let goal_args: std.json.Value = std.json.Value.parse("{\"agentId\":\"gw-cmd-sess\",\"line\":\"/goal ship the thing\"}".clone())?
+        let executed: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "commands/execute", "c2", goal_args.clone())
+        assert executed.body.contains("\"ok\":true")
+        assert executed.body.contains("\"kind\":\"success\"")
+        assert executed.body.contains("active")
+        let info: gateway.SessionInfo = match gateway.find_session(root.clone(), "gw-cmd-sess".clone()) {
+            .Some(found) => found,
+            .None => fail std.Malformed { at: 0u64 },
+        }
+        let lines: Vec<str> = gateway.read_session_lines(info.path.clone())
+        let texts: Vec<str> = Vec.new()
+        for entry in session.fold_lines(lines.clone()).entries.clone() {
+            if entry.kind == "tool_result" {
+                texts.push(entry.text.clone())
+            }
+        }
+        let derived: goal.GoalState = goal.derive_from_results(texts.clone())
+        assert derived.status == "active"
+        assert derived.objective == "ship the thing"
+        let view_args: std.json.Value = std.json.Value.parse("{\"agentId\":\"gw-cmd-sess\",\"line\":\"/goal\"}".clone())?
+        let viewed: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "commands/execute", "c3", view_args.clone())
+        assert viewed.body.contains("ship the thing")
+        let done_args: std.json.Value = std.json.Value.parse("{\"agentId\":\"gw-cmd-sess\",\"line\":\"/goal complete tests pass\"}".clone())?
+        let completed: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "commands/execute", "c4", done_args.clone())
+        assert completed.body.contains("\"kind\":\"success\"")
+        assert completed.body.contains("complete")
+        let unknown_args: std.json.Value = std.json.Value.parse("{\"agentId\":\"gw-cmd-sess\",\"line\":\"/nope\"}".clone())?
+        let unknown: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "commands/execute", "c5", unknown_args.clone())
+        assert unknown.body.contains("\"kind\":\"error\"")
+        assert unknown.body.contains("unknown command")
+        let missing_args: std.json.Value = std.json.Value.parse("{\"agentId\":\"gw-missing\",\"line\":\"/doctor\"}".clone())?
+        let missing: gateway.Reply = gateway.dispatch_rpc(cfg.clone(), "commands/execute", "c6", missing_args.clone())
+        assert missing.body.contains("session/not-found")
     }
 }

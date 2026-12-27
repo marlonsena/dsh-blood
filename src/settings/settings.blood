@@ -94,6 +94,12 @@ pub const settings.DEFAULT_EFFORT: str = "high";
 pub const settings.DEFAULT_PERMISSION_TIMEOUT_S: u64 = 120u64;
 pub const settings.DEFAULT_STREAM_MAX_S: u64 = 600u64;
 pub const settings.DEFAULT_COMPRESSION: str = "zstd";
+/// Compaction knobs (quick win 1, PARITY-FINAL 2.1): mirror the
+/// compaction core constants (context.DEFAULT_COMPACT_THRESHOLD /
+/// context.SUMMARY_MAX_TOKENS), which stay as the fallback defaults
+/// for a failed settings load in the agent loop.
+pub const settings.DEFAULT_COMPACT_THRESHOLD: u64 = 150000u64;
+pub const settings.DEFAULT_SUMMARY_MAX_TOKENS: u64 = 2048u64;
 
 /// Resolved settings plus, per scalar field, which layer supplied
 /// the winning value ("default", "user", "project", or
@@ -112,6 +118,16 @@ pub struct settings.Settings {
     pub sandbox_cmd: str = "",
     /// Goal round cap override (0 = unset: goal_start uses the 256 default).
     pub goal_max_rounds: u64 = 0u64,
+    /// Compaction knobs (normal tunable fields, NOT trusted: the
+    /// project layer may set them like `goal_max_rounds`; they only
+    /// bound in-memory context management, never code execution or
+    /// routing). `compact_threshold` is the wire-estimate token
+    /// count over which the loop compacts once per turn;
+    /// `summary_max_tokens` caps the one summary provider call.
+    /// Defaults mirror context.DEFAULT_COMPACT_THRESHOLD /
+    /// context.SUMMARY_MAX_TOKENS.
+    pub compact_threshold: u64 = 150000u64,
+    pub summary_max_tokens: u64 = 2048u64,
     /// OTLP telemetry endpoint URL ("" = disabled). Trusted field:
     /// only the user layer / user presets may set it (see header).
     pub telemetry_endpoint: str = "",
@@ -275,6 +291,8 @@ pub struct settings.Preset {
     pub compression: Option<str> = Option.None,
     pub sandbox_cmd: Option<str> = Option.None,
     pub goal_max_rounds: Option<u64> = Option.None,
+    pub compact_threshold: Option<u64> = Option.None,
+    pub summary_max_tokens: Option<u64> = Option.None,
     pub telemetry_endpoint: Option<str> = Option.None,
     pub title_llm: Option<bool> = Option.None,
 }
@@ -292,6 +310,8 @@ pub struct settings.Layer {
     pub compression: Option<str> = Option.None,
     pub sandbox_cmd: Option<str> = Option.None,
     pub goal_max_rounds: Option<u64> = Option.None,
+    pub compact_threshold: Option<u64> = Option.None,
+    pub summary_max_tokens: Option<u64> = Option.None,
     pub telemetry_endpoint: Option<str> = Option.None,
     pub title_llm: Option<bool> = Option.None,
     pub credentials: Vec<(str, str)> = Vec.new(),
@@ -346,6 +366,8 @@ pub fn settings.default() -> settings.Settings {
         compression: settings.DEFAULT_COMPRESSION.clone(),
         sandbox_cmd: "".clone(),
         goal_max_rounds: 0u64,
+        compact_threshold: settings.DEFAULT_COMPACT_THRESHOLD,
+        summary_max_tokens: settings.DEFAULT_SUMMARY_MAX_TOKENS,
         telemetry_endpoint: "".clone(),
         title_llm: true,
         sources: Vec.new(),
@@ -364,6 +386,8 @@ pub fn settings.default() -> settings.Settings {
     let s: settings.Settings = settings.with_source(move s, "compression", "default")
     let s: settings.Settings = settings.with_source(move s, "sandbox_cmd", "default")
     let s: settings.Settings = settings.with_source(move s, "goal_max_rounds", "default")
+    let s: settings.Settings = settings.with_source(move s, "compact_threshold", "default")
+    let s: settings.Settings = settings.with_source(move s, "summary_max_tokens", "default")
     let s: settings.Settings = settings.with_source(move s, "hooks", "default")
     let s: settings.Settings = settings.with_source(move s, "telemetry_endpoint", "default")
     let s: settings.Settings = settings.with_source(move s, "mcp_servers", "default")
@@ -418,7 +442,7 @@ pub fn settings.summary(s: settings.Settings) -> str {
         }
         presets.push(pair.0.clone())
     }
-    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) goal_max_rounds=${s.goal_max_rounds} telemetry_endpoint=${s.telemetry_endpoint} (${settings.source_of(s.clone(), "telemetry_endpoint")}) credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()} mcp_servers=${s.mcp_servers.len()}"
+    "model=${s.model} (${settings.source_of(s.clone(), "model")}) effort=${s.effort} (${settings.source_of(s.clone(), "effort")}) base_url=${s.base_url} (${settings.source_of(s.clone(), "base_url")}) credential=${cred} (${settings.source_of(s.clone(), "credential")}) permission_timeout_s=${s.permission_timeout_s} stream_max_s=${s.stream_max_s} session_root=${s.session_root} compression=${s.compression} sandbox_cmd=${s.sandbox_cmd} (${settings.source_of(s.clone(), "sandbox_cmd")}) goal_max_rounds=${s.goal_max_rounds} compact_threshold=${s.compact_threshold} summary_max_tokens=${s.summary_max_tokens} telemetry_endpoint=${s.telemetry_endpoint} (${settings.source_of(s.clone(), "telemetry_endpoint")}) credentials=[${names}] presets=[${presets}] hooks=${s.hooks.len()} mcp_servers=${s.mcp_servers.len()}"
 }
 
 /// User settings path for a HOME value; "" when HOME is unset or
@@ -445,7 +469,7 @@ priv fn settings.aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
 
 priv fn settings.is_known_top_key(key: str) -> bool {
     match key {
-        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "telemetry_endpoint" | "title_llm" | "credentials" | "presets" | "hooks" | "mcp_servers" => true,
+        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "compact_threshold" | "summary_max_tokens" | "telemetry_endpoint" | "title_llm" | "credentials" | "presets" | "hooks" | "mcp_servers" => true,
         _ => false,
     }
 }
@@ -514,6 +538,8 @@ priv fn settings.parse_scalars(root: std.json.Value, path: str, label_prefix: st
         compression: settings.check_compression(settings.opt_str_field(root.clone(), "compression", "${label_prefix}compression", path.clone())?, "${label_prefix}compression", path.clone())?,
         sandbox_cmd: settings.opt_str_field(root.clone(), "sandbox_cmd", "${label_prefix}sandbox_cmd", path.clone())?,
         goal_max_rounds: settings.opt_u64_field(root.clone(), "goal_max_rounds", "${label_prefix}goal_max_rounds", path.clone())?,
+        compact_threshold: settings.opt_u64_field(root.clone(), "compact_threshold", "${label_prefix}compact_threshold", path.clone())?,
+        summary_max_tokens: settings.opt_u64_field(root.clone(), "summary_max_tokens", "${label_prefix}summary_max_tokens", path.clone())?,
         telemetry_endpoint: tele.clone(),
         title_llm: settings.opt_bool_field(root.clone(), "title_llm", "${label_prefix}title_llm", path.clone())?,
     }
@@ -756,9 +782,11 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
         session_root: scalars.session_root.clone(),
         compression: scalars.compression.clone(),
         sandbox_cmd: scalars.sandbox_cmd.clone(),
-        goal_max_rounds: scalars.goal_max_rounds.clone(),
+        goal_max_rounds: scalars.goal_max_rounds,
+        compact_threshold: scalars.compact_threshold,
+        summary_max_tokens: scalars.summary_max_tokens,
         telemetry_endpoint: scalars.telemetry_endpoint.clone(),
-        title_llm: scalars.title_llm.clone(),
+        title_llm: scalars.title_llm,
         credentials: Vec.new(),
         presets: Vec.new(),
         hooks: Vec.new(),
@@ -799,7 +827,7 @@ pub fn settings.parse_layer(text: str, path: str) -> settings.Layer fails { sett
                                 for j in 0u64..pkeys.len() {
                                     let k: str = pkeys.get(j)
                                     match k.clone() {
-                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "telemetry_endpoint" | "title_llm" => (),
+                                        "model" | "effort" | "base_url" | "credential" | "permission_timeout_s" | "stream_max_s" | "session_root" | "compression" | "sandbox_cmd" | "goal_max_rounds" | "compact_threshold" | "summary_max_tokens" | "telemetry_endpoint" | "title_llm" => (),
                                         _ => fail settings.SettingsError.UnknownKey { path: path.clone(), key: "presets.${name}.${k}" },
                                     }
                                 }
@@ -930,6 +958,20 @@ priv fn settings.apply_scalars(move s: settings.Settings, p: settings.Preset, so
         .Some(v) => {
             s.goal_max_rounds = v
             s = settings.with_source(move s, "goal_max_rounds", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.compact_threshold {
+        .Some(v) => {
+            s.compact_threshold = v
+            s = settings.with_source(move s, "compact_threshold", source_label.clone())
+        },
+        .None => (),
+    }
+    match p.summary_max_tokens {
+        .Some(v) => {
+            s.summary_max_tokens = v
+            s = settings.with_source(move s, "summary_max_tokens", source_label.clone())
         },
         .None => (),
     }
@@ -1087,9 +1129,11 @@ pub fn settings.apply_layer(s: settings.Settings, layer: settings.Layer, source_
         session_root: layer.session_root.clone(),
         compression: layer.compression.clone(),
         sandbox_cmd: if trusted { layer.sandbox_cmd.clone() } else { Option.None },
-        goal_max_rounds: layer.goal_max_rounds.clone(),
+        goal_max_rounds: layer.goal_max_rounds,
+        compact_threshold: layer.compact_threshold,
+        summary_max_tokens: layer.summary_max_tokens,
         telemetry_endpoint: if trusted { layer.telemetry_endpoint.clone() } else { Option.None },
-        title_llm: if trusted { layer.title_llm.clone() } else { Option.None },
+        title_llm: if trusted { layer.title_llm } else { Option.None },
     }
     let out: settings.Settings = settings.apply_scalars(move s.clone(), p, source_label.clone())
     if trusted {
@@ -1248,6 +1292,8 @@ priv fn settings.read_layer(path: str) -> settings.Layer needs { std.sys.Fs } fa
             compression: Option.None,
             sandbox_cmd: Option.None,
             goal_max_rounds: Option.None,
+            compact_threshold: Option.None,
+            summary_max_tokens: Option.None,
             telemetry_endpoint: Option.None,
             title_llm: Option.None,
             credentials: Vec.new(),
@@ -1525,6 +1571,64 @@ test "goal_max_rounds is an optional u64 scalar honored like stream_max_s" {
         false
     } catch { settings.SettingsError.WrongType { field, .. } => field == "goal_max_rounds", e => fail e }
     assert bad
+}
+
+test "compact_threshold and summary_max_tokens are normal u64 scalars (project may set, preset overrides)" {
+    let s0: settings.Settings = settings.default()
+    assert s0.compact_threshold == 150000u64
+    assert s0.summary_max_tokens == 2048u64
+    assert settings.source_of(s0.clone(), "compact_threshold") == "default"
+    assert settings.source_of(s0.clone(), "summary_max_tokens") == "default"
+    assert settings.summary(s0.clone()).contains("compact_threshold=150000")
+    assert settings.summary(s0.clone()).contains("summary_max_tokens=2048")
+    // User layer sets both; project layer overrides per field (normal
+    // tunable fields, NOT trusted: no stripping in apply_layer).
+    let s: settings.Settings = settings.apply_layer(s0.clone(), settings.parse_layer("{\"compact_threshold\":90000,\"summary_max_tokens\":1024,\"presets\":{\"tight\":{\"compact_threshold\":1000,\"summary_max_tokens\":256}}}", "u.json")?, "user")
+    assert s.compact_threshold == 90000u64
+    assert settings.source_of(s.clone(), "compact_threshold") == "user"
+    assert s.summary_max_tokens == 1024u64
+    s = settings.apply_layer(s.clone(), settings.parse_layer("{\"compact_threshold\":5000}", "p.json")?, "project")
+    assert s.compact_threshold == 5000u64
+    assert settings.source_of(s.clone(), "compact_threshold") == "project"
+    assert s.summary_max_tokens == 1024u64
+    assert settings.source_of(s.clone(), "summary_max_tokens") == "user"
+    // Preset override (user-defined) wins over both layers.
+    let tight: settings.Settings = settings.with_preset(s.clone(), "tight")?
+    assert tight.compact_threshold == 1000u64
+    assert settings.source_of(tight.clone(), "compact_threshold") == "preset:tight"
+    assert tight.summary_max_tokens == 256u64
+    assert settings.source_of(tight.clone(), "summary_max_tokens") == "preset:tight"
+    // A project-layer preset may carry them too (not stripped, unlike
+    // the trusted fields).
+    let p: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"presets\":{\"proj\":{\"compact_threshold\":7}}}", "p.json")?, "project")
+    let proj: settings.Settings = settings.with_preset(p.clone(), "proj")?
+    assert proj.compact_threshold == 7u64
+    assert settings.source_of(proj.clone(), "compact_threshold") == "preset:proj"
+    // Null inherits the lower layer; wrong type/negative/fraction fail
+    // loud naming the field (same opt_u64_field contract as the rest).
+    let n: settings.Settings = settings.apply_layer(s.clone(), settings.parse_layer("{\"compact_threshold\":null,\"summary_max_tokens\":null}", "p.json")?, "project")
+    assert n.compact_threshold == 5000u64
+    assert n.summary_max_tokens == 1024u64
+    let bad_str: bool = try {
+        let _ = settings.parse_layer("{\"compact_threshold\":\"150000\"}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "compact_threshold", e => fail e }
+    assert bad_str
+    let bad_neg: bool = try {
+        let _ = settings.parse_layer("{\"summary_max_tokens\":-5}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "summary_max_tokens", e => fail e }
+    assert bad_neg
+    let bad_frac: bool = try {
+        let _ = settings.parse_layer("{\"compact_threshold\":1.5}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "compact_threshold", e => fail e }
+    assert bad_frac
+    let bad_preset: bool = try {
+        let _ = settings.parse_layer("{\"presets\":{\"p\":{\"summary_max_tokens\":\"2048\"}}}", "f.json")?
+        false
+    } catch { settings.SettingsError.WrongType { field, .. } => field == "presets.p.summary_max_tokens", e => fail e }
+    assert bad_preset
 }
 
 test "trust rule: project sandbox_cmd and preset sandbox are ignored even when user silent" {

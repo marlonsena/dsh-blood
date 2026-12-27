@@ -1,4 +1,4 @@
-/// `lsp_diagnostics` / `lsp_hover` / `lsp_definition` tools (Phase 4,
+/// `lsp_diagnostics` / `lsp_hover` / `lsp_definition` / `lsp_references` tools (Phase 4,
 /// module only, GAP-MOTOR 2.6; dispatch wiring in agent.blood and spec
 /// registration in tools.specs() are the CTO's step).
 ///
@@ -65,6 +65,7 @@ pub const lsp.DIAGNOSTICS_TIMEOUT_MS: u64 = 10000u64;
 pub const lsp.DIAGNOSTICS_GRACE_MS: u64 = 500u64;
 pub const lsp.SHUTDOWN_GRACE_MS: u64 = 2000u64;
 pub const lsp.SUPPORTED_EXTS: str = ".ts, .tsx, .js, .jsx, .py, .rs, .go";
+pub const lsp.MAX_REFERENCES: u64 = 200u64;
 
 /// Header parse outcome: `ready` when a complete header block was
 /// found, `error` when the completed headers carry a missing or
@@ -100,6 +101,23 @@ pub struct lsp.PositionArgs {
     pub path: str = "",
     pub line: u64 = 1u64,
     pub character: u64 = 0u64,
+}
+
+/// Parsed tool arguments for lsp_references. line is 1-based,
+/// character is 0-based; include_declaration defaults to true.
+pub struct lsp.ReferencesArgs {
+    pub path: str = "",
+    pub line: u64 = 1u64,
+    pub character: u64 = 0u64,
+    pub include_declaration: bool = true,
+}
+
+/// One reference location with numeric coordinates, for sorting
+/// before rendering (string sort would order line 10 before line 2).
+pub struct lsp.RefLoc {
+    pub path: str = "",
+    pub line: u64 = 1u64,
+    pub col: u64 = 1u64,
 }
 
 /// One document tracked as open on a persistent session: the uri,
@@ -896,7 +914,7 @@ pub fn lsp.close_all(move reg: Vec<lsp.Session>) needs { std.sys.Process, std.sy
 priv fn lsp.init_params(root_canon: str) -> str {
     let out: str = "{\"processId\":0,\"rootUri\":"
     out.push(lsp.js(lsp.file_uri(root_canon.clone())))
-    out.push(",\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{},\"hover\":{},\"definition\":{}}},\"workspaceFolders\":null}")
+    out.push(",\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{},\"hover\":{},\"definition\":{},\"references\":{}}},\"workspaceFolders\":null}")
     out
 }
 
@@ -931,6 +949,25 @@ priv fn lsp.position_params(uri: str, line0: u64, character: u64) -> str {
     out.push_u64(line0)
     out.push(",\"character\":")
     out.push_u64(character)
+    out.push("}}")
+    out
+}
+
+/// textDocument/references params: position plus the
+/// context.includeDeclaration flag.
+priv fn lsp.references_params(uri: str, line0: u64, character: u64, include_declaration: bool) -> str {
+    let out: str = "{\"textDocument\":{\"uri\":"
+    out.push(lsp.js(uri.clone()))
+    out.push("},\"position\":{\"line\":")
+    out.push_u64(line0)
+    out.push(",\"character\":")
+    out.push_u64(character)
+    out.push("},\"context\":{\"includeDeclaration\":")
+    if include_declaration {
+        out.push("true")
+    } else {
+        out.push("false")
+    }
     out.push("}}")
     out
 }
@@ -1127,6 +1164,105 @@ pub fn lsp.render_definition(body: str) -> str {
     out
 }
 
+/// Numeric (path, line1, col1) parts of one Location/LocationLink.
+priv fn lsp.loc_parts(loc: std.json.Value) -> lsp.RefLoc {
+    let uri: str = lsp.jstr(loc.clone(), "uri")
+    let uri_eff: str = if uri.len() > 0u64 { uri.clone() } else { lsp.jstr(loc.clone(), "targetUri") }
+    let entry: lsp.RefLoc = lsp.RefLoc { path: lsp.uri_to_path(uri_eff.clone()) }
+    let range_key: str = if uri.len() > 0u64 { "range".clone() } else { "targetSelectionRange".clone() }
+    let mut_range: Option<std.json.Value> = lsp.jget(loc.clone(), range_key.clone())
+    if mut_range is Option.None {
+        match lsp.jget(loc.clone(), "targetRange") {
+            .Some(r) => mut_range = Option.Some { value: r.clone() },
+            .None => (),
+        }
+    }
+    match mut_range {
+        .Some(range) => {
+            match lsp.jget(range.clone(), "start") {
+                .Some(start) => {
+                    entry.line = lsp.jnum(start.clone(), "line", 0u64) + 1u64
+                    entry.col = lsp.jnum(start.clone(), "character", 0u64) + 1u64
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    entry
+}
+
+/// True when `a` sorts after `b` by (path, line, col).
+priv fn lsp.ref_after(a: lsp.RefLoc, b: lsp.RefLoc) -> bool {
+    if a.path.clone() != b.path.clone() {
+        a.path.clone() > b.path.clone()
+    } else if a.line != b.line {
+        a.line > b.line
+    } else {
+        a.col > b.col
+    }
+}
+
+/// Renders a textDocument/references response body: `path:line:col`
+/// lines sorted by (path, line, col), capped at MAX_REFERENCES,
+/// plus a count footer. Handles Location[] and LocationLink[].
+/// "" when null/absent/empty.
+pub fn lsp.render_references(body: str) -> str {
+    let root: std.json.Value = match lsp.decode_body(body.clone()) {
+        .Some(v) => v,
+        .None => return "".clone(),
+    }
+    let entries: Vec<lsp.RefLoc> = Vec.new()
+    match lsp.jget(root.clone(), "result") {
+        .Some(.List { items }) => {
+            for idx in 0u64..items.len() {
+                let list_val: std.json.Value = .List { items: items.clone() }
+                let item: std.json.Value = match try list_val.at(idx) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                entries.push(lsp.loc_parts(item.clone()))
+            }
+        },
+        .Some(result) => {
+            match result.clone() {
+                .Null => (),
+                _ => entries.push(lsp.loc_parts(result.clone())),
+            }
+        },
+        .None => (),
+    }
+    if entries.len() == 0u64 {
+        return "".clone()
+    }
+    // Bubble sort by (path, line, col); servers usually return
+    // near-sorted lists, and the cap keeps this cheap either way.
+    let n: u64 = entries.len()
+    for i in 0u64..n {
+        for j in 0u64..(n - 1u64) {
+            if lsp.ref_after(entries[j].clone(), entries[j + 1u64].clone()) {
+                entries.swap(j, j + 1u64)
+            }
+        }
+    }
+    let shown: u64 = if n > lsp.MAX_REFERENCES { lsp.MAX_REFERENCES } else { n }
+    let out: str = ""
+    for idx in 0u64..shown {
+        let e: lsp.RefLoc = entries[idx].clone()
+        if out.len() > 0u64 {
+            out.push("\n")
+        }
+        out.push("${e.path}:${e.line}:${e.col}")
+    }
+    out.push("\n")
+    if n > lsp.MAX_REFERENCES {
+        out.push("(showing ${shown} of ${n} references)")
+    } else {
+        out.push("(${n} references)")
+    }
+    out
+}
+
 // --- exchange -----------------------------------------------------------
 
 /// Diagnostics collection loop after didOpen: waits for the
@@ -1293,6 +1429,7 @@ priv fn lsp.exchange_persistent(
     text: str,
     line1: u64,
     character0: u64,
+    include_declaration: bool,
 ) -> (tools.Outcome, lsp.Session) needs { std.sys.Clock } {
     let (init_ok, s1, init_err): (bool, lsp.Session, str) = lsp.init_session(move s, display_path.clone())
     if !init_ok {
@@ -1305,9 +1442,19 @@ priv fn lsp.exchange_persistent(
     if op == "diagnostics" {
         return lsp.collect_diagnostics(move s2, uri.clone(), display_path.clone())
     }
-    let method: str = if op == "hover" { "textDocument/hover".clone() } else { "textDocument/definition".clone() }
+    let method: str = if op == "hover" {
+        "textDocument/hover".clone()
+    } else if op == "references" {
+        "textDocument/references".clone()
+    } else {
+        "textDocument/definition".clone()
+    }
     let line0: u64 = if line1 == 0u64 { 0u64 } else { line1 - 1u64 }
-    let params: str = lsp.position_params(uri.clone(), line0, character0)
+    let params: str = if op == "references" {
+        lsp.references_params(uri.clone(), line0, character0, include_declaration)
+    } else {
+        lsp.position_params(uri.clone(), line0, character0)
+    }
     let (id_req, ok_req, s3): (u64, bool, lsp.Session) = lsp.send_request(move s2, method.clone(), params.clone())
     if !ok_req {
         return (lsp.err_outcome("Error: lsp: failed to write ${method} request for ${display_path}"), s3)
@@ -1325,6 +1472,13 @@ priv fn lsp.exchange_persistent(
                     (tools.Outcome { text: "No hover information at ${display_path}:${line1}:${character0}", is_error: false }, s4)
                 } else {
                     (tools.Outcome { text: hover_text.clone(), is_error: false }, s4)
+                }
+            } else if op == "references" {
+                let refs: str = lsp.render_references(m.body.clone())
+                if refs.len() == 0u64 {
+                    (tools.Outcome { text: "No references found at ${display_path}:${line1}:${character0}", is_error: false }, s4)
+                } else {
+                    (tools.Outcome { text: refs.clone(), is_error: false }, s4)
                 }
             } else {
                 let defs: str = lsp.render_definition(m.body.clone())
@@ -1383,9 +1537,9 @@ priv fn lsp.put_back(mut reg: Vec<lsp.Session>, idx: u64, move s: lsp.Session) n
 /// one is shut down and respawned, and a session that dies mid-run
 /// is restarted once with the request retried once (a second
 /// failure surfaces as that attempt's named error outcome).
-priv fn lsp.run_persistent_core(move reg: Vec<lsp.Session>, op: str, requested: str, line1: u64, character0: u64, root: str, override_argv: Option<Vec<str>>) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if op != "diagnostics" && op != "hover" && op != "definition" {
-        return (lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, or definition)"), reg)
+priv fn lsp.run_persistent_core(move reg: Vec<lsp.Session>, op: str, requested: str, line1: u64, character0: u64, include_declaration: bool, root: str, override_argv: Option<Vec<str>>) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if op != "diagnostics" && op != "hover" && op != "definition" && op != "references" {
+        return (lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, definition, or references)"), reg)
     }
     if root.trim().len() == 0u64 {
         return (lsp.err_outcome("Error: workspace root is required"), reg)
@@ -1414,7 +1568,7 @@ priv fn lsp.run_persistent_core(move reg: Vec<lsp.Session>, op: str, requested: 
     let found: Option<u64> = lsp.find_session(reg, argv_key.clone(), root_canon.clone())
     let has_slot: bool = false
     let slot: u64 = 0u64
-    let session: lsp.Session = match found.clone() {
+    let session: lsp.Session = match found {
         .Some(idx) => {
             has_slot = true
             slot = idx
@@ -1436,7 +1590,7 @@ priv fn lsp.run_persistent_core(move reg: Vec<lsp.Session>, op: str, requested: 
             .Ok(fresh) => fresh,
         },
     }
-    let (outcome, s2): (tools.Outcome, lsp.Session) = lsp.exchange_persistent(move session, op.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0)
+    let (outcome, s2): (tools.Outcome, lsp.Session) = lsp.exchange_persistent(move session, op.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0, include_declaration)
     let want_retry: bool = outcome.is_error && s2.dead
     let (final_outcome, final_session): (tools.Outcome, lsp.Session) = if want_retry {
         // Died mid-run: shut the corpse down, respawn once, retry
@@ -1446,7 +1600,7 @@ priv fn lsp.run_persistent_core(move reg: Vec<lsp.Session>, op: str, requested: 
         lsp.shutdown_kill(move s2)
         match lsp.spawn_session(argv.clone(), root_canon.clone()) {
             .Err(message) => (lsp.err_outcome(message), lsp.dead_placeholder(argv_key.clone(), root_canon.clone())),
-            .Ok(fresh) => lsp.exchange_persistent(move fresh, op.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0),
+            .Ok(fresh) => lsp.exchange_persistent(move fresh, op.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0, include_declaration),
         }
     } else {
         (outcome, s2)
@@ -1462,8 +1616,8 @@ priv fn lsp.run_persistent_core(move reg: Vec<lsp.Session>, op: str, requested: 
 /// Stateless core kept for the historic entry points: a fresh
 /// registry per call, closed right after the exchange, so each
 /// call still gets exactly one spawn-initialize-shutdown cycle.
-priv fn lsp.run_core(op: str, requested: str, line1: u64, character0: u64, root: str, override_argv: Option<Vec<str>>) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let (outcome, reg): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_core(Vec.new(), op.clone(), requested.clone(), line1, character0, root.clone(), override_argv.clone())
+priv fn lsp.run_core(op: str, requested: str, line1: u64, character0: u64, include_declaration: bool, root: str, override_argv: Option<Vec<str>>) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let (outcome, reg): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_core(Vec.new(), op.clone(), requested.clone(), line1, character0, include_declaration, root.clone(), override_argv.clone())
     lsp.close_all(move reg)
     outcome
 }
@@ -1560,6 +1714,44 @@ pub fn lsp.parse_position_arguments(arguments: str, tool: str) -> Result<lsp.Pos
     Result.Ok(lsp.PositionArgs { path, line, character })
 }
 
+priv fn lsp.bool_field_opt(root: std.json.Value, key: str, fallback: bool) -> Result<bool, str> {
+    match lsp.jget(root.clone(), key.clone()) {
+        .Some(.Bool { value }) => Result.Ok(value),
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a boolean"),
+        .None => Result.Ok(fallback),
+    }
+}
+
+/// Parses `{"path": "...", "line": n, "character": n,
+/// "include_declaration": bool}` for lsp_references.
+/// include_declaration is optional and defaults to true.
+pub fn lsp.parse_references_arguments(arguments: str) -> Result<lsp.ReferencesArgs, str> {
+    let root: std.json.Value = match lsp.root_object(arguments.clone(), "lsp_references") {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let path: str = match lsp.path_field(root.clone(), "lsp_references") {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let line: u64 = match lsp.u64_field(root.clone(), "line") {
+        .Ok(n) => n,
+        .Err(message) => return Result.Err(message),
+    }
+    if line == 0u64 {
+        return Result.Err("Error: tool arguments: field 'line' must be >= 1 (lines are 1-based)")
+    }
+    let character: u64 = match lsp.u64_field(root.clone(), "character") {
+        .Ok(n) => n,
+        .Err(message) => return Result.Err(message),
+    }
+    let include_declaration: bool = match lsp.bool_field_opt(root.clone(), "include_declaration", true) {
+        .Ok(b) => b,
+        .Err(message) => return Result.Err(message),
+    }
+    Result.Ok(lsp.ReferencesArgs { path, line, character, include_declaration })
+}
+
 /// Dispatch entry for `lsp_diagnostics` with env/default server
 /// resolution: parse raw arguments JSON, spawn the server, collect
 /// publishDiagnostics for the file, shut down. All failures are named
@@ -1567,7 +1759,7 @@ pub fn lsp.parse_position_arguments(arguments: str, tool: str) -> Result<lsp.Pos
 pub fn lsp.run_diagnostics_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match lsp.parse_diagnostics_arguments(args_json.clone()) {
         .Err(message) => lsp.err_outcome(message),
-        .Ok(args) => lsp.run_core("diagnostics".clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.None),
+        .Ok(args) => lsp.run_core("diagnostics".clone(), args.path.clone(), 1u64, 0u64, true, root.clone(), Option.None),
     }
 }
 
@@ -1575,7 +1767,7 @@ pub fn lsp.run_diagnostics_arguments(args_json: str, root: str) -> tools.Outcome
 pub fn lsp.run_hover_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match lsp.parse_position_arguments(args_json.clone(), "lsp_hover".clone()) {
         .Err(message) => lsp.err_outcome(message),
-        .Ok(args) => lsp.run_core("hover".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+        .Ok(args) => lsp.run_core("hover".clone(), args.path.clone(), args.line, args.character, true, root.clone(), Option.None),
     }
 }
 
@@ -1583,27 +1775,41 @@ pub fn lsp.run_hover_arguments(args_json: str, root: str) -> tools.Outcome needs
 pub fn lsp.run_definition_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match lsp.parse_position_arguments(args_json.clone(), "lsp_definition".clone()) {
         .Err(message) => lsp.err_outcome(message),
-        .Ok(args) => lsp.run_core("definition".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+        .Ok(args) => lsp.run_core("definition".clone(), args.path.clone(), args.line, args.character, true, root.clone(), Option.None),
+    }
+}
+
+/// Dispatch entry for `lsp_references` (env/default resolution).
+pub fn lsp.run_references_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_references_arguments(args_json.clone()) {
+        .Err(message) => lsp.err_outcome(message),
+        .Ok(args) => lsp.run_core("references".clone(), args.path.clone(), args.line, args.character, args.include_declaration, root.clone(), Option.None),
     }
 }
 
 /// Explicit-argv entry (test seam and callers that resolved a server
-/// themselves): `op` is "diagnostics", "hover", or "definition";
-/// `argv` is used verbatim as the language server command. This is
-/// the same seam `DSH_BLOOD_LSP_ARGV_JSON` feeds, minus the env read.
+/// themselves): `op` is "diagnostics", "hover", "definition", or
+/// "references"; `argv` is used verbatim as the language server
+/// command. This is the same seam `DSH_BLOOD_LSP_ARGV_JSON` feeds,
+/// minus the env read.
 priv fn lsp.run_with_argv(argv: Vec<str>, op: str, args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if op != "diagnostics" && op != "hover" && op != "definition" {
-        return lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, or definition)")
+    if op != "diagnostics" && op != "hover" && op != "definition" && op != "references" {
+        return lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, definition, or references)")
     }
     if op == "diagnostics" {
         match lsp.parse_diagnostics_arguments(args_json.clone()) {
             .Err(message) => lsp.err_outcome(message),
-            .Ok(args) => lsp.run_core(op.clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.Some { value: argv.clone() }),
+            .Ok(args) => lsp.run_core(op.clone(), args.path.clone(), 1u64, 0u64, true, root.clone(), Option.Some { value: argv.clone() }),
+        }
+    } else if op == "references" {
+        match lsp.parse_references_arguments(args_json.clone()) {
+            .Err(message) => lsp.err_outcome(message),
+            .Ok(args) => lsp.run_core(op.clone(), args.path.clone(), args.line, args.character, args.include_declaration, root.clone(), Option.Some { value: argv.clone() }),
         }
     } else {
         match lsp.parse_position_arguments(args_json.clone(), op.clone()) {
             .Err(message) => lsp.err_outcome(message),
-            .Ok(args) => lsp.run_core(op.clone(), args.path.clone(), args.line, args.character, root.clone(), Option.Some { value: argv.clone() }),
+            .Ok(args) => lsp.run_core(op.clone(), args.path.clone(), args.line, args.character, true, root.clone(), Option.Some { value: argv.clone() }),
         }
     }
 }
@@ -1620,7 +1826,7 @@ priv fn lsp.run_with_argv(argv: Vec<str>, op: str, args_json: str, root: str) ->
 pub fn lsp.run_diagnostics_arguments_persistent(move reg: Vec<lsp.Session>, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match lsp.parse_diagnostics_arguments(args_json.clone()) {
         .Err(message) => (lsp.err_outcome(message), reg),
-        .Ok(args) => lsp.run_persistent_core(move reg, "diagnostics".clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.None),
+        .Ok(args) => lsp.run_persistent_core(move reg, "diagnostics".clone(), args.path.clone(), 1u64, 0u64, true, root.clone(), Option.None),
     }
 }
 
@@ -1628,7 +1834,7 @@ pub fn lsp.run_diagnostics_arguments_persistent(move reg: Vec<lsp.Session>, args
 pub fn lsp.run_hover_arguments_persistent(move reg: Vec<lsp.Session>, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match lsp.parse_position_arguments(args_json.clone(), "lsp_hover".clone()) {
         .Err(message) => (lsp.err_outcome(message), reg),
-        .Ok(args) => lsp.run_persistent_core(move reg, "hover".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+        .Ok(args) => lsp.run_persistent_core(move reg, "hover".clone(), args.path.clone(), args.line, args.character, true, root.clone(), Option.None),
     }
 }
 
@@ -1636,25 +1842,38 @@ pub fn lsp.run_hover_arguments_persistent(move reg: Vec<lsp.Session>, args_json:
 pub fn lsp.run_definition_arguments_persistent(move reg: Vec<lsp.Session>, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match lsp.parse_position_arguments(args_json.clone(), "lsp_definition".clone()) {
         .Err(message) => (lsp.err_outcome(message), reg),
-        .Ok(args) => lsp.run_persistent_core(move reg, "definition".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+        .Ok(args) => lsp.run_persistent_core(move reg, "definition".clone(), args.path.clone(), args.line, args.character, true, root.clone(), Option.None),
+    }
+}
+
+/// Persistent `lsp_references` (env/default resolution).
+pub fn lsp.run_references_arguments_persistent(move reg: Vec<lsp.Session>, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_references_arguments(args_json.clone()) {
+        .Err(message) => (lsp.err_outcome(message), reg),
+        .Ok(args) => lsp.run_persistent_core(move reg, "references".clone(), args.path.clone(), args.line, args.character, args.include_declaration, root.clone(), Option.None),
     }
 }
 
 /// Explicit-argv persistent entry (test seam, mirroring
 /// `run_with_argv`): `argv` verbatim, registry threaded through.
 priv fn lsp.run_persistent_with_argv(move reg: Vec<lsp.Session>, argv: Vec<str>, op: str, args_json: str, root: str) -> (tools.Outcome, Vec<lsp.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if op != "diagnostics" && op != "hover" && op != "definition" {
-        return (lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, or definition)"), reg)
+    if op != "diagnostics" && op != "hover" && op != "definition" && op != "references" {
+        return (lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, definition, or references)"), reg)
     }
     if op == "diagnostics" {
         match lsp.parse_diagnostics_arguments(args_json.clone()) {
             .Err(message) => (lsp.err_outcome(message), reg),
-            .Ok(args) => lsp.run_persistent_core(move reg, op.clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.Some { value: argv.clone() }),
+            .Ok(args) => lsp.run_persistent_core(move reg, op.clone(), args.path.clone(), 1u64, 0u64, true, root.clone(), Option.Some { value: argv.clone() }),
+        }
+    } else if op == "references" {
+        match lsp.parse_references_arguments(args_json.clone()) {
+            .Err(message) => (lsp.err_outcome(message), reg),
+            .Ok(args) => lsp.run_persistent_core(move reg, op.clone(), args.path.clone(), args.line, args.character, args.include_declaration, root.clone(), Option.Some { value: argv.clone() }),
         }
     } else {
         match lsp.parse_position_arguments(args_json.clone(), op.clone()) {
             .Err(message) => (lsp.err_outcome(message), reg),
-            .Ok(args) => lsp.run_persistent_core(move reg, op.clone(), args.path.clone(), args.line, args.character, root.clone(), Option.Some { value: argv.clone() }),
+            .Ok(args) => lsp.run_persistent_core(move reg, op.clone(), args.path.clone(), args.line, args.character, true, root.clone(), Option.Some { value: argv.clone() }),
         }
     }
 }
@@ -1689,6 +1908,15 @@ pub fn lsp.definition_spec() -> wire.ToolSpec {
     }
 }
 
+/// Model-visible spec for `lsp_references`.
+pub fn lsp.references_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "lsp_references",
+        description: "Ask the language server for all references to the symbol at a 1-based line and 0-based character in one workspace file. include_declaration (default true) controls whether the declaration itself is included. The server session is reused across calls within the turn. Returns sorted path:line:col lines (capped at 200) plus a count footer, or a named error.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"character\":{\"type\":\"integer\"},\"include_declaration\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"line\",\"character\"],\"additionalProperties\":false}",
+    }
+}
+
 /// Alias of `diagnostics_spec` under the tool's own name.
 priv fn lsp.lsp_diagnostics_spec() -> wire.ToolSpec {
     lsp.diagnostics_spec()
@@ -1702,6 +1930,11 @@ priv fn lsp.lsp_hover_spec() -> wire.ToolSpec {
 /// Alias of `definition_spec` under the tool's own name.
 priv fn lsp.lsp_definition_spec() -> wire.ToolSpec {
     lsp.definition_spec()
+}
+
+/// Alias of `references_spec` under the tool's own name.
+priv fn lsp.lsp_references_spec() -> wire.ToolSpec {
+    lsp.references_spec()
 }
 
 // --- tests --------------------------------------------------------------
@@ -1897,13 +2130,38 @@ test "lsp result renderers format diagnostics hover and definitions" {
     assert lsp.render_definition(def_link.clone()) == "/ws/a.ts:10:9"
     let def_null: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"
     assert lsp.render_definition(def_null.clone()) == ""
+    // References: unsorted input (line 10 before line 2, one
+    // LocationLink) renders sorted with a count footer.
+    let refs_body: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"uri\":\"file:///ws/a.ts\",\"range\":{\"start\":{\"line\":9,\"character\":1},\"end\":{\"line\":9,\"character\":2}}},{\"targetUri\":\"file:///ws/b.ts\",\"targetSelectionRange\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":5}},\"targetRange\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":9}}},{\"uri\":\"file:///ws/a.ts\",\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":2}}}]}"
+    let refs: str = lsp.render_references(refs_body.clone())
+    assert refs == "/ws/a.ts:2:1\n/ws/a.ts:10:2\n/ws/b.ts:1:5\n(3 references)"
+    assert lsp.render_references(def_null.clone()) == ""
+    // Cap: 205 generated locations render 200 lines + footer.
+    let big: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":["
+    for i in 0u64..205u64 {
+        if i > 0u64 {
+            big.push(",")
+        }
+        big.push("{\"uri\":\"file:///ws/a.ts\",\"range\":{\"start\":{\"line\":")
+        big.push_u64(i)
+        big.push(",\"character\":0},\"end\":{\"line\":")
+        big.push_u64(i)
+        big.push(",\"character\":1}}}")
+    }
+    big.push("]}")
+    let big_refs: str = lsp.render_references(big.clone())
+    assert big_refs.contains("(showing 200 of 205 references)")
+    assert big_refs.contains("/ws/a.ts:200:1")
+    assert !big_refs.contains("/ws/a.ts:201:1")
     // Specs.
     assert lsp.diagnostics_spec().name == "lsp_diagnostics"
     assert lsp.hover_spec().name == "lsp_hover"
     assert lsp.definition_spec().name == "lsp_definition"
+    assert lsp.references_spec().name == "lsp_references"
     assert lsp.lsp_diagnostics_spec().parameters.contains("\"path\"")
     assert lsp.lsp_hover_spec().parameters.contains("\"character\"")
     assert lsp.lsp_definition_spec().parameters.contains("\"line\"")
+    assert lsp.lsp_references_spec().parameters.contains("\"include_declaration\"")
 }
 
 test "lsp argument errors and missing server name the field or binary" {
@@ -1927,9 +2185,21 @@ test "lsp argument errors and missing server name the field or binary" {
         let bad_char: tools.Outcome = lsp.run_definition_arguments("{\"path\":\"a.py\",\"line\":1,\"character\":-2}".clone(), root.clone())
         assert bad_char.is_error
         assert bad_char.text.contains("field 'character'")
-        let bad_op: tools.Outcome = lsp.run_with_argv(Vec.new(), "references".clone(), "{\"path\":\"a.py\"}".clone(), root.clone())
+        let bad_op: tools.Outcome = lsp.run_with_argv(Vec.new(), "bogusop".clone(), "{\"path\":\"a.py\"}".clone(), root.clone())
         assert bad_op.is_error
         assert bad_op.text.contains("unknown op")
+        // References argument validation: path/line/character
+        // required, include_declaration must be a boolean when present.
+        let ref_no_path: tools.Outcome = lsp.run_references_arguments("{\"line\":1,\"character\":0}".clone(), root.clone())
+        assert ref_no_path.is_error
+        assert ref_no_path.text.contains("missing required field 'path'")
+        let ref_zero_line: tools.Outcome = lsp.run_references_arguments("{\"path\":\"a.py\",\"line\":0,\"character\":0}".clone(), root.clone())
+        assert ref_zero_line.is_error
+        assert ref_zero_line.text.contains("1-based")
+        let ref_bad_decl: tools.Outcome = lsp.run_references_arguments("{\"path\":\"a.py\",\"line\":1,\"character\":0,\"include_declaration\":\"yes\"}".clone(), root.clone())
+        assert ref_bad_decl.is_error
+        assert ref_bad_decl.text.contains("include_declaration")
+        assert ref_bad_decl.text.contains("boolean")
         // Unknown extension names the supported set (before any spawn).
         let txt: tools.Outcome = lsp.run_diagnostics_arguments("{\"path\":\"a.txt\"}".clone(), root.clone())
         assert txt.is_error
@@ -2036,6 +2306,13 @@ priv fn lsp.fake_server_script() -> str {
     s.push("    elif meth == 'textDocument/definition':\n")
     s.push("        uri = m['params']['textDocument']['uri']\n")
     s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': [{'uri': uri, 'range': {'start': {'line': 0, 'character': 2}, 'end': {'line': 0, 'character': 5}}}]})\n")
+    s.push("    elif meth == 'textDocument/references':\n")
+    s.push("        uri = m['params']['textDocument']['uri']\n")
+    s.push("        cap = m['params'].get('context', {}).get('includeDeclaration', True)\n")
+    s.push("        res = [{'targetUri': uri, 'targetSelectionRange': {'start': {'line': 1, 'character': 0}, 'end': {'line': 1, 'character': 3}}, 'targetRange': {'start': {'line': 1, 'character': 0}, 'end': {'line': 1, 'character': 3}}}, {'uri': uri, 'range': {'start': {'line': 5, 'character': 2}, 'end': {'line': 5, 'character': 5}}}]\n")
+    s.push("        if not cap:\n")
+    s.push("            res = res[1:]\n")
+    s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': res})\n")
     s.push("    elif meth == 'shutdown':\n")
     s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': None})\n")
     s.push("    elif meth == 'exit':\n")
@@ -2073,6 +2350,28 @@ test "lsp tools talk to a fake python server over framing" {
         assert !def.is_error
         assert def.text.contains("fake.ts")
         assert def.text.contains(":1:3")
+        // References via the explicit-argv seam: the fake returns a
+        // LocationLink (line 2) and a Location (line 6) out of order;
+        // the render is sorted with a count footer.
+        let refs: tools.Outcome = lsp.run_with_argv(argv.clone(), "references".clone(), "{\"path\":\"fake.ts\",\"line\":1,\"character\":0}".clone(), root.clone())
+        assert !refs.is_error
+        assert refs.text.contains("fake.ts:2:1")
+        assert refs.text.contains("fake.ts:6:3")
+        assert refs.text.contains("(2 references)")
+        let idx_first: u64 = match try refs.text.find("fake.ts:2:1".clone()) {
+            .Ok(v) => v,
+            .Err(_) => 999999u64,
+        }
+        let idx_second: u64 = match try refs.text.find("fake.ts:6:3".clone()) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        assert idx_first < idx_second
+        // include_declaration=false drops the declaration entry.
+        let refs_nodecl: tools.Outcome = lsp.run_with_argv(argv.clone(), "references".clone(), "{\"path\":\"fake.ts\",\"line\":1,\"character\":0,\"include_declaration\":false}".clone(), root.clone())
+        assert !refs_nodecl.is_error
+        assert refs_nodecl.text.contains("(1 references)")
+        assert !refs_nodecl.text.contains("fake.ts:2:1")
         // The env override path: DSH_BLOOD_LSP_ARGV_JSON under
         // Env.Fixed drives the plain dispatch entries, no seam argv.
         let argv_json: str = "["
@@ -2157,7 +2456,14 @@ test "lsp persistent registry reuses one initialize and syncs didChange" {
         let (o3, reg3): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_with_argv(move reg2, argv.clone(), "hover".clone(), "{\"path\":\"fake.ts\",\"line\":1,\"character\":0}".clone(), root.clone())
         assert !o3.is_error
         assert o3.text.contains("fake hover")
-        // Exactly one initialize across all three calls.
+        // References on the same registry/session (persistent core):
+        // sorted render, still no re-initialize.
+        let (o4, reg4): (tools.Outcome, Vec<lsp.Session>) = lsp.run_persistent_with_argv(move reg3, argv.clone(), "references".clone(), "{\"path\":\"fake.ts\",\"line\":1,\"character\":0}".clone(), root.clone())
+        assert !o4.is_error
+        assert o4.text.contains("fake.ts:2:1")
+        assert o4.text.contains("fake.ts:6:3")
+        assert o4.text.contains("(2 references)")
+        // Exactly one initialize across all calls.
         let counts: str = match lsp.read_text_opt(counter.clone()) {
             .Some(v) => v.clone(),
             .None => "".clone(),
@@ -2177,7 +2483,7 @@ test "lsp persistent registry reuses one initialize and syncs didChange" {
             }
         }
         assert opens == 1u64
-        lsp.close_all(move reg3)
+        lsp.close_all(move reg4)
     }
 }
 

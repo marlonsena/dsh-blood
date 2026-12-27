@@ -207,58 +207,108 @@ priv fn context.try_read(path: str) -> Option<str> needs { std.sys.Fs } {
     read_opt
 }
 
-/// Discovers instruction files: for each directory from the root down
-/// to `cwd`, AGENTS.md, CLAUDE.md and .dsh-blood/instructions.md in
-/// that order, so the nearest directory's files come last. Missing,
-/// non-regular, unreadable, non-UTF-8 and >8MiB files are skipped
-/// (instructions are trusted local files by design; discovery is
-/// best-effort and never fails a turn). Total content is capped at
-/// 32KB: the file that crosses the cap is cut with a truncation
-/// marker and discovery stops there.
-pub fn context.load_instructions(cwd: str) -> Vec<context.InstructionFile> needs { std.sys.Fs } {
-    let out: Vec<context.InstructionFile> = Vec.new()
-    if cwd.len() == 0u64 {
-        return out
+/// FNV-1a 32 over the raw bytes (same recipe as session.fnv1a32,
+/// computed in u64 and masked each step), used only to dedup
+/// instruction files within one load: identical content reached via
+/// AGENTS.md == CLAUDE.md (symlink or copy) renders once.
+priv fn context.content_hash(s: str) -> u64 {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let h: u64 = 2166136261u64
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.get_cloned(i) ?? 0u8
+        h = ((h ^ b.to_u64()) * 16777619u64) & 4294967295u64
     }
-    let names: Vec<str> = Vec.new()
-    names.push("AGENTS.md")
-    names.push("CLAUDE.md")
-    names.push(std.path.join(".dsh-blood", "instructions.md"))
+    h
+}
+
+/// Discovers instruction files. Order (root-first, nearest last,
+/// mirroring the upstream instruction plugins; local overlays after
+/// their base names so they carry the emphasis of later position):
+/// 1. global user instructions `$HOME/.dsh-blood/AGENTS.md` (only
+///    when `home` is non-empty; explicit param, HOME env resolved by
+///    `build_system_context`), loaded FIRST before any walk-up file;
+/// 2. per directory from the filesystem root down to `cwd`:
+///    AGENTS.md, CLAUDE.md, AGENTS.local.md, CLAUDE.local.md,
+///    .dsh-blood/instructions.md.
+/// Dedup: a file whose content hash was already seen in this load is
+/// skipped (first occurrence wins), so AGENTS.md == CLAUDE.md copies
+/// or symlinks do not double-render. Missing, non-regular,
+/// unreadable, non-UTF-8 and >8MiB files are skipped (instructions
+/// are trusted local files by design; discovery is best-effort and
+/// never fails a turn). Total content is capped at 32KB: the file
+/// that crosses the cap is cut with a truncation marker and
+/// discovery stops there.
+pub fn context.load_instructions_from(cwd: str, home: str) -> Vec<context.InstructionFile> needs { std.sys.Fs } {
+    let out: Vec<context.InstructionFile> = Vec.new()
+    let paths: Vec<str> = Vec.new()
+    if home.len() > 0u64 {
+        paths.push(std.path.join(home.clone(), std.path.join(".dsh-blood", "AGENTS.md")))
+    }
+    if cwd.len() > 0u64 {
+        let names: Vec<str> = Vec.new()
+        names.push("AGENTS.md")
+        names.push("CLAUDE.md")
+        names.push("AGENTS.local.md")
+        names.push("CLAUDE.local.md")
+        names.push(std.path.join(".dsh-blood", "instructions.md"))
+        for dir in context.dir_chain(cwd.clone()) {
+            let ni: u64 = 0u64
+            while ni < names.len() {
+                let name: str = names.get_cloned(ni) ?? ""
+                if dir == "/" {
+                    paths.push(std.path.join("/", name.clone()))
+                } else {
+                    paths.push(std.path.join(dir, name.clone()))
+                }
+                ni = ni + 1u64
+            }
+        }
+    }
+    let seen: Vec<u64> = Vec.new()
     let budget_left: u64 = context.MAX_TOTAL_BYTES
-    for dir in context.dir_chain(cwd.clone()) {
-        let ni: u64 = 0u64
-        while ni < names.len() {
-            let name: str = names.get_cloned(ni) ?? ""
-            let path: str = if dir == "/" {
-                std.path.join("/", name.clone())
-            } else {
-                std.path.join(dir, name.clone())
-            }
-            match context.try_read(path.clone()) {
-                .Some(content) => {
-                    if content.len() > budget_left {
-                        let keep: u64 = if budget_left > context.TRUNCATION_MARKER.len() + 64u64 {
-                            budget_left - context.TRUNCATION_MARKER.len()
-                        } else {
-                            0u64
-                        }
-                        let cut: str = context.byte_prefix(content.clone(), keep)
-                        cut.push(context.TRUNCATION_MARKER.clone())
-                        out.push(context.InstructionFile { path: path.clone(), content: cut.clone() })
-                        return out
+    for path in paths.clone() {
+        match context.try_read(path.clone()) {
+            .Some(content) => {
+                let hash: u64 = context.content_hash(content.clone())
+                let dup: bool = for h in seen.clone() {
+                    if h == hash {
+                        break true
                     }
-                    budget_left = budget_left - content.len()
-                    out.push(context.InstructionFile { path: path.clone(), content: content.clone() })
-                    if budget_left == 0u64 {
-                        return out
+                } else {
+                    false
+                }
+                if dup {
+                    continue
+                }
+                seen.push(hash)
+                if content.len() > budget_left {
+                    let keep: u64 = if budget_left > context.TRUNCATION_MARKER.len() + 64u64 {
+                        budget_left - context.TRUNCATION_MARKER.len()
+                    } else {
+                        0u64
                     }
-                },
-                .None => (),
-            }
-            ni = ni + 1u64
+                    let cut: str = context.byte_prefix(content.clone(), keep)
+                    cut.push(context.TRUNCATION_MARKER.clone())
+                    out.push(context.InstructionFile { path: path.clone(), content: cut.clone() })
+                    return out
+                }
+                budget_left = budget_left - content.len()
+                out.push(context.InstructionFile { path: path.clone(), content: content.clone() })
+                if budget_left == 0u64 {
+                    return out
+                }
+            },
+            .None => (),
         }
     }
     out
+}
+
+/// Walk-up discovery only (no global user file). Kept for callers
+/// and tests that have no home at hand; `build_system_context*`
+/// goes through `load_instructions_from`.
+pub fn context.load_instructions(cwd: str) -> Vec<context.InstructionFile> needs { std.sys.Fs } {
+    context.load_instructions_from(cwd.clone(), "".clone())
 }
 
 /// Renders discovered files under a `# Project instructions` header,
@@ -289,18 +339,64 @@ pub fn context.assemble_system_context(base: str, files: Vec<context.Instruction
     out
 }
 
+/// Zero-pads `v` to at least `width` digits. Pure.
+priv fn context.pad_digits(v: u64, width: u64) -> str {
+    let digits: str = "${v}".clone()
+    let out: str = ""
+    let pad: u64 = width
+    while pad > digits.len() {
+        out.push("0")
+        pad = pad - 1u64
+    }
+    out.push(digits.clone())
+    out
+}
+
+/// `# Current time: <YYYY-MM-DD HH:MM UTC>` for an epoch-ms instant,
+/// UTC only (same civil decomposition as schedule.decompose_utc via
+/// std.time.civil_from_days; no local-timezone handling in this port,
+/// so the UTC label is the honest one). Pure, deterministic in
+/// `now_ms` for tests. Appended LAST in the built context (after
+/// instructions and skills) to keep prior sections byte-stable.
+///
+/// Divergence note (honest): the loop rebuilds the system text every
+/// turn, so this line is current on the wire each turn, but
+/// system/message is logged only on turn 1 (appended turns do not
+/// re-log the system head). The logged snapshot therefore freezes
+/// turn 1's time while later turns see fresh times: model-visible
+/// implies logged does NOT hold for this line on appended turns,
+/// the same per-turn injection pattern as upstream time-context.
+/// GAP doc risk 4 acknowledges this tension; the line is advisory
+/// clock context, not instruction content.
+priv fn context.render_time_line(now_ms: u64) -> str {
+    let total_min: u64 = now_ms / 60000u64
+    let days: u64 = total_min / 1440u64
+    let rem_min: u64 = total_min - days * 1440u64
+    let date: std.time.Date = std.time.civil_from_days(days.to_i64())
+    let year_raw: i32 = date.year
+    let year: u64 = if year_raw < 0i32 { 0u64 } else { year_raw.to_u64() }
+    "# Current time: ${context.pad_digits(year, 4u64)}-${context.pad_digits(date.month.to_u64(), 2u64)}-${context.pad_digits(date.day.to_u64(), 2u64)} ${context.pad_digits(rem_min / 60u64, 2u64)}:${context.pad_digits(rem_min % 60u64, 2u64)} UTC".clone()
+}
+
 /// Full built system text for a turn: base prompt plus every
-/// instruction file visible from `cwd`. The loop logs this exact text
-/// in system/message (model-visible implies logged).
+/// instruction file visible from `cwd` (global `$HOME` file first,
+/// via `home`), plus the `# Current time:` line last. The loop logs
+/// this exact text in system/message (model-visible implies logged)
+/// -- with the time-line divergence documented on
+/// `render_time_line`: turn-1 logged snapshot vs fresh per-turn wire
+/// time on appended turns.
 /// When discovery finds any skills, an `# Available skills` section
 /// (names + descriptions only, capped at MAX_SKILLS_LIST_BYTES) is
 /// appended last; bodies are loaded on demand by the `skill` tool.
-pub fn context.build_system_context_from(cwd: str, home: str, base_system_prompt: str) -> str needs { std.sys.Fs } {
-    context.assemble_system_context_with_skills(
+pub fn context.build_system_context_from(cwd: str, home: str, base_system_prompt: str, now_ms: u64) -> str needs { std.sys.Fs } {
+    let out: str = context.assemble_system_context_with_skills(
         base_system_prompt.clone(),
-        context.load_instructions(cwd.clone()),
+        context.load_instructions_from(cwd.clone(), home.clone()),
         skills.discover_from(cwd.clone(), home.clone()),
     )
+    out.push("\n\n")
+    out.push(context.render_time_line(now_ms))
+    out
 }
 
 /// Renders the available-skills list: a `# Available skills` header and
@@ -355,12 +451,16 @@ pub fn context.assemble_system_context_with_skills(
 
 /// Full built system text for a turn: base prompt plus every
 /// instruction file visible from `cwd`, plus the available-skills
-/// list (home roots from $HOME). The loop logs this exact text in
-/// system/message (model-visible implies logged).
-pub fn context.build_system_context(cwd: str, base_system_prompt: str) -> str needs { std.sys.Fs, std.sys.Env } {
+/// list and the `# Current time:` line (home roots and the clock
+/// from $HOME / std.sys.Clock.wall). The loop logs this exact text
+/// in system/message (model-visible implies logged, modulo the
+/// time-line divergence documented on `render_time_line`).
+pub fn context.build_system_context(cwd: str, base_system_prompt: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    let now_ms: u64 = if ns <= 0i64 { 0u64 } else { (ns / 1000000i64).to_u64() }
     match std.sys.Env.var("HOME") {
-        .Some(home) => context.build_system_context_from(cwd.clone(), home.clone(), base_system_prompt.clone()),
-        .None => context.build_system_context_from(cwd.clone(), "".clone(), base_system_prompt.clone()),
+        .Some(home) => context.build_system_context_from(cwd.clone(), home.clone(), base_system_prompt.clone(), now_ms),
+        .None => context.build_system_context_from(cwd.clone(), "".clone(), base_system_prompt.clone(), now_ms),
     }
 }
 
@@ -536,14 +636,14 @@ test "build_system_context_from injects skills list without bodies" {
         let home_skill_dir: str = std.path.join(std.path.join(std.path.join(home.clone(), ".dsh-blood"), "skills"), "homeonly")
         std.sys.Fs.make_dir_all(home_skill_dir.clone())?
         std.sys.write_text(std.path.join(home_skill_dir.clone(), "SKILL.md"), "---\nname: homeonly\ndescription: from home\n---\nhome body\n")?
-        let built: str = context.build_system_context_from(proj.clone(), home.clone(), "BASE")
+        let built: str = context.build_system_context_from(proj.clone(), home.clone(), "BASE", 1767225600000u64)
         assert built.contains("# Project instructions")
         assert built.contains("proj rules")
         assert built.contains("# Available skills\n- alpha: does alpha things\n- homeonly: from home\n")
         // Bodies never leak into the system context.
         assert !built.contains("SECRET-BODY-MARKER")
         assert !built.contains("home body")
-        // Skills section is last, after the instructions.
+        // Skills section follows the instructions; the time line is last.
         let instr_at: u64 = match try built.find("# Project instructions".clone()) {
             .Ok(idx) => idx,
             .Err(_) => 0u64,
@@ -553,9 +653,57 @@ test "build_system_context_from injects skills list without bodies" {
             .Err(_) => 0u64,
         }
         assert skills_at > instr_at
+        assert built.ends_with("# Current time: 2026-01-01 00:00 UTC")
         // A tree with no skills and no instructions keeps the base intact.
         let empty_dir: str = std.path.join(root.clone(), "empty")
         std.sys.Fs.make_dir_all(empty_dir.clone())?
-        assert context.build_system_context_from(empty_dir.clone(), "".clone(), "BASE") == "BASE"
+        assert context.build_system_context_from(empty_dir.clone(), "".clone(), "BASE", 1767225600000u64) == "BASE\n\n# Current time: 2026-01-01 00:00 UTC"
+    }
+}
+
+test "render_time_line formats injected now as UTC" {
+    assert context.render_time_line(0u64) == "# Current time: 1970-01-01 00:00 UTC"
+    assert context.render_time_line(1767225600000u64) == "# Current time: 2026-01-01 00:00 UTC"
+    // 2026-01-01 01:05 UTC = epoch above + 65 minutes.
+    assert context.render_time_line(1767229500000u64) == "# Current time: 2026-01-01 01:05 UTC"
+    assert context.content_hash("same") == context.content_hash("same")
+    assert context.content_hash("same") != context.content_hash("different")
+}
+
+test "load_instructions_from global first, overlays after base, identical content deduped" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-context-overlays")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = std.path.join(root.clone(), "home")
+        let proj: str = std.path.join(root.clone(), "proj")
+        std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".dsh-blood"))?
+        std.sys.Fs.make_dir_all(proj.clone())?
+        std.sys.write_text(std.path.join(std.path.join(home.clone(), ".dsh-blood"), "AGENTS.md"), "global rules")?
+        std.sys.write_text(std.path.join(proj.clone(), "AGENTS.md"), "proj agents")?
+        // CLAUDE.md is a byte-identical copy: deduped, loaded once.
+        std.sys.write_text(std.path.join(proj.clone(), "CLAUDE.md"), "proj agents")?
+        std.sys.write_text(std.path.join(proj.clone(), "AGENTS.local.md"), "proj local agents")?
+        std.sys.write_text(std.path.join(proj.clone(), "CLAUDE.local.md"), "proj local claude")?
+        let files: Vec<context.InstructionFile> = context.load_instructions_from(proj.clone(), home.clone())
+        // Global first, then AGENTS, (CLAUDE deduped), AGENTS.local,
+        // CLAUDE.local: overlays after their base names, nearest last.
+        assert files.len() == 4u64
+        assert files[0].content == "global rules"
+        assert files[0].path.ends_with(".dsh-blood/AGENTS.md")
+        assert files[1].content == "proj agents"
+        assert files[2].content == "proj local agents"
+        assert files[3].content == "proj local claude"
+        // No home: walk-up only, same dedup and overlay order.
+        let walkup: Vec<context.InstructionFile> = context.load_instructions(proj.clone())
+        assert walkup.len() == 3u64
+        assert walkup[0].content == "proj agents"
+        assert walkup[1].content == "proj local agents"
+        assert walkup[2].content == "proj local claude"
+        // Missing global file is fine (best-effort discovery).
+        let missing_home: Vec<context.InstructionFile> = context.load_instructions_from(proj.clone(), std.path.join(root.clone(), "nohome"))
+        assert missing_home.len() == 3u64
+        // Empty home and empty cwd yield nothing.
+        assert context.load_instructions_from("".clone(), "".clone()).len() == 0u64
     }
 }

@@ -326,10 +326,11 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
         }
-    } else if tool == "lsp_hover" || tool == "lsp_definition" {
+    } else if tool == "lsp_hover" || tool == "lsp_definition" || tool == "lsp_references" {
         // `path` required; line/character type-checked here when
         // present (the lsp runners validate presence and ranges:
-        // line 1-based >= 1, character >= 0).
+        // line 1-based >= 1, character >= 0). lsp_references also
+        // type-checks its optional include_declaration bool here.
         match agent.req_string_arg(root.clone(), "path", true) {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
@@ -341,6 +342,12 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
         match agent.opt_u64_arg(root.clone(), "character", 0u64) {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
+        }
+        if tool == "lsp_references" {
+            match agent.opt_bool_arg(root.clone(), "include_declaration", true) {
+                .Err(e) => return Result.Err(e),
+                .Ok(_) => (),
+            }
         }
     } else if tool == "goal_start" {
         match agent.req_string_arg(root.clone(), "objective", true) {
@@ -534,7 +541,10 @@ pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
 /// - `client`: ACP mode. Emits one `session/request_permission` JSON-RPC
 ///   request (string ids `perm-<n>`, counter in the policy), then reads
 ///   stdin lines until the matching response arrives: selected
-///   `allow-once` allows; reject-once, `cancelled`, an error reply,
+///   `allow-once` allows; selected `allow-always` allows and records
+///   the exact (tool, arguments) pair in the session allow cache
+///   (`allow_cache`), so a later identical call in `client`/`gateway`
+///   mode is allowed without prompting again; reject-once, `cancelled`, an error reply,
 ///   malformed JSON, an id mismatch that never resolves, EOF/read
 ///   failure and deadline expiry all deny (default-deny). Lines that
 ///   are not the pending answer (a pipelined prompt, a notification,
@@ -574,6 +584,18 @@ pub fn agent.parse_tool_args(arguments: str) -> agent.ParsedArgs {
 pub struct agent.Approval {
     pub allowed: bool = false,
     pub reason: str = "",
+}
+
+/// One session-scoped allow-always cache entry (v1, exact-args
+/// only): the tool name plus the first 16 hex chars of
+/// SHA-256(raw arguments JSON). A later call with the same tool
+/// name and byte-identical arguments hits; any other arguments
+/// miss and prompt again. There is deliberately no tool-only
+/// (`*`) entry in v1: "always" here means "this exact call again
+/// this session", mirroring the narrowest upstream preset.
+pub struct agent.AllowEntry {
+    pub name: str = "",
+    pub args_hash: str = "",
 }
 
 pub struct agent.ApprovalPolicy {
@@ -627,7 +649,7 @@ pub struct agent.ApprovalPolicy {
     pub hooks_loaded: bool = false,
     /// Parsed layered settings for the current cache key, reused
     /// across turns of one process (ACP) for the hooks, MCP and
-    /// compression reads instead of re-reading the settings files
+    /// compression and compaction-knob reads instead of re-reading the settings files
     /// up to 3x per turn. `user_settings_cache_key` is the
     /// settings.layer_cache_key the value was loaded under
     /// (cwd + user-layer path/mtime/size + project-layer
@@ -637,6 +659,23 @@ pub struct agent.ApprovalPolicy {
     /// lives only within the turn, still collapsing 3 loads to 1).
     pub user_settings_cache: Option<settings.Settings> = Option.None,
     pub user_settings_cache_key: str = "",
+    /// Session-scoped allow-always cache: entries recorded when a
+    /// client/gateway consult answers with the `allow-always`
+    /// option. Consulted in `consult_approval` BEFORE any prompt
+    /// in `client` and `gateway` modes (a hit allows without
+    /// emitting a request, consuming stdin, or writing the
+    /// mailbox); `allow_all` never prompts anyway and
+    /// `reject_all`/unknown modes still deny regardless, so a
+    /// cached entry can never widen a lockdown. Mutations ride
+    /// the returned policy through dispatch, exactly like
+    /// `next_request_id`/`stdin_buf`; the cache therefore lives
+    /// as long as the caller threads the evolved policy (ACP
+    /// loop: across prompts of one session; gateway: within one
+    /// prompt turn, because the gateway prompt handler builds a
+    /// fresh policy per prompt and discards the evolved one, the
+    /// pre-existing policy-lifetime rule for every field here).
+    /// Reject/cancel/timeout outcomes never record an entry.
+    pub allow_cache: Vec<agent.AllowEntry> = Vec.new(),
     /// Suffix-derivation cursors (perf): byte offset in the CURRENT
     /// session file up to which plan/goal derivation has already
     /// folded, valid only together with
@@ -818,6 +857,70 @@ pub fn agent.permission_timed_out(started_ms: u64, now_ms: u64, timeout_s: u64) 
         return false
     }
     now_ms - started_ms >= timeout_s * 1000u64
+}
+
+/// Allow-always cache key hash: first 16 hex chars of
+/// SHA-256(raw arguments JSON), the telemetry `session_id_hash`
+/// truncation style. Identical arguments hash identically;
+/// different arguments (even one byte) miss. Pure.
+pub fn agent.allow_args_hash(arguments: str) -> str {
+    let hex: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(arguments.clone()).view_of()))
+    if hex.len() > 16u64 {
+        hex[0u64..16u64].clone()
+    } else {
+        hex.clone()
+    }
+}
+
+/// The cache entry for one exact call. Pure.
+pub fn agent.allow_entry(name: str, arguments: str) -> agent.AllowEntry {
+    agent.AllowEntry { name: name.clone(), args_hash: agent.allow_args_hash(arguments.clone()) }
+}
+
+/// True when `cache` holds the exact (tool name, arguments) pair.
+/// Pure.
+pub fn agent.allow_cache_has(cache: Vec<agent.AllowEntry>, name: str, arguments: str) -> bool {
+    let hash: str = agent.allow_args_hash(arguments.clone())
+    for entry in cache.clone() {
+        if entry.name == name && entry.args_hash == hash {
+            return true
+        }
+    }
+    false
+}
+
+/// `cache` plus `entry`, deduplicated by (name, args_hash):
+/// recording the same exact call twice keeps one entry. Pure.
+pub fn agent.allow_cache_add(cache: Vec<agent.AllowEntry>, entry: agent.AllowEntry) -> Vec<agent.AllowEntry> {
+    let out: Vec<agent.AllowEntry> = Vec.new()
+    let seen: bool = false
+    for existing in cache.clone() {
+        if existing.name == entry.name && existing.args_hash == entry.args_hash {
+            seen = true
+        }
+        out.push(existing.clone())
+    }
+    if !seen {
+        out.push(entry.clone())
+    }
+    out
+}
+
+/// `cache` plus the entry for this exact call, deduplicated.
+/// Pure.
+pub fn agent.allow_cache_record(cache: Vec<agent.AllowEntry>, name: str, arguments: str) -> Vec<agent.AllowEntry> {
+    agent.allow_cache_add(cache.clone(), agent.allow_entry(name.clone(), arguments.clone()))
+}
+
+/// Union of two caches (parent state plus entries a child
+/// recorded), deduplicated the same way `allow_cache_add` does.
+/// Pure.
+pub fn agent.allow_cache_union(base: Vec<agent.AllowEntry>, extra: Vec<agent.AllowEntry>) -> Vec<agent.AllowEntry> {
+    let out: Vec<agent.AllowEntry> = base.clone()
+    for entry in extra.clone() {
+        out = agent.allow_cache_add(out.clone(), entry.clone())
+    }
+    out
 }
 
 /// Splices lines preserved during one consult wait back to the FRONT
@@ -1076,7 +1179,9 @@ pub fn agent.build_tool_call_update(session_id: str, call: wire.ToolCall) -> str
 /// carrying the call id plus `title` (tool name) and `rawInput` (parsed
 /// args object when parseable, else the summary string) so the client
 /// approves with the tool and its arguments in view, and the one-shot
-/// `allow-once` / `reject-once` options.
+/// `allow-once` / `reject-once` options, plus `allow-always`: selecting
+/// it allows this call and records the exact (tool, arguments) pair in
+/// the session allow cache so an identical later call skips the prompt.
 pub fn agent.build_permission_request(id_token: str, session_id: str, call: wire.ToolCall) -> str {
     let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
     out.push(agent.pjs(id_token.clone()))
@@ -1090,6 +1195,7 @@ pub fn agent.build_permission_request(id_token: str, session_id: str, call: wire
     out.push(agent.raw_input_json(call.clone()))
     out.push("},\"options\":[")
     out.push("{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},")
+    out.push("{\"optionId\":\"allow-always\",\"name\":\"Allow always\",\"kind\":\"allow_always\"},")
     out.push("{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}")
     out.push("]}}")
     out
@@ -1126,19 +1232,21 @@ pub fn agent.is_session_cancel(line: str, session_id: str) -> bool {
 }
 
 /// Parses a candidate permission response against the pending request
-/// id. Returns (matched, allowed): matched=false means "not the answer
-/// to this request, keep waiting"; matched=true with allowed=false is
-/// a definitive deny (reject-once, cancelled outcome, error reply, or
-/// a matched id with an unrecognizable outcome). Only a `selected`
-/// outcome with optionId `allow-once` allows. Pure.
-pub fn agent.parse_permission_response(line: str, expected_id: str) -> (bool, bool) {
+/// id. Returns (matched, allowed, always): matched=false means "not
+/// the answer to this request, keep waiting"; matched=true with
+/// allowed=false is a definitive deny (reject-once, cancelled outcome,
+/// error reply, or a matched id with an unrecognizable outcome). Only
+/// a `selected` outcome with optionId `allow-once` or `allow-always`
+/// allows; `always` is true only for `allow-always`, signalling the
+/// caller to record the exact-call cache entry. Pure.
+pub fn agent.parse_permission_response3(line: str, expected_id: str) -> (bool, bool, bool) {
     let root: Option<std.json.Value> = try {
         Option.Some { value: std.json.decode<std.json.Value>(line.clone())? }
     } catch {
         std.json.Bad { .. } => Option.None,
     }
     match root {
-        .None => (false, false),
+        .None => (false, false, false),
         .Some(v) => {
             let id_ok: bool = match agent.aget(v.clone(), "id") {
                 .Some(.Str { value }) => value == expected_id,
@@ -1146,10 +1254,10 @@ pub fn agent.parse_permission_response(line: str, expected_id: str) -> (bool, bo
                 _ => false,
             }
             if !id_ok {
-                return (false, false)
+                return (false, false, false)
             }
             if agent.aget(v.clone(), "error").clone() is Option.Some { .. } {
-                return (true, false)
+                return (true, false, false)
             }
             match agent.aget(v.clone(), "result") {
                 .Some(result) => {
@@ -1157,18 +1265,27 @@ pub fn agent.parse_permission_response(line: str, expected_id: str) -> (bool, bo
                         .Some(outcome) => {
                             let kind: str = agent.astr(outcome.clone(), "outcome")
                             if kind == "selected" {
-                                (true, agent.astr(outcome, "optionId") == "allow-once")
+                                let opt: str = agent.astr(outcome, "optionId")
+                                (true, opt == "allow-once" || opt == "allow-always", opt == "allow-always")
                             } else {
-                                (true, false)
+                                (true, false, false)
                             }
                         },
-                        .None => (true, false),
+                        .None => (true, false, false),
                     }
                 },
-                .None => (true, false),
+                .None => (true, false, false),
             }
         },
     }
+}
+
+/// Two-result form of `parse_permission_response3` (matched, allowed),
+/// kept for existing callers/tests: `allow-always` counts as allowed.
+/// Pure.
+pub fn agent.parse_permission_response(line: str, expected_id: str) -> (bool, bool) {
+    let (matched, allowed, _always): (bool, bool, bool) = agent.parse_permission_response3(line.clone(), expected_id.clone())
+    (matched, allowed)
 }
 
 /// Filename-safe mapping for mailbox file names and event ids: any
@@ -1315,25 +1432,26 @@ pub fn agent.gateway_res_path(mailbox_dir: str, event_id: str) -> str {
 /// True when a `$events/result` outcome value means "allow". The
 /// waterfall `result` value is host-defined, so this accepts the
 /// shapes a GUI approval card can plausibly send: boolean `true`;
-/// the strings `allow-once`/`allow`/`approve`/`approved`/`true`;
-/// or an object carrying `optionId` `allow-once`, a boolean true
+/// the strings `allow-once`/`allow-always`/`allow`/`approve`/
+/// `approved`/`true`;
+/// or an object carrying `optionId` `allow-once` or `allow-always`, a boolean true
 /// `allowed`/`approved`/`allow` field, or a `decision`/`outcome`
-/// of `allow-once`/`allow`/`approve`/`approved`. Everything else
+/// of `allow-once`/`allow-always`/`allow`/`approve`/`approved`. Everything else
 /// denies. Pure.
 pub fn agent.gateway_value_allows(v: std.json.Value) -> bool {
     match v.clone() {
         .Bool { value } => value,
-        .Str { value } => value == "allow-once" || value == "allow" || value == "approve" || value == "approved" || value == "true",
+        .Str { value } => value == "allow-once" || value == "allow-always" || value == "allow" || value == "approve" || value == "approved" || value == "true",
         .Object { .. } => {
-            if agent.astr(v.clone(), "optionId") == "allow-once" {
+            if agent.astr(v.clone(), "optionId") == "allow-once" || agent.astr(v.clone(), "optionId") == "allow-always" {
                 return true
             }
             let decision: str = agent.astr(v.clone(), "decision")
-            if decision == "allow-once" || decision == "allow" || decision == "approve" || decision == "approved" {
+            if decision == "allow-once" || decision == "allow-always" || decision == "allow" || decision == "approve" || decision == "approved" {
                 return true
             }
             let outcome_s: str = agent.astr(v.clone(), "outcome")
-            if outcome_s == "allow-once" || outcome_s == "allow" || outcome_s == "approve" || outcome_s == "approved" {
+            if outcome_s == "allow-once" || outcome_s == "allow-always" || outcome_s == "allow" || outcome_s == "approve" || outcome_s == "approved" {
                 return true
             }
             for key in ["allowed", "approved", "allow"] {
@@ -1352,23 +1470,38 @@ pub fn agent.gateway_value_allows(v: std.json.Value) -> bool {
     }
 }
 
+/// True when a `$events/result` outcome value selected the
+/// `allow-always` option, in any of the shapes
+/// `gateway_value_allows` accepts: the string `"allow-always"` or an
+/// object whose `optionId`, `decision` or `outcome` is
+/// `"allow-always"`. Bare `true`/`allow` shapes are allow-once, never
+/// always: only the explicit option records a cache entry. Pure.
+pub fn agent.gateway_value_always(v: std.json.Value) -> bool {
+    match v.clone() {
+        .Str { value } => value == "allow-always",
+        .Object { .. } => agent.astr(v.clone(), "optionId") == "allow-always" || agent.astr(v.clone(), "decision") == "allow-always" || agent.astr(v.clone(), "outcome") == "allow-always",
+        _ => false,
+    }
+}
+
 /// Parses a gateway result-file body against the waterfall outcome
 /// shapes (spike section 1.3): the file holds either the bare
 /// outcome object (`{"kind":"result","value":...}` etc., written by
 /// the gateway from the `$events/result` args' `outcome` field) or
 /// the whole args object (`{"eventId":...,"outcome":{...}}`).
-/// Returns (matched, allowed): unparseable or shapeless bodies are
-/// matched=false (keep polling, a torn write may be mid-flight);
-/// `next`, `rejected` and unknown kinds are a definitive deny;
-/// `result` defers to `gateway_value_allows`. Pure.
-pub fn agent.parse_gateway_result(text: str) -> (bool, bool) {
+/// Returns (matched, allowed, always): unparseable or shapeless
+/// bodies are matched=false (keep polling, a torn write may be
+/// mid-flight); `next`, `rejected` and unknown kinds are a
+/// definitive deny; `result` defers to `gateway_value_allows` /
+/// `gateway_value_always`. Pure.
+pub fn agent.parse_gateway_result3(text: str) -> (bool, bool, bool) {
     let root: Option<std.json.Value> = try {
         Option.Some { value: std.json.decode<std.json.Value>(text.clone())? }
     } catch {
         std.json.Bad { .. } => Option.None,
     }
     match root {
-        .None => (false, false),
+        .None => (false, false, false),
         .Some(v) => {
             let outcome: std.json.Value = match agent.aget(v.clone(), "outcome") {
                 .Some(o) => o,
@@ -1377,24 +1510,31 @@ pub fn agent.parse_gateway_result(text: str) -> (bool, bool) {
             let kind: str = agent.astr(outcome.clone(), "kind")
             if kind == "result" {
                 match agent.aget(outcome.clone(), "value") {
-                    .Some(value) => (true, agent.gateway_value_allows(value)),
-                    .None => (true, false),
+                    .Some(value) => (true, agent.gateway_value_allows(value.clone()), agent.gateway_value_always(value)),
+                    .None => (true, false, false),
                 }
             } else if kind == "next" || kind == "rejected" {
-                (true, false)
+                (true, false, false)
             } else if kind.len() == 0u64 {
                 // No waterfall envelope: a bare allow value written
                 // by a test seam or a minimal client.
                 if agent.gateway_value_allows(outcome.clone()) {
-                    (true, true)
+                    (true, true, agent.gateway_value_always(outcome.clone()))
                 } else {
-                    (false, false)
+                    (false, false, false)
                 }
             } else {
-                (true, false)
+                (true, false, false)
             }
         },
     }
+}
+
+/// Two-result form of `parse_gateway_result3` (matched, allowed),
+/// kept for existing callers/tests. Pure.
+pub fn agent.parse_gateway_result(text: str) -> (bool, bool) {
+    let (matched, allowed, _always): (bool, bool, bool) = agent.parse_gateway_result3(text.clone())
+    (matched, allowed)
 }
 
 /// Parses a result-file body for ONE specific consult
@@ -1405,7 +1545,7 @@ pub fn agent.parse_gateway_result(text: str) -> (bool, bool) {
 /// shape the gateway writes from `$events/result`, and external
 /// writers like the smoke) are bound by the nonce-bearing result
 /// file name instead, then parsed by parse_gateway_result. Pure.
-pub fn agent.gateway_result_for(text: str, expected_event_id: str, started_ms: u64) -> (bool, bool) {
+pub fn agent.gateway_result_for3(text: str, expected_event_id: str, started_ms: u64) -> (bool, bool, bool) {
     let root: Option<std.json.Value> = try {
         Option.Some { value: std.json.decode<std.json.Value>(text.clone())? }
     } catch {
@@ -1416,10 +1556,10 @@ pub fn agent.gateway_result_for(text: str, expected_event_id: str, started_ms: u
             match agent.aget(v.clone(), "eventId") {
                 .Some(.Str { value }) => {
                     if value != expected_event_id.clone() {
-                        return (false, false)
+                        return (false, false, false)
                     }
                 },
-                .Some(_) => return (false, false),
+                .Some(_) => return (false, false, false),
                 .None => (),
             }
             match agent.aget(v.clone(), "startedMs") {
@@ -1427,27 +1567,37 @@ pub fn agent.gateway_result_for(text: str, expected_event_id: str, started_ms: u
                     let got: u64 = try {
                         std.num.parse_u64(value.text.clone())?
                     } catch {
-                        std.Malformed { .. } => return (false, false),
-                        std.Overflow { .. } => return (false, false),
+                        std.Malformed { .. } => return (false, false, false),
+                        std.Overflow { .. } => return (false, false, false),
                     }
                     if got != started_ms {
-                        return (false, false)
+                        return (false, false, false)
                     }
                 },
-                .Some(_) => return (false, false),
+                .Some(_) => return (false, false, false),
                 .None => (),
             }
-            agent.parse_gateway_result(text.clone())
+            agent.parse_gateway_result3(text.clone())
         },
-        .None => (false, false),
+        .None => (false, false, false),
     }
+}
+
+/// Two-result form of `gateway_result_for3` (matched, allowed), kept
+/// for existing callers/tests. Pure.
+pub fn agent.gateway_result_for(text: str, expected_event_id: str, started_ms: u64) -> (bool, bool) {
+    let (matched, allowed, _always): (bool, bool, bool) = agent.gateway_result_for3(text.clone(), expected_event_id.clone(), started_ms)
+    (matched, allowed)
 }
 
 /// Builds the mailbox request file body for one gateway consult:
 /// everything the gateway needs to emit the `$events` waterfall
 /// (`approval/request`) and everything an approval card needs to
 /// render informed consent (tool name, parsed raw input or args
-/// summary, the one-shot options). Pure.
+/// summary, the options: allow-once, allow-always (records the
+/// exact-call session cache entry), reject-once). The gateway
+/// forwards this body verbatim as the waterfall `request`, so no
+/// gateway-side shape change is needed. Pure.
 priv fn agent.build_gateway_request_file(event_id: str, session_id: str, call: wire.ToolCall) -> str {
     agent.build_gateway_request_file_at(event_id.clone(), session_id.clone(), call.clone(), 0u64)
 }
@@ -1473,7 +1623,7 @@ pub fn agent.build_gateway_request_file_at(event_id: str, session_id: str, call:
     out.push(agent.pjs(agent.args_summary(call.clone())))
     out.push(",\"rawInput\":")
     out.push(agent.raw_input_json(call.clone()))
-    out.push(",\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]")
+    out.push(",\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow-always\",\"name\":\"Allow always\",\"kind\":\"allow_always\"},{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]")
     out.push("}")
     out
 }
@@ -1488,6 +1638,15 @@ pub fn agent.consult_approval(policy_in: agent.ApprovalPolicy, call: wire.ToolCa
     if agent.policy_cancel_seen(policy.clone()) {
         policy.cancelled = true
         return (agent.Approval { allowed: false, reason: "cancelled by client" }, policy)
+    }
+    // Allow-always cache hit (exact tool + arguments): allow without
+    // prompting. Client/gateway only: `allow_all` never prompts and
+    // `reject_all`/unknown modes must keep denying even if a stale
+    // entry rides the policy, so a cache can never widen a lockdown.
+    // A hit consumes nothing: no request id is spent, no stdin line
+    // is read and no mailbox file is written.
+    if (policy.mode == "client" || policy.mode == "gateway") && agent.allow_cache_has(policy.allow_cache.clone(), call.name.clone(), call.arguments.clone()) {
+        return (agent.Approval { allowed: true }, policy)
     }
     match policy.mode.clone() {
         "allow_all" => (agent.Approval { allowed: true }, policy),
@@ -1565,8 +1724,11 @@ pub fn agent.consult_approval(policy_in: agent.ApprovalPolicy, call: wire.ToolCa
                         std.Malformed { .. } => text = "".clone(),
                     }
                     if text.len() > 0u64 {
-                        let (matched, allowed): (bool, bool) = agent.gateway_result_for(text.clone(), event_id, started_ms)
+                        let (matched, allowed, always): (bool, bool, bool) = agent.gateway_result_for3(text.clone(), event_id, started_ms)
                         if matched {
+                            if allowed && always {
+                                policy.allow_cache = agent.allow_cache_record(policy.allow_cache.clone(), call.name.clone(), call.arguments.clone())
+                            }
                             decision = if allowed {
                                 agent.Approval { allowed: true }
                             } else {
@@ -1636,10 +1798,13 @@ pub fn agent.consult_approval(policy_in: agent.ApprovalPolicy, call: wire.ToolCa
                             policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
                             return (agent.Approval { allowed: false, reason: "cancelled by client (session/cancel)" }, policy)
                         }
-                        let (matched, allowed): (bool, bool) = agent.parse_permission_response(line.clone(), expected)
+                        let (matched, allowed, always): (bool, bool, bool) = agent.parse_permission_response3(line.clone(), expected)
                         if matched {
                             policy.stdin_buf = agent.prepend_preserved(policy.stdin_buf.clone(), preserved.clone())
                             if allowed {
+                                if always {
+                                    policy.allow_cache = agent.allow_cache_record(policy.allow_cache.clone(), call.name.clone(), call.arguments.clone())
+                                }
                                 return (agent.Approval { allowed: true }, policy)
                             }
                             return (agent.Approval { allowed: false, reason: "rejected by client" }, policy)
@@ -1891,7 +2056,9 @@ pub fn agent.render_run_error(error: agent.RunError) -> str {
 
 /// Merges the sequential-by-construction child policy state back
 /// into the parent policy: the shared permission-request counter,
-/// buffered stdin lines, the cancel flag and the subagent counter
+/// buffered stdin lines, the cancel flag, the subagent counter
+/// and the allow-always cache (union: entries a sequential child
+/// recorded stay cached for the parent's later identical calls;
 /// (see the RunCtx threading contract). Everything else (plan
 /// state, recents, depth, read-only) stays the parent's own.
 priv fn agent.merge_child_sequential(parent: agent.ApprovalPolicy, child: agent.ApprovalPolicy) -> agent.ApprovalPolicy {
@@ -1901,6 +2068,7 @@ priv fn agent.merge_child_sequential(parent: agent.ApprovalPolicy, child: agent.
     merged.cancelled = child.cancelled
     merged.line_cursor = child.line_cursor
     merged.subagent_counter = child.subagent_counter
+    merged.allow_cache = agent.allow_cache_union(parent.allow_cache.clone(), child.allow_cache.clone())
     merged
 }
 
@@ -2506,7 +2674,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     if call.id.len() == 0u64 {
         return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "terminal_resize" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "goal_pause" || call.name == "goal_resume" || call.name == "goal_clear" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name == "session_search" || call.name == "session_export" || call.name.starts_with("mcp_")
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "terminal_resize" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "lsp_references" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "goal_pause" || call.name == "goal_resume" || call.name == "goal_clear" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove" || call.name == "workflow" || call.name == "ralph" || call.name == "pwsh" || call.name == "pwsh_persistent" || call.name == "session_search" || call.name == "session_export" || call.name.starts_with("mcp_")
     if !known {
         return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
@@ -2519,7 +2687,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
     // approval consult (no round-trip spent on a denied-by-plan call).
     // todo/plan tools validate their own arguments in their runners.
     if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition, lsp_references. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms, pws, mcp_clients, lsps)
     }
     // Read-only gate (phase 3): an explore subagent (read_only,
     // inherited by descendants) may not run mutating tools, even
@@ -2657,7 +2825,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
         // read-only gate denied them above.
         let (o_out, mcp_out2): (tools.Outcome, Vec<mcp_client.Session>) = mcp_client.call_by_wire(move mcp_clients, call.name.clone(), call.arguments.clone())
         (o_out, pbash, terms, pws, mcp_out2, lsps)
-    } else if call.name.clone() == "lsp_diagnostics" || call.name.clone() == "lsp_hover" || call.name.clone() == "lsp_definition" {
+    } else if call.name.clone() == "lsp_diagnostics" || call.name.clone() == "lsp_hover" || call.name.clone() == "lsp_definition" || call.name.clone() == "lsp_references" {
         // LSP registry (persistent sessions): approval/hooks/guard
         // already ran above. The (argv, root) session is reused
         // across calls within the turn (respawned once when dead);
@@ -2666,8 +2834,10 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
             lsp.run_diagnostics_arguments_persistent(move lsps, call.arguments.clone(), root.clone())
         } else if call.name.clone() == "lsp_hover" {
             lsp.run_hover_arguments_persistent(move lsps, call.arguments.clone(), root.clone())
-        } else {
+        } else if call.name.clone() == "lsp_definition" {
             lsp.run_definition_arguments_persistent(move lsps, call.arguments.clone(), root.clone())
+        } else {
+            lsp.run_references_arguments_persistent(move lsps, call.arguments.clone(), root.clone())
         }
         (o_out, pbash, terms, pws, mcp_clients, lsps2)
     } else {
@@ -2982,6 +3152,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
                                             if epol.cancelled {
                                                 any_cancelled = true
                                             }
+                                            policy.allow_cache = agent.allow_cache_union(policy.allow_cache.clone(), epol.allow_cache.clone())
                                             match eres.clone() {
                                                 .Ok(text) => results.push(workflow.StepResult { label: label.clone(), text: text.clone(), is_error: false }),
                                                 .Err(message) => results.push(workflow.StepResult { label: label.clone(), text: "Error: subagent session ${child_sid} failed: ${message}", is_error: true }),
@@ -2992,7 +3163,7 @@ pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy_in: 
                                         results.push(workflow.StepResult { label: label.clone(), text: "Error: subagent session ${child_sid} failed: parallel step did not return a result", is_error: true })
                                     }
                                 }
-                                policy.next_request_id = max_request.clone()
+                                policy.next_request_id = max_request
                                 if any_cancelled {
                                     policy.cancelled = true
                                 }
@@ -3208,7 +3379,7 @@ priv const PROVIDER: str = "deepseek"
 /// System prompt sent as the first wire message and recorded once in the
 /// v4 system/message surface event (installed reader rejects the retired
 /// header.system field; see system_data).
-priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, goal_pause, goal_resume, goal_clear, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent, session_search, session_export, terminal_resize. For task, agent_type \"acp\" spawns an external ACP agent process instead of an in-process subagent. Use the provided tools to answer and act accurately."
+priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, lsp_references, goal_start, goal_complete, goal_block, goal_pause, goal_resume, goal_clear, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent, session_search, session_export, terminal_resize. For task, agent_type \"acp\" spawns an external ACP agent process instead of an in-process subagent. Use the provided tools to answer and act accurately."
 
 /// v4 `user/message` data is the whole UserMessage (SPEC-motor 2.1):
 /// `{id, role:"user", content:[{type:"text",text}], source:{kind:"user"}}`.
@@ -3831,6 +4002,24 @@ priv fn agent.run_once_impl(
     let tele_enabled: bool = policy.telemetry_endpoint.len() > 0u64
     let tele_turn_start_ms: u64 = agent.now_ms()
     let tele_base_len: u64 = policy.telemetry_events.len()
+    // Compaction knobs (quick win 1, PARITY-FINAL 2.1): resolved ONCE
+    // here at turn start from the same turn-start cached layered
+    // load above (settings.load(cwd) ran exactly once when the cache
+    // was stale/absent; a fresh cache is reused as-is). No reload
+    // per step: the step loop below only reads these two locals.
+    // Cache absent (load failed this turn): the compaction core
+    // const defaults apply, mirroring settings.default(). Normal
+    // tunable fields: user, project and preset values all honored
+    // (already merged into the cached Settings by apply_layer /
+    // with_preset upstream of this read).
+    let compact_threshold: u64 = match policy.user_settings_cache.clone() {
+        .Some(cached_compact_s) => cached_compact_s.compact_threshold,
+        .None => context.DEFAULT_COMPACT_THRESHOLD,
+    }
+    let summary_max_tokens: u64 = match policy.user_settings_cache.clone() {
+        .Some(cached_summary_s) => cached_summary_s.summary_max_tokens,
+        .None => context.SUMMARY_MAX_TOKENS,
+    }
     let result: Result<str, agent.RunError> = Result.Ok("")
     // Persistent bash session (phase 2): threaded through every
     // dispatch in the step loop below so bash_persistent calls share
@@ -4187,7 +4376,7 @@ priv fn agent.run_once_impl(
         // apply_token_budget truncation and continue the turn.
         if step > 0u64 {
             let est_now: u64 = context.estimate_wire_messages(messages.clone())
-            if context.should_compact_now(est_now, context.DEFAULT_COMPACT_THRESHOLD, compacted) {
+            if context.should_compact_now(est_now, compact_threshold, compacted) {
                 compacted = true
                 let summary_text: str = ""
                 let summary_ok: bool = false
@@ -4197,7 +4386,7 @@ priv fn agent.run_once_impl(
                     let summary_msgs: Vec<wire.WireMessage> = Vec.new()
                     summary_msgs.push(wire.WireMessage { role: "user", content: prompt_now.clone() })
                     let sum_cfg: deepseek.RequestConfig = cfg.clone()
-                    sum_cfg.max_tokens = Option.Some { value: context.SUMMARY_MAX_TOKENS }
+                    sum_cfg.max_tokens = Option.Some { value: summary_max_tokens }
                     sum_cfg.thinking = Option.None
                     sum_cfg.effort = Option.None
                     try {
@@ -4424,11 +4613,16 @@ priv fn agent.run_once_impl(
             }
             let cleaned_title: str = session.clean_title(raw_title.clone())
             if cleaned_title.len() > 0u64 {
+                let title_append_note: str = ""
                 try {
                     writer.append("session/title", agent.now_ms(), session.title_event_data(cleaned_title.clone(), first_user_seq, pcfg.name, model)?, false, Vec.new())?
+                    title_append_note = "ok"
                 } catch {
-                    std.sys.IoError { .. } => (),
-                    std.Malformed { .. } => (),
+                    std.sys.IoError { .. } => title_append_note = "io-failed",
+                    std.Malformed { .. } => title_append_note = "malformed-failed",
+                }
+                if title_append_note != "ok" {
+                    std.sys.Stdio.eprintln("warning: could not append session/title event (${title_append_note}); keeping heuristic title")
                 }
             }
         }
@@ -4526,6 +4720,26 @@ pub fn agent.run_once_with_policy_appending_attachments(
     turn_no: u64,
 ) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, attachments, policy, true, turn_no, agent.MAX_TURNS)
+    (r, pol)
+}
+
+/// Fresh-session variant carrying image attachments (CLI `print
+/// --image`): same impl and attachments contract as
+/// `run_once_with_policy_appending_attachments`, but a fresh session
+/// file (`append=false`, turn 1), matching `print` single-shot
+/// semantics. Refs arrive hydrated and validated by the caller.
+pub fn agent.run_once_with_policy_attachments(
+    api_key: str,
+    base_url: str,
+    model: str,
+    cwd: str,
+    session_root: str,
+    session_id: str,
+    user_prompt: str,
+    attachments: Vec<wire.AttachmentRef>,
+    policy: agent.ApprovalPolicy,
+) -> (Result<str, agent.RunError>, agent.ApprovalPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let (r, pol, _turns): (Result<str, agent.RunError>, agent.ApprovalPolicy, u64) = agent.run_once_impl(api_key, base_url, model, cwd, session_root, session_id, user_prompt, attachments, policy, false, 1u64, agent.MAX_TURNS)
     (r, pol)
 }
 
@@ -5167,6 +5381,138 @@ test "consult with permission timeout env 0 keeps the wait-forever compat path" 
     }
 }
 
+test "allow-always cache keys are exact tool plus args hash, deduped and unioned" {
+    // sha256("test") first 16 hex, the telemetry known vector.
+    assert agent.allow_args_hash("test") == "9f86d081884c7d65"
+    assert agent.allow_args_hash("test").len() == 16u64
+    assert agent.allow_args_hash("{\"command\":\"ls\"}") != agent.allow_args_hash("{\"command\":\"ls -la\"}")
+    let entry: agent.AllowEntry = agent.allow_entry("bash", "{\"command\":\"ls\"}")
+    assert entry.name == "bash"
+    assert entry.args_hash == agent.allow_args_hash("{\"command\":\"ls\"}")
+    let empty: Vec<agent.AllowEntry> = Vec.new()
+    assert !agent.allow_cache_has(empty.clone(), "bash", "{\"command\":\"ls\"}")
+    let one: Vec<agent.AllowEntry> = agent.allow_cache_record(empty.clone(), "bash", "{\"command\":\"ls\"}")
+    assert one.len() == 1u64
+    assert agent.allow_cache_has(one.clone(), "bash", "{\"command\":\"ls\"}")
+    // Same tool, different arguments: miss. Same arguments,
+    // different tool: miss. Recording again does not duplicate.
+    assert !agent.allow_cache_has(one.clone(), "bash", "{\"command\":\"ls -la\"}")
+    assert !agent.allow_cache_has(one.clone(), "write", "{\"command\":\"ls\"}")
+    let still_one: Vec<agent.AllowEntry> = agent.allow_cache_record(one.clone(), "bash", "{\"command\":\"ls\"}")
+    assert still_one.len() == 1u64
+    // Union keeps parent entries and adds child entries once.
+    let child: Vec<agent.AllowEntry> = agent.allow_cache_record(one.clone(), "write", "{\"file_path\":\"a.txt\"}")
+    let merged: Vec<agent.AllowEntry> = agent.allow_cache_union(one.clone(), child.clone())
+    assert merged.len() == 2u64
+    assert agent.allow_cache_has(merged.clone(), "bash", "{\"command\":\"ls\"}")
+    assert agent.allow_cache_has(merged.clone(), "write", "{\"file_path\":\"a.txt\"}")
+}
+
+test "allow-always parsing: client selected and gateway optionId map to allowed plus always" {
+    let always_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-always\"}}}"
+    let (m1, a1, al1): (bool, bool, bool) = agent.parse_permission_response3(always_line.clone(), "perm-3")
+    assert m1 && a1 && al1
+    let (mw, aw): (bool, bool) = agent.parse_permission_response(always_line.clone(), "perm-3")
+    assert mw && aw
+    let once_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}"
+    let (m2, a2, al2): (bool, bool, bool) = agent.parse_permission_response3(once_line.clone(), "perm-3")
+    assert m2 && a2 && !al2
+    let reject_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-3\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}}"
+    let (m3, a3, al3): (bool, bool, bool) = agent.parse_permission_response3(reject_line.clone(), "perm-3")
+    assert m3 && !a3 && !al3
+    // Gateway mailbox shapes: optionId allow-always inside a result
+    // value, and the bare string shape. Bare true/allow stay once.
+    let (g1, ga1, gal1): (bool, bool, bool) = agent.parse_gateway_result3("{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-always\"}}".clone())
+    assert g1 && ga1 && gal1
+    let (g2, ga2, gal2): (bool, bool, bool) = agent.parse_gateway_result3("{\"kind\":\"result\",\"value\":\"allow-always\"}".clone())
+    assert g2 && ga2 && gal2
+    let (g3, ga3, gal3): (bool, bool, bool) = agent.parse_gateway_result3("{\"kind\":\"result\",\"value\":{\"optionId\":\"allow-once\"}}".clone())
+    assert g3 && ga3 && !gal3
+    let (g4, ga4, gal4): (bool, bool, bool) = agent.parse_gateway_result3("{\"kind\":\"result\",\"value\":true}".clone())
+    assert g4 && ga4 && !gal4
+    let (g5, ga5, gal5): (bool, bool, bool) = agent.parse_gateway_result3("{\"kind\":\"result\",\"value\":{\"optionId\":\"reject-once\"}}".clone())
+    assert g5 && !ga5 && !gal5
+    // Both permission builders offer the allow-always option.
+    let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"ls\"}" }
+    assert agent.build_permission_request("perm-1", "s-1", call.clone()).contains("\"optionId\":\"allow-always\"")
+    assert agent.build_permission_request("perm-1", "s-1", call.clone()).contains("\"kind\":\"allow_always\"")
+    assert agent.build_gateway_request_file_at("perm-s-1-1-42", "s-1", call.clone(), 42u64).contains("\"optionId\":\"allow-always\"")
+}
+
+test "consult allow-always records, identical call skips prompt, different args still prompt" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // perm-1 answers allow-always; perm-2 (allow-once) must stay
+        // buffered for the different-args call below.
+        let perm2_line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-2\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}}\n"
+        let buffered: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-always\"}}}\n"
+        buffered.push(perm2_line.clone())
+        let pol: agent.ApprovalPolicy = agent.client_policy("s-9")
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str(buffered.clone()))
+        let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo one\",\"description\":\"first\"}" }
+        let (a1, p1): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(pol.clone(), call.clone())
+        assert a1.allowed
+        assert p1.next_request_id == 2u64
+        assert p1.allow_cache.len() == 1u64
+        assert agent.allow_cache_has(p1.allow_cache.clone(), "bash", call.arguments.clone())
+        // Identical call: cache hit. No prompt is emitted and no
+        // buffered line is consumed: the request counter and the
+        // stdin buffer are both untouched.
+        let (a2, p2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(p1.clone(), call.clone())
+        assert a2.allowed
+        assert p2.next_request_id == 2u64
+        assert std.text.from_utf8_lossy(p2.stdin_buf.view_of()) == perm2_line
+        assert p2.allow_cache.len() == 1u64
+        // Different arguments miss the cache and prompt again,
+        // consuming the perm-2 allow-once line (which records
+        // nothing: allow-once never caches).
+        let other: wire.ToolCall = wire.ToolCall { id: "c2", name: "bash", arguments: "{\"command\":\"echo two\",\"description\":\"second\"}" }
+        let (a3, p3): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(p2.clone(), other.clone())
+        assert a3.allowed
+        assert p3.next_request_id == 3u64
+        assert p3.allow_cache.len() == 1u64
+    }
+}
+
+test "consult reject outcome never records an allow-always entry" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let buffered: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}}\n"
+        let pol: agent.ApprovalPolicy = agent.client_policy("s-9")
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str(buffered.clone()))
+        let call: wire.ToolCall = wire.ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo one\",\"description\":\"first\"}" }
+        let (a, p1): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(pol.clone(), call.clone())
+        assert !a.allowed
+        assert p1.allow_cache.len() == 0u64
+        assert !agent.allow_cache_has(p1.allow_cache.clone(), "bash", call.arguments.clone())
+    }
+}
+
+test "dispatch threads allow-always cache: first write prompts, identical write reuses it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-allowalways")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let target: str = std.path.join(root.clone(), "note.txt")
+        let buffered: str = "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-always\"}}}\n"
+        let pol: agent.ApprovalPolicy = agent.client_policy("s-9")
+        pol.stdin_buf = std.bytes.Bytes.from_vec(move std.bytes.of_str(buffered.clone()))
+        let write_call: wire.ToolCall = wire.ToolCall { id: "c-aa-1", name: "write", arguments: "{\"file_path\":\"note.txt\",\"content\":\"hi\"}" }
+        let (o1, p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), write_call.clone(), pol.clone())
+        assert !o1.is_error
+        assert std.sys.Fs.exists(target.clone())?
+        // The entry threads through the dispatch return...
+        assert p1.allow_cache.len() == 1u64
+        assert p1.next_request_id == 2u64
+        // ...so an identical second dispatch never prompts: the
+        // (now empty) stdin buffer cannot answer, yet it succeeds
+        // and spends no new request id.
+        let (o2, p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), write_call.clone(), p1.clone())
+        assert !o2.is_error
+        assert p2.next_request_id == 2u64
+        assert p2.allow_cache.len() == 1u64
+    }
+}
+
 test "poll backoff doubles from the 2ms floor to the 50ms cap and resets on data" {
     assert agent.poll_backoff_next(2i64, false) == 4i64
     assert agent.poll_backoff_next(4i64, false) == 8i64
@@ -5618,11 +5964,23 @@ test "dispatch grep and glob tools through policy" {
 test "compaction decision fires once over threshold and budget fallback truncates" {
     // No mock transport seam exists for run_once_impl (existing agent
     // tests fake nothing at the provider layer; they exercise pure
-    // builders and dispatch), so the loop wiring is pinned at the pure
-    // decision + fallback composition it actually executes.
+    // builders and dispatch; compaction only triggers on the provider
+    // success path, so a dead provider can never reach it), so the
+    // loop wiring is pinned at the pure decision + fallback
+    // composition it actually executes. The loop reads
+    // compact_threshold/summary_max_tokens once at turn start from
+    // the cached settings (see run_once_impl) and passes them here.
     assert context.should_compact_now(150001u64, context.DEFAULT_COMPACT_THRESHOLD, false)
     assert !context.should_compact_now(150001u64, context.DEFAULT_COMPACT_THRESHOLD, true)
     assert !context.should_compact_now(150000u64, context.DEFAULT_COMPACT_THRESHOLD, false)
+    // Injected settings knobs drive the same decision: threshold=1
+    // compacts on any estimate above 1 token.
+    let knob_s: settings.Settings = settings.apply_layer(settings.default(), settings.parse_layer("{\"compact_threshold\":1,\"summary_max_tokens\":99}", "f.json")?, "project")
+    assert knob_s.compact_threshold == 1u64
+    assert knob_s.summary_max_tokens == 99u64
+    assert context.should_compact_now(2u64, knob_s.compact_threshold, false)
+    assert !context.should_compact_now(1u64, knob_s.compact_threshold, false)
+    assert !context.should_compact_now(2u64, knob_s.compact_threshold, true)
     // Fallback path (summary call failed): same truncation the loop
     // applies, system head intact, estimate back under budget.
     let long_tool: str = ""
@@ -6223,8 +6581,8 @@ test "task spec is appended after bash_persistent and named in the system prompt
         names.push(spec.name.clone())
         names.push(",")
     }
-    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,goal_pause,goal_resume,goal_clear,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,session_search,session_export,terminal_resize,")
-    assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, goal_pause, goal_resume, goal_clear, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent, session_search, session_export, terminal_resize.")
+    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,goal_pause,goal_resume,goal_clear,schedule_add,schedule_list,schedule_remove,workflow,ralph,pwsh,pwsh_persistent,session_search,session_export,terminal_resize,lsp_references,")
+    assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, lsp_references, goal_start, goal_complete, goal_block, goal_pause, goal_resume, goal_clear, schedule_add, schedule_list, schedule_remove, workflow, ralph, pwsh, pwsh_persistent, session_search, session_export, terminal_resize.")
     assert SYSTEM_PROMPT.contains("agent_type \"acp\"")
 }
 
@@ -6777,6 +7135,16 @@ test "dispatch lsp diagnostics without a server binary is a named error not a cr
             let (o3, _p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), nopath.clone(), policy.clone())
             assert o3.is_error
             assert o3.text.contains("path")
+            // References: missing path names the field, and a
+            // non-boolean include_declaration is a validate error.
+            let ref_nopath: wire.ToolCall = wire.ToolCall { id: "l5", name: "lsp_references", arguments: "{\"line\":1,\"character\":0}" }
+            let (o5, _p5): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), ref_nopath.clone(), policy.clone())
+            assert o5.is_error
+            assert o5.text.contains("path")
+            let ref_bad_decl: wire.ToolCall = wire.ToolCall { id: "l6", name: "lsp_references", arguments: "{\"path\":\"a.py\",\"line\":1,\"character\":0,\"include_declaration\":\"yes\"}" }
+            let (o6, _p6): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), ref_bad_decl.clone(), policy.clone())
+            assert o6.is_error
+            assert o6.text.contains("include_declaration")
         }
         // Plan mode allows the read-only lsp tools (plan.allows): the
         // call passes the plan gate and fails only at server

@@ -20,6 +20,11 @@
 /// The loop tracks this turn's surface seqs and emits exactly that.
 namespace context
 
+/// Fallback defaults mirroring settings.DEFAULT_COMPACT_THRESHOLD /
+/// settings.DEFAULT_SUMMARY_MAX_TOKENS. The agent loop resolves the
+/// settings knobs (`compact_threshold` / `summary_max_tokens`, quick
+/// win 1) once per turn and passes them in; these consts are only
+/// the failed-load fallback and the values tests pin against.
 pub const context.DEFAULT_COMPACT_THRESHOLD: u64 = 150000u64;
 pub const context.COMPACT_PROMPT_MAX: u64 = 24576u64;
 pub const context.COMPACT_ITEM_MAX: u64 = 2000u64;
@@ -245,11 +250,15 @@ pub fn context.summary_data(
 
 test "should_compact threshold edges and once-per-turn decision" {
     assert context.DEFAULT_COMPACT_THRESHOLD == 150000u64
+    assert context.SUMMARY_MAX_TOKENS == 2048u64
     assert !context.should_compact(0u64, 150000u64)
     assert !context.should_compact(150000u64, 150000u64)
     assert context.should_compact(150001u64, 150000u64)
     assert !context.should_compact(150001u64, 200000u64)
     assert context.should_compact(200001u64, 200000u64)
+    // Injected threshold (settings knob path): 1 compacts on >1.
+    assert context.should_compact(2u64, 1u64)
+    assert !context.should_compact(1u64, 1u64)
     assert context.should_compact_now(999999u64, 150000u64, false)
     assert !context.should_compact_now(999999u64, 150000u64, true)
     assert !context.should_compact_now(10u64, 150000u64, false)
