@@ -77,3 +77,25 @@ official PSS ~137.5 MB vs Blood ~0.32 MB. The demo video's 5,392 MB
 figure was a projection from the single-server web idle constant
 (269.6 MB, GUI-loaded server); the measured idle web server here
 is ~194 MB VmRSS — use this table, not the projection, for claims.
+
+## Update: motor-only density measured (ACP profile, no GUI)
+
+The web-server numbers above bundle the GUI gateway with the motor.
+For an apples-to-apples motor comparison, `benchmarks/measure_official_acp_density.py`
+spawns isolated official processes under the `acp` profile (the
+subprocess-agent server: full plugin graph, no web serving),
+sends initialize, settles, and sums VmRSS/PSS over each tree:
+
+| N | Official ACP VmRSS sum | Official ACP PSS sum |
+|---:|---:|---:|
+| 1 | 221.5 MB | 174.1 MB |
+| 5 | 1,081.9 MB | 806.3 MB |
+| 10 | 2,098.9 MB | 1,516.5 MB |
+
+Per process: ~213-221 MB VmRSS, ~155-174 MB PSS. Blood ACP mode
+measured: 3.67 MB VmRSS / ~0.32 MB PSS per process (20 procs:
+73.3 MB / 6.46 MB). Motor-only ratios at matched N: ~57x VmRSS,
+~485x PSS per process. The motor-only official process costs as
+much as the web server because both boot the same Cordis plugin
+graph in one Node process; the GUI bundle adds comparatively
+little — Node + plugins + V8 heap dominate.
