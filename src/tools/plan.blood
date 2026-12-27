@@ -200,9 +200,12 @@ pub fn plan.derive_from_results(results: Vec<str>) -> plan.PlanState {
 
 /// Read-only policy gate for dispatch. Build mode allows every tool. Plan
 /// mode is an allowlist: read/grep/glob, the todo tool, the plan tools
-/// themselves, and the phase-2 read-only tools web_fetch/web_search/
-/// skill; mutating tools (write/edit/bash/bash_persistent) and unknown
-/// names are denied. Any non-build mode is treated restrictively.
+/// themselves, the phase-2 read-only tools web_fetch/web_search/
+/// skill, and the phase-4 read-only lsp_diagnostics/lsp_hover/
+/// lsp_definition tools; mutating tools (write/edit/bash/
+/// bash_persistent), goal_* and schedule_* state tools, and unknown
+/// names are denied by default. Any non-build mode is treated
+/// restrictively.
 pub fn plan.allows(tool_name: str, state: plan.PlanState) -> bool {
     if state.mode == plan.MODE_BUILD {
         return true
@@ -217,6 +220,9 @@ pub fn plan.allows(tool_name: str, state: plan.PlanState) -> bool {
         || tool_name == "web_fetch"
         || tool_name == "web_search"
         || tool_name == "skill"
+        || tool_name == "lsp_diagnostics"
+        || tool_name == "lsp_hover"
+        || tool_name == "lsp_definition"
 }
 
 /// Tool wrapper for `enter_plan`: (Outcome, next state). On a rejected
@@ -418,11 +424,22 @@ test "plan allows matrix differs between plan and build mode" {
     assert plan.allows("web_fetch", planning.clone())
     assert plan.allows("web_search", planning.clone())
     assert plan.allows("skill", planning.clone())
+    // Phase 4 read-only LSP tools are allowed in plan mode...
+    assert plan.allows("lsp_diagnostics", planning.clone())
+    assert plan.allows("lsp_hover", planning.clone())
+    assert plan.allows("lsp_definition", planning.clone())
     assert !plan.allows("write", planning.clone())
     assert !plan.allows("edit", planning.clone())
     assert !plan.allows("bash", planning.clone())
     // ...but the persistent (mutating) shell session stays denied.
     assert !plan.allows("bash_persistent", planning.clone())
+    // goal_* and schedule_* mutate logged/caller state: default-deny.
+    assert !plan.allows("goal_start", planning.clone())
+    assert !plan.allows("goal_complete", planning.clone())
+    assert !plan.allows("goal_block", planning.clone())
+    assert !plan.allows("schedule_add", planning.clone())
+    assert !plan.allows("schedule_list", planning.clone())
+    assert !plan.allows("schedule_remove", planning.clone())
     assert !plan.allows("anything_else", planning.clone())
 }
 

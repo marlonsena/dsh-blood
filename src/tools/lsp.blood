@@ -1,0 +1,1778 @@
+/// `lsp_diagnostics` / `lsp_hover` / `lsp_definition` tools (Phase 4,
+/// module only, GAP-MOTOR 2.6; dispatch wiring in agent.blood and spec
+/// registration in tools.specs() are the CTO's step).
+///
+/// Design v1, stateless per call: every tool call spawns a fresh
+/// language server process, runs the `initialize` handshake, opens the
+/// one file with `textDocument/didOpen`, issues the single request the
+/// tool needs (diagnostics are the exception: they are a server
+/// notification, collected by a read loop), then shuts the server down
+/// and kills the process group. No server is ever kept across calls, so
+/// there is no cross-call state to thread, expire, or leak.
+///
+/// Server resolution:
+/// - `DSH_BLOOD_LSP_ARGV_JSON` (a JSON array of strings) is the generic
+///   per-deployment override and always wins when set.
+/// - Otherwise a per-language default argv, used only when its binary
+///   is found on PATH (`std.sys.which`): typescript ->
+///   `typescript-language-server --stdio`, python ->
+///   `pyright-langserver --stdio`, rust -> `rust-analyzer`, go ->
+///   `gopls`. A missing binary is a named error carrying the resolved
+///   argv, never a bare spawn failure.
+/// Language and `languageId` come from the file extension:
+/// .ts/.tsx/.js/.jsx -> typescript (javascript for .js/.jsx), .py ->
+/// python, .rs -> rust, .go -> go. Any other extension is a named
+/// error listing the supported set, checked before any spawn.
+///
+/// Protocol: Content-Length framed JSON-RPC over `std.sys.spawn_io`
+/// pipes (the bash_persistent/subprocess idiom: own process group,
+/// scrubbed child env via `subprocess.scrubbed_child_env`, cwd pinned
+/// to the workspace root). Diagnostics collection waits for the
+/// `textDocument/publishDiagnostics` notification for the opened uri
+/// (10s budget); after the first one lands a 500ms grace window catches
+/// a follow-up publish, then the last received set wins. Hover and
+/// definition are plain requests with a 10s budget; server-to-client
+/// requests seen along the way are answered -32601 so a server waiting
+/// on a configuration reply is never stuck on us.
+///
+/// Lifecycle safety: the child handle is linear and every path out of
+/// `run_core` after a successful spawn funnels through
+/// `shutdown_kill`, which sends `shutdown` + `exit`, closes stdin,
+/// waits a bounded grace for cooperative exit, and always ends in
+/// `IoChild.abort()` (process-group kill) or `IoChild.close()` on the
+/// reaped child. There is no path that drops a live handle.
+///
+/// Limitations, plainly: URIs are `file://` + the canonical path with
+/// no percent-encoding (a path containing spaces or non-ASCII bytes
+/// may not round-trip through every server); stdout chunks are decoded
+/// with the lossy UTF-8 conversion, so a multibyte character split
+/// across two pipe reads can corrupt that frame; the file sent via
+/// didOpen is capped at 1MiB; servers that publish diagnostics only
+/// after workspace-wide indexing may exceed the 10s budget on a cold
+/// start and surface as a named timeout error.
+namespace lsp
+
+pub const lsp.ENV_VAR: str = "DSH_BLOOD_LSP_ARGV_JSON";
+pub const lsp.MAX_FILE_BYTES: u64 = 1048576u64;
+pub const lsp.INIT_TIMEOUT_MS: u64 = 10000u64;
+pub const lsp.REQUEST_TIMEOUT_MS: u64 = 10000u64;
+pub const lsp.DIAGNOSTICS_TIMEOUT_MS: u64 = 10000u64;
+pub const lsp.DIAGNOSTICS_GRACE_MS: u64 = 500u64;
+pub const lsp.SHUTDOWN_GRACE_MS: u64 = 2000u64;
+pub const lsp.SUPPORTED_EXTS: str = ".ts, .tsx, .js, .jsx, .py, .rs, .go";
+
+/// Header parse outcome: `ready` when a complete header block was
+/// found, `error` when the completed headers carry a missing or
+/// malformed Content-Length, `header_len` the byte offset just past
+/// the blank line that ends the headers.
+pub struct lsp.Parsed {
+    pub content_length: u64 = 0u64,
+    pub header_len: u64 = 0u64,
+    pub ready: bool = false,
+    pub error: bool = false,
+}
+
+/// One decoded JSON-RPC message. `kind` is "response", "rpc_error",
+/// "notification", "request", or "malformed". `id_token` is the raw
+/// JSON token of the id, kept verbatim for matching and echoing.
+pub struct lsp.Msg {
+    pub kind: str = "",
+    pub id_token: str = "",
+    pub method: str = "",
+    pub error_message: str = "",
+    pub body: str = "",
+}
+
+/// Parsed tool arguments for lsp_diagnostics.
+pub struct lsp.DiagnosticsArgs {
+    pub path: str = "",
+}
+
+/// Parsed tool arguments for lsp_hover / lsp_definition. line is
+/// 1-based (the wire position is line-1), character is 0-based.
+pub struct lsp.PositionArgs {
+    pub path: str = "",
+    pub line: u64 = 1u64,
+    pub character: u64 = 0u64,
+}
+
+/// Live language-server child. Linear: `child` must be consumed
+/// exactly once, by `shutdown_kill`. `buf` holds stdout text not yet
+/// split into a complete frame.
+pub struct lsp.Session {
+    pub child: Option<std.sys.IoChild> = Option.None,
+    pub buf: str = "",
+    pub next_id: u64 = 1u64,
+    pub dead: bool = true,
+}
+
+priv fn lsp.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn lsp.js(s: str) -> str {
+    match try wire.json_string(s) {
+        .Ok(v) => v,
+        .Err(_) => "\"\"",
+    }
+}
+
+priv fn lsp.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn lsp.jstr(v: std.json.Value, key: str) -> str {
+    match lsp.jget(v, key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn lsp.jnum(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match lsp.jget(v, key) {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => fallback,
+            std.Overflow { .. } => fallback,
+        },
+        _ => fallback,
+    }
+}
+
+priv fn lsp.ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn lsp.id_raw(v: std.json.Value) -> str {
+    match lsp.jget(v, "id") {
+        .Some(.Str { value }) => lsp.js(value),
+        .Some(.Number { value }) => value.text.clone(),
+        .Some(.Bool { value }) => if value { "true".clone() } else { "false".clone() },
+        .Some(_) => "null".clone(),
+        .None => "".clone(),
+    }
+}
+
+/// Raw JSON token for a request id we allocate (decimal rendering).
+pub fn lsp.id_token(id: u64) -> str {
+    let out: str = ""
+    out.push_u64(id)
+    out
+}
+
+// --- framing (pure) ---------------------------------------------------
+
+/// Parses the header block at the front of `buf`: finds the blank-line
+/// terminator (`\r\n\r\n`), then reads the Content-Length header
+/// (name matched case-insensitively, other headers ignored). No
+/// terminator yet means incremental (ready=false, error=false): the
+/// caller reads more bytes and retries. A completed header block with
+/// no usable Content-Length is error=true.
+pub fn lsp.parse_headers(buf: str) -> lsp.Parsed {
+    let p: lsp.Parsed = lsp.Parsed {}
+    match try buf.find("\r\n\r\n".clone()) {
+        .Err(_) => (),
+        .Ok(idx) => {
+            p.header_len = idx + 4u64
+            let header: str = buf[0u64..idx].clone()
+            let lines: Vec<str> = header.split("\r\n".clone())
+            let found: bool = false
+            for line in lines.clone() {
+                let lower: str = lsp.ascii_lower(line.clone())
+                if lower.starts_with("content-length:") {
+                    let raw: str = line[15u64..line.len()].clone()
+                    let digits: str = raw.trim().clone()
+                    if digits.len() == 0u64 {
+                        p.error = true
+                    } else {
+                        let bad: bool = false
+                        for i in 0u64..digits.len() {
+                            let b: u8 = digits.byte(i)
+                            if b < 48u8 || b > 57u8 {
+                                bad = true
+                            }
+                        }
+                        if bad {
+                            p.error = true
+                        } else {
+                            p.content_length = try {
+                                std.num.parse_u64(digits.clone())?
+                            } catch {
+                                std.Malformed { .. } => 0u64,
+                                std.Overflow { .. } => 18446744073709551615u64,
+                            }
+                            found = true
+                        }
+                    }
+                }
+            }
+            if !found && !p.error {
+                p.error = true
+            }
+            if !p.error {
+                p.ready = true
+            }
+        },
+    }
+    p
+}
+
+/// Incremental frame take over a text buffer: returns (body, rest)
+/// when one complete frame is buffered, else (None, buf unchanged).
+/// Split feeds are the caller's loop: append bytes, retry.
+pub fn lsp.try_take_frame(buf: str) -> (Option<str>, str) {
+    let p: lsp.Parsed = lsp.parse_headers(buf.clone())
+    if !p.ready {
+        return (Option.None, buf.clone())
+    }
+    let total: u64 = p.header_len + p.content_length
+    if buf.len() < total {
+        return (Option.None, buf.clone())
+    }
+    (Option.Some { value: buf[p.header_len..total].clone() }, buf[total..buf.len()].clone())
+}
+
+/// Frames one JSON-RPC body for the wire.
+pub fn lsp.encode_frame(body: str) -> str {
+    let n: u64 = std.bytes.of_str(body.clone()).len()
+    let out: str = "Content-Length: "
+    out.push_u64(n)
+    out.push("\r\n\r\n")
+    out.push(body.clone())
+    out
+}
+
+/// JSON-RPC request body (no framing; `send_body` frames it).
+pub fn lsp.encode_request(id: u64, method: str, params_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push_u64(id)
+    out.push(",\"method\":")
+    out.push(lsp.js(method.clone()))
+    out.push(",\"params\":")
+    out.push(params_json.clone())
+    out.push("}")
+    out
+}
+
+/// JSON-RPC notification body (no framing).
+pub fn lsp.encode_notification(method: str, params_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"method\":"
+    out.push(lsp.js(method.clone()))
+    out.push(",\"params\":")
+    out.push(params_json.clone())
+    out.push("}")
+    out
+}
+
+/// Classifies one frame body. Pure.
+pub fn lsp.parse_message(body: str) -> lsp.Msg {
+    let m: lsp.Msg = lsp.Msg { body: body.clone() }
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(body.clone())?
+    } catch {
+        std.json.Bad { .. } => {
+            m.kind = "malformed".clone()
+            return m
+        },
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => {
+            m.kind = "malformed".clone()
+            return m
+        },
+    }
+    m.method = lsp.jstr(root.clone(), "method")
+    m.id_token = lsp.id_raw(root.clone())
+    let has_error: bool = match lsp.jget(root.clone(), "error") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_result: bool = match lsp.jget(root.clone(), "result") {
+        .Some(_) => true,
+        .None => false,
+    }
+    if m.method.len() > 0u64 && m.id_token.len() > 0u64 {
+        m.kind = "request".clone()
+    } else if m.method.len() > 0u64 {
+        m.kind = "notification".clone()
+    } else if has_error {
+        m.kind = "rpc_error".clone()
+        match lsp.jget(root.clone(), "error") {
+            .Some(ev) => m.error_message = lsp.jstr(ev.clone(), "message"),
+            .None => (),
+        }
+    } else if has_result {
+        m.kind = "response".clone()
+    } else {
+        m.kind = "malformed".clone()
+    }
+    m
+}
+
+// --- language / server resolution -------------------------------------
+
+/// (language key, languageId) for a path, from its extension. Unknown
+/// extensions name the supported set.
+pub fn lsp.language_for_path(path: str) -> Result<(str, str), str> {
+    let slash: i64 = -1i64
+    for i in 0u64..path.len() {
+        if path.byte(i) == 47u8 {
+            slash = i.to_i64()
+        }
+    }
+    let name: str = if slash < 0i64 { path.clone() } else { path[(slash.to_u64() + 1u64)..path.len()].clone() }
+    let dot: i64 = -1i64
+    for i in 0u64..name.len() {
+        if name.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+    }
+    let ext: str = if dot < 0i64 { "".clone() } else { lsp.ascii_lower(name[dot.to_u64()..name.len()].clone()) }
+    if ext == ".ts" || ext == ".tsx" {
+        Result.Ok(("typescript".clone(), "typescript".clone()))
+    } else if ext == ".js" || ext == ".jsx" {
+        Result.Ok(("typescript".clone(), "javascript".clone()))
+    } else if ext == ".py" {
+        Result.Ok(("python".clone(), "python".clone()))
+    } else if ext == ".rs" {
+        Result.Ok(("rust".clone(), "rust".clone()))
+    } else if ext == ".go" {
+        Result.Ok(("go".clone(), "go".clone()))
+    } else {
+        let shown: str = if ext.len() > 0u64 { ext.clone() } else { "(no extension)".clone() }
+        Result.Err("Error: lsp: unsupported file extension ${shown} for ${path}; supported extensions: ${lsp.SUPPORTED_EXTS}")
+    }
+}
+
+/// Default server argv per language key (before PATH resolution).
+pub fn lsp.default_argv(lang: str) -> Vec<str> {
+    let argv: Vec<str> = Vec.new()
+    if lang == "typescript" {
+        argv.push("typescript-language-server".clone())
+        argv.push("--stdio".clone())
+    } else if lang == "python" {
+        argv.push("pyright-langserver".clone())
+        argv.push("--stdio".clone())
+    } else if lang == "rust" {
+        argv.push("rust-analyzer".clone())
+    } else if lang == "go" {
+        argv.push("gopls".clone())
+    }
+    argv
+}
+
+priv fn lsp.render_argv(argv: Vec<str>) -> str {
+    std.text.join(argv.clone(), " ".clone())
+}
+
+/// Parses `DSH_BLOOD_LSP_ARGV_JSON`: a JSON array of non-empty strings.
+/// Pure. Every failure names the env var.
+pub fn lsp.parse_argv_json(raw: str) -> Result<Vec<str>, str> {
+    if raw.trim().len() == 0u64 {
+        return Result.Err("Error: env var ${lsp.ENV_VAR} is empty; set it to a JSON array of strings or unset it to use the per-language default server")
+    }
+    let decoded: std.json.Value = try {
+        std.json.decode<std.json.Value>(raw.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: env var ${lsp.ENV_VAR} must be a JSON array of strings (invalid JSON)"),
+    }
+    match decoded {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return Result.Err("Error: env var ${lsp.ENV_VAR} must be a non-empty JSON array of strings")
+            }
+            let list_val: std.json.Value = .List { items: items.clone() }
+            let argv: Vec<str> = Vec.new()
+            for i in 0u64..items.len() {
+                let item: std.json.Value = match try list_val.at(i) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                match item {
+                    .Str { value } => {
+                        if value.trim().len() == 0u64 {
+                            return Result.Err("Error: env var ${lsp.ENV_VAR} must be a JSON array of non-empty strings")
+                        }
+                        argv.push(value.clone())
+                    },
+                    _ => return Result.Err("Error: env var ${lsp.ENV_VAR} must be a JSON array of strings (element ${i} is not a string)"),
+                }
+            }
+            Result.Ok(argv.clone())
+        },
+        _ => Result.Err("Error: env var ${lsp.ENV_VAR} must be a JSON array of strings"),
+    }
+}
+
+/// Resolves the server argv for `lang`: the env override when set,
+/// else the per-language default with argv[0] replaced by its PATH
+/// resolution; a missing binary is a named error with the argv.
+priv fn lsp.resolve_server_argv(lang: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var(lsp.ENV_VAR) {
+        .Some(raw) => lsp.parse_argv_json(raw.clone()),
+        .None => {
+            let argv: Vec<str> = lsp.default_argv(lang.clone())
+            if argv.len() == 0u64 {
+                return Result.Err("Error: lsp: no default language server for language ${lang}")
+            }
+            let prog: str = argv.get_cloned(0u64) ?? ""
+            match std.sys.which(prog.clone(), std.sys.WhichMode.AllowScripts) {
+                .Some(found) => {
+                    let out: Vec<str> = Vec.new()
+                    out.push(found.clone())
+                    for i in 1u64..argv.len() {
+                        out.push(argv.get_cloned(i) ?? "")
+                    }
+                    Result.Ok(out.clone())
+                },
+                .None => Result.Err("Error: lsp: language server binary '${prog}' not found on PATH (resolved argv: ${lsp.render_argv(argv.clone())}); install it or set ${lsp.ENV_VAR}"),
+            }
+        },
+    }
+}
+
+priv fn lsp.resolve_with_override(override_argv: Option<Vec<str>>, lang: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    match override_argv {
+        .Some(argv) => {
+            if argv.len() == 0u64 {
+                return Result.Err("Error: lsp: server argv override is empty")
+            }
+            for item in argv.clone() {
+                if item.trim().len() == 0u64 {
+                    return Result.Err("Error: lsp: server argv override must not contain empty strings")
+                }
+            }
+            Result.Ok(argv.clone())
+        },
+        .None => lsp.resolve_server_argv(lang.clone()),
+    }
+}
+
+// --- confined file read -----------------------------------------------
+
+/// Resolves `requested` inside `root` (tools.resolve_rooted) and reads
+/// it under the 1MiB cap. Returns (canonical path, text).
+priv fn lsp.read_confined(root: str, requested: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if root.trim().len() == 0u64 {
+        return Result.Err("Error: workspace root is required")
+    }
+    let canon: str = match tools.resolve_rooted(root.clone(), requested.clone()) {
+        .Err(message) => return Result.Err(message),
+        .Ok(p) => p,
+    }
+    let st: std.sys.Stat = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(canon.clone())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err("Error: lsp: cannot read ${requested}"),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return Result.Err("Error: lsp: cannot read ${requested}: not a regular file")
+    }
+    if st.len > lsp.MAX_FILE_BYTES {
+        return Result.Err("Error: lsp: file ${requested} is ${st.len} bytes, over the ${lsp.MAX_FILE_BYTES} byte LSP limit")
+    }
+    let bytes: std.bytes.Bytes = match try std.sys.Fs.read_regular_bounded(canon.clone(), lsp.MAX_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return Result.Err("Error: lsp: cannot read ${requested}"),
+    }
+    let text: Option<str> = try {
+        Option.Some { value: std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes))? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match text {
+        .Some(t) => Result.Ok((canon.clone(), t.clone())),
+        .None => Result.Err("Error: lsp: cannot read ${requested} as UTF-8 text"),
+    }
+}
+
+priv fn lsp.file_uri(path: str) -> str {
+    let out: str = "file://"
+    out.push(path.clone())
+    out
+}
+
+priv fn lsp.uri_to_path(uri: str) -> str {
+    if uri.starts_with("file://") {
+        uri[7u64..uri.len()].clone()
+    } else {
+        uri.clone()
+    }
+}
+
+// --- session plumbing ---------------------------------------------------
+
+priv fn lsp.rebuild(move child: Option<std.sys.IoChild>, move buf: str, next_id: u64, dead: bool) -> lsp.Session {
+    lsp.Session { child, buf, next_id, dead }
+}
+
+priv fn lsp.spawn_session(argv: Vec<str>, root_canon: str) -> Result<lsp.Session, str> needs { std.sys.Env, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(argv.get_cloned(0u64) ?? "")
+    for i in 1u64..argv.len() {
+        std.sys.arg(mut cmd, argv.get_cloned(i) ?? "")
+    }
+    cmd.env = Option.Some { value: subprocess.scrubbed_child_env(std.sys.Env.vars()) }
+    std.sys.in_dir(mut cmd, root_canon.clone())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(ch) => Result.Ok(lsp.Session {
+            child: Option.Some { value: ch },
+            buf: "".clone(),
+            next_id: 1u64,
+            dead: false,
+        }),
+        .Err(_) => Result.Err("Error: lsp: cannot spawn language server (argv: ${lsp.render_argv(argv.clone())})"),
+    }
+}
+
+/// Frames and writes one body. A failed write marks the session dead
+/// but keeps the handle for `shutdown_kill`.
+priv fn lsp.send_body(move s: lsp.Session, body: str) -> (bool, lsp.Session) needs { std.sys.Process } {
+    let lsp.Session { child, buf, next_id, dead: _dead } = move s
+    match move child {
+        .None => (false, lsp.rebuild(Option.None, buf.clone(), next_id, true)),
+        .Some(ch) => {
+            let payload: str = lsp.encode_frame(body.clone())
+            let ok: bool = try {
+                ch.write_all(payload.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            (ok, lsp.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, !ok))
+        },
+    }
+}
+
+priv fn lsp.send_request(move s: lsp.Session, method: str, params_json: str) -> (u64, bool, lsp.Session) needs { std.sys.Process } {
+    let id: u64 = s.next_id
+    s.next_id = id + 1u64
+    let body: str = lsp.encode_request(id, method.clone(), params_json.clone())
+    let (ok, s2): (bool, lsp.Session) = lsp.send_body(move s, body.clone())
+    (id, ok, s2)
+}
+
+priv fn lsp.send_notification(move s: lsp.Session, method: str, params_json: str) -> (bool, lsp.Session) needs { std.sys.Process } {
+    let body: str = lsp.encode_notification(method.clone(), params_json.clone())
+    lsp.send_body(move s, body.clone())
+}
+
+/// Reads the next complete frame within `timeout_ms` (50ms stdout
+/// slices, stderr drained so its pipe never fills). Status is "ok",
+/// "timeout", "eof" (child exited with no complete frame buffered),
+/// or "infra" (pipe/protocol failure; the session is marked dead).
+priv fn lsp.next_message(move s: lsp.Session, timeout_ms: u64) -> (Option<lsp.Msg>, lsp.Session, str) needs { std.sys.Process, std.sys.Clock } {
+    let lsp.Session { child, buf, next_id, dead } = move s
+    match move child {
+        .None => (Option.None, lsp.rebuild(Option.None, buf.clone(), next_id, true), "infra".clone()),
+        .Some(ch) => {
+            let (first, rest0): (Option<str>, str) = lsp.try_take_frame(buf.clone())
+            match first {
+                .Some(body) => {
+                    let msg: lsp.Msg = lsp.parse_message(body.clone())
+                    return (Option.Some { value: msg }, lsp.rebuild(Option.Some { value: move ch }, rest0.clone(), next_id, dead), "ok".clone())
+                },
+                .None => (),
+            }
+            if lsp.parse_headers(buf.clone()).error {
+                return (Option.None, lsp.rebuild(Option.Some { value: move ch }, buf.clone(), next_id, true), "infra".clone())
+            }
+            let cur_buf: str = buf.clone()
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            let err_scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            let started: u64 = std.sys.Clock.now()
+            let status: str = ""
+            while status.len() == 0u64 {
+                let now_ns: u64 = std.sys.Clock.now()
+                let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+                if elapsed_ms > timeout_ms {
+                    status = "timeout".clone()
+                    break
+                }
+                let n: u64 = match try ch.read_stdout_within(mut scratch, 50_000_000u64) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        match e.kind {
+                            std.sys.IoKind.TimedOut => 0u64,
+                            _ => {
+                                status = "infra".clone()
+                                0u64
+                            },
+                        }
+                    },
+                }
+                if status.len() > 0u64 {
+                    break
+                }
+                if n > 0u64 {
+                    cur_buf.push(std.text.from_utf8_lossy(scratch.view_of()))
+                    scratch.clear()
+                    let (got, rest): (Option<str>, str) = lsp.try_take_frame(cur_buf.clone())
+                    match got {
+                        .Some(body) => {
+                            let msg: lsp.Msg = lsp.parse_message(body.clone())
+                            return (Option.Some { value: msg }, lsp.rebuild(Option.Some { value: move ch }, rest.clone(), next_id, dead), "ok".clone())
+                        },
+                        .None => (),
+                    }
+                    if lsp.parse_headers(cur_buf.clone()).error {
+                        status = "infra".clone()
+                        break
+                    }
+                }
+                let ne: u64 = match try ch.read_stderr_within(mut err_scratch, 1_000_000u64) {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64,
+                }
+                if ne > 0u64 {
+                    err_scratch.clear()
+                }
+                match try ch.try_wait() {
+                    .Ok(.Some(_exit)) => {
+                        // Drain whatever is still buffered before EOF.
+                        let rounds: u64 = 0u64
+                        while rounds < 200u64 {
+                            let a: u64 = match try ch.read_stdout_some(mut scratch) {
+                                .Ok(v) => v,
+                                .Err(_) => 0u64,
+                            }
+                            if a > 0u64 {
+                                cur_buf.push(std.text.from_utf8_lossy(scratch.view_of()))
+                                scratch.clear()
+                            }
+                            let (got2, rest2): (Option<str>, str) = lsp.try_take_frame(cur_buf.clone())
+                            match got2 {
+                                .Some(body2) => {
+                                    let msg2: lsp.Msg = lsp.parse_message(body2.clone())
+                                    return (Option.Some { value: msg2 }, lsp.rebuild(Option.Some { value: move ch }, rest2.clone(), next_id, true), "ok".clone())
+                                },
+                                .None => (),
+                            }
+                            if a == 0u64 {
+                                break
+                            }
+                            rounds = rounds + 1u64
+                        }
+                        status = "eof".clone()
+                    },
+                    .Ok(.None) => (),
+                    .Err(_) => {
+                        status = "infra".clone()
+                    },
+                }
+            }
+            let st: str = if status.len() == 0u64 { "timeout".clone() } else { status.clone() }
+            (Option.None, lsp.rebuild(Option.Some { value: move ch }, cur_buf.clone(), next_id, true), st)
+        },
+    }
+}
+
+/// Error-response body for a server-to-client request we do not serve.
+priv fn lsp.unsupported_response(id_token: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_token.clone())
+    out.push(",\"error\":{\"code\":-32601,\"message\":\"unsupported server-to-client request\"}}")
+    out
+}
+
+/// Waits for the response (or rpc_error) answering request `want`
+/// within `timeout_ms` overall: notifications are skipped,
+/// server-to-client requests are answered -32601. Returns (message,
+/// session, "") on arrival, (None, session, reason) otherwise.
+priv fn lsp.await_response(move s: lsp.Session, want: u64, timeout_ms: u64) -> (Option<lsp.Msg>, lsp.Session, str) needs { std.sys.Process, std.sys.Clock } {
+    let started: u64 = std.sys.Clock.now()
+    let now0: u64 = std.sys.Clock.now()
+    let _unused: u64 = if now0 < started { 0u64 } else { (now0 - started) / 1000000u64 }
+    let want_token: str = lsp.id_token(want)
+    let (first, s1, st1): (Option<lsp.Msg>, lsp.Session, str) = lsp.next_message(move s, timeout_ms)
+    let msg_opt: Option<lsp.Msg> = first.clone()
+    let cur: lsp.Session = move s1
+    let reason: str = st1.clone()
+    let found: Option<lsp.Msg> = Option.None
+    let done: bool = false
+    while !done {
+        match msg_opt.clone() {
+            .None => {
+                done = true
+            },
+            .Some(m) => {
+                if m.kind == "request" {
+                    let (_ok, s2): (bool, lsp.Session) = lsp.send_body(move cur, lsp.unsupported_response(m.id_token.clone()))
+                    cur = s2
+                    let now_ns: u64 = std.sys.Clock.now()
+                    let elapsed: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+                    if elapsed >= timeout_ms {
+                        reason = "timeout".clone()
+                        done = true
+                    } else {
+                        let (m2, s3, st2): (Option<lsp.Msg>, lsp.Session, str) = lsp.next_message(move cur, timeout_ms - elapsed)
+                        msg_opt = m2.clone()
+                        // msg_opt already moved into the clone below; reassign through clone
+                        cur = move s3
+                        reason = st2.clone()
+                        match m2.clone() {
+                            .None => (),
+                            .Some(_) => {
+                                msg_opt = m2.clone()
+                            },
+                        }
+                    }
+                } else if (m.kind == "response" || m.kind == "rpc_error") && m.id_token == want_token {
+                    found = Option.Some { value: m.clone() }
+                    done = true
+                } else {
+                    let now_ns: u64 = std.sys.Clock.now()
+                    let elapsed: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+                    if elapsed >= timeout_ms {
+                        reason = "timeout".clone()
+                        done = true
+                    } else {
+                        let (m2, s3, st2): (Option<lsp.Msg>, lsp.Session, str) = lsp.next_message(move cur, timeout_ms - elapsed)
+                        msg_opt = m2.clone()
+                        cur = move s3
+                        reason = st2.clone()
+                    }
+                }
+            },
+        }
+    }
+    match found.clone() {
+        .Some(f) => (Option.Some { value: f.clone() }, cur, "".clone()),
+        .None => (Option.None, cur, reason.clone()),
+    }
+}
+
+/// Consumes the session and tears the child down, exactly once:
+/// best-effort `shutdown` request + `exit` notification, stdin EOF,
+/// up to the shutdown grace for a cooperative exit (reaped via
+/// `IoChild.close`), then `IoChild.abort()` on the process group.
+/// Safe on dead sessions; a no-child session is a no-op.
+pub fn lsp.shutdown_kill(move s: lsp.Session) needs { std.sys.Process, std.sys.Clock } {
+    let lsp.Session { child, buf: _buf, next_id: _next_id, dead: _dead } = move s
+    match move child {
+        .None => (),
+        .Some(ch) => {
+            let shut: str = lsp.encode_frame(lsp.encode_request(99u64, "shutdown".clone(), "null".clone()))
+            let _w1: bool = try {
+                ch.write_all(shut.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let exit_body: str = lsp.encode_frame(lsp.encode_notification("exit".clone(), "{}".clone()))
+            let _w2: bool = try {
+                ch.write_all(exit_body.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            ch.close_stdin()
+            let started: u64 = std.sys.Clock.now()
+            let exited: bool = false
+            while !exited {
+                match try ch.try_wait() {
+                    .Ok(.Some(_exit)) => {
+                        exited = true
+                        let _closed: bool = match try std.sys.IoChild.close(move ch) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        let _ = _closed
+                        return
+                    },
+                    .Ok(.None) => {
+                        let now_ns: u64 = std.sys.Clock.now()
+                        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+                        if elapsed_ms > lsp.SHUTDOWN_GRACE_MS {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.nanos(25_000_000u64))
+                    },
+                    .Err(_) => {
+                        std.sys.IoChild.abort(move ch)
+                        return
+                    },
+                }
+            }
+            std.sys.IoChild.abort(move ch)
+        },
+    }
+}
+
+// --- params builders ----------------------------------------------------
+
+priv fn lsp.init_params(root_canon: str) -> str {
+    let out: str = "{\"processId\":0,\"rootUri\":"
+    out.push(lsp.js(lsp.file_uri(root_canon.clone())))
+    out.push(",\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{},\"hover\":{},\"definition\":{}}},\"workspaceFolders\":null}")
+    out
+}
+
+priv fn lsp.didopen_params(uri: str, language_id: str, text: str) -> str {
+    let out: str = "{\"textDocument\":{\"uri\":"
+    out.push(lsp.js(uri.clone()))
+    out.push(",\"languageId\":")
+    out.push(lsp.js(language_id.clone()))
+    out.push(",\"version\":1,\"text\":")
+    out.push(lsp.js(text.clone()))
+    out.push("}}")
+    out
+}
+
+priv fn lsp.position_params(uri: str, line0: u64, character: u64) -> str {
+    let out: str = "{\"textDocument\":{\"uri\":"
+    out.push(lsp.js(uri.clone()))
+    out.push("},\"position\":{\"line\":")
+    out.push_u64(line0)
+    out.push(",\"character\":")
+    out.push_u64(character)
+    out.push("}}")
+    out
+}
+
+// --- result rendering (pure over the response body) ---------------------
+
+priv fn lsp.decode_body(body: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: std.json.decode<std.json.Value>(body.clone())? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn lsp.severity_name(n: u64) -> str {
+    if n == 1u64 {
+        "Error".clone()
+    } else if n == 2u64 {
+        "Warning".clone()
+    } else if n == 3u64 {
+        "Information".clone()
+    } else if n == 4u64 {
+        "Hint".clone()
+    } else {
+        "Diagnostic".clone()
+    }
+}
+
+/// Renders one publishDiagnostics notification body as
+/// `path:line:col: Severity: message (source)` lines plus a count
+/// footer. Line/column are 1-based in the render.
+pub fn lsp.render_diagnostics(body: str, display_path: str) -> str {
+    let root: std.json.Value = match lsp.decode_body(body.clone()) {
+        .Some(v) => v,
+        .None => return "No diagnostics for ${display_path}\n(0 diagnostics)".clone(),
+    }
+    let params: std.json.Value = match lsp.jget(root.clone(), "params") {
+        .Some(p) => p,
+        .None => return "No diagnostics for ${display_path}\n(0 diagnostics)".clone(),
+    }
+    let out: str = ""
+    let count: u64 = 0u64
+    match lsp.jget(params.clone(), "diagnostics") {
+        .Some(.List { items }) => {
+            for idx in 0u64..items.len() {
+                let list_val: std.json.Value = .List { items: items.clone() }
+                let item: std.json.Value = match try list_val.at(idx) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                let line1: u64 = 0u64
+                let col1: u64 = 0u64
+                match lsp.jget(item.clone(), "range") {
+                    .Some(range) => {
+                        match lsp.jget(range.clone(), "start") {
+                            .Some(start) => {
+                                line1 = lsp.jnum(start.clone(), "line", 0u64) + 1u64
+                                col1 = lsp.jnum(start.clone(), "character", 0u64) + 1u64
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                if line1 == 0u64 {
+                    line1 = 1u64
+                    col1 = 1u64
+                }
+                let sev: str = lsp.severity_name(lsp.jnum(item.clone(), "severity", 1u64))
+                let message: str = lsp.jstr(item.clone(), "message")
+                let source: str = lsp.jstr(item.clone(), "source")
+                out.push("${display_path}:${line1}:${col1}: ${sev}: ${message}")
+                if source.len() > 0u64 {
+                    out.push(" (${source})")
+                }
+                out.push("\n")
+                count = count + 1u64
+            }
+        },
+        _ => (),
+    }
+    out.push("(${count} diagnostics)")
+    out
+}
+
+priv fn lsp.hover_of_value(v: std.json.Value) -> str {
+    match v.clone() {
+        .Str { value } => value.clone(),
+        .Object { .. } => lsp.jstr(v.clone(), "value"),
+        .List { items } => {
+            let out: str = ""
+            for idx in 0u64..items.len() {
+                let list_val: std.json.Value = .List { items: items.clone() }
+                let item: std.json.Value = match try list_val.at(idx) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                let piece: str = lsp.hover_of_value(item.clone())
+                if piece.len() > 0u64 {
+                    if out.len() > 0u64 {
+                        out.push("\n")
+                    }
+                    out.push(piece.clone())
+                }
+            }
+            out
+        },
+        _ => "".clone(),
+    }
+}
+
+/// Extracts hover text from a textDocument/hover response body:
+/// contents may be a MarkupContent {kind,value} object, a legacy
+/// {language,value} object, a bare string, or a list of marked strings.
+/// "" when the result is null/absent or carries no text.
+pub fn lsp.render_hover(body: str) -> str {
+    let root: std.json.Value = match lsp.decode_body(body.clone()) {
+        .Some(v) => v,
+        .None => return "".clone(),
+    }
+    match lsp.jget(root.clone(), "result") {
+        .Some(result) => {
+            match lsp.jget(result.clone(), "contents") {
+                .Some(contents) => lsp.hover_of_value(contents.clone()),
+                .None => lsp.hover_of_value(result.clone()),
+            }
+        },
+        .None => "".clone(),
+    }
+}
+
+priv fn lsp.render_location(loc: std.json.Value) -> str {
+    let uri: str = lsp.jstr(loc.clone(), "uri")
+    let uri_eff: str = if uri.len() > 0u64 { uri.clone() } else { lsp.jstr(loc.clone(), "targetUri") }
+    let path: str = lsp.uri_to_path(uri_eff.clone())
+    let range_key: str = if uri.len() > 0u64 { "range".clone() } else { "targetSelectionRange".clone() }
+    let mut_range: Option<std.json.Value> = lsp.jget(loc.clone(), range_key.clone())
+    if mut_range is Option.None {
+        match lsp.jget(loc.clone(), "targetRange") {
+            .Some(r) => mut_range = Option.Some { value: r.clone() },
+            .None => (),
+        }
+    }
+    let line1: u64 = 1u64
+    let col1: u64 = 1u64
+    match mut_range {
+        .Some(range) => {
+            match lsp.jget(range.clone(), "start") {
+                .Some(start) => {
+                    line1 = lsp.jnum(start.clone(), "line", 0u64) + 1u64
+                    col1 = lsp.jnum(start.clone(), "character", 0u64) + 1u64
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    "${path}:${line1}:${col1}"
+}
+
+/// Renders a textDocument/definition response body as one
+/// `path:line:col` per line (1-based). Handles a single Location, a
+/// list of Locations, and LocationLink results. "" when null/absent.
+pub fn lsp.render_definition(body: str) -> str {
+    let root: std.json.Value = match lsp.decode_body(body.clone()) {
+        .Some(v) => v,
+        .None => return "".clone(),
+    }
+    let out: str = ""
+    match lsp.jget(root.clone(), "result") {
+        .Some(.List { items }) => {
+            for idx in 0u64..items.len() {
+                let list_val: std.json.Value = .List { items: items.clone() }
+                let item: std.json.Value = match try list_val.at(idx) {
+                    .Ok(v) => v.clone(),
+                    .Err(_) => std.json.Value.Null,
+                }
+                if out.len() > 0u64 {
+                    out.push("\n")
+                }
+                out.push(lsp.render_location(item.clone()))
+            }
+        },
+        .Some(result) => {
+            match result.clone() {
+                .Null => (),
+                _ => {
+                    out.push(lsp.render_location(result.clone()))
+                },
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+// --- exchange -----------------------------------------------------------
+
+/// Diagnostics collection loop after didOpen: waits for the
+/// publishDiagnostics notification for `uri` (10s), then keeps reading
+/// for a 500ms grace so a follow-up publish replaces the first. A
+/// timeout before any publish is a named error outcome (the server
+/// never told us anything), as is the server dying mid-wait.
+priv fn lsp.collect_diagnostics(move s: lsp.Session, uri: str, display_path: str) -> (tools.Outcome, lsp.Session) needs { std.sys.Process, std.sys.Clock } {
+    let started: u64 = std.sys.Clock.now()
+    let got: bool = false
+    let grace_started: u64 = started
+    let rendered: str = ""
+    let cur: lsp.Session = move s
+    let done: bool = false
+    while !done {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+        if !got && elapsed > lsp.DIAGNOSTICS_TIMEOUT_MS {
+            return (lsp.err_outcome("Error: lsp: timed out after ${lsp.DIAGNOSTICS_TIMEOUT_MS}ms waiting for textDocument/publishDiagnostics for ${display_path}"), cur)
+        }
+        if got {
+            let since_grace_ns: u64 = if now_ns < grace_started { 0u64 } else { now_ns - grace_started }
+            if since_grace_ns / 1000000u64 > lsp.DIAGNOSTICS_GRACE_MS {
+                done = true
+                break
+            }
+        }
+        let remaining: u64 = if got {
+            let since_grace_ns: u64 = if now_ns < grace_started { 0u64 } else { now_ns - grace_started }
+            let spent: u64 = since_grace_ns / 1000000u64
+            if spent >= lsp.DIAGNOSTICS_GRACE_MS { 0u64 } else { lsp.DIAGNOSTICS_GRACE_MS - spent }
+        } else if elapsed >= lsp.DIAGNOSTICS_TIMEOUT_MS {
+            0u64
+        } else {
+            lsp.DIAGNOSTICS_TIMEOUT_MS - elapsed
+        }
+        let (msg_opt, s2, status): (Option<lsp.Msg>, lsp.Session, str) = lsp.next_message(move cur, remaining)
+        cur = s2
+        match msg_opt.clone() {
+            .None => {
+                if got {
+                    done = true
+                } else {
+                    return (lsp.err_outcome("Error: lsp: language server stopped (${status}) before publishing diagnostics for ${display_path}"), cur)
+                }
+            },
+            .Some(m) => {
+                if m.kind == "request" {
+                    let (_ok, s3): (bool, lsp.Session) = lsp.send_body(move cur, lsp.unsupported_response(m.id_token.clone()))
+                    cur = s3
+                } else if m.kind == "notification" && m.method == "textDocument/publishDiagnostics" {
+                    let matched: bool = match lsp.decode_body(m.body.clone()) {
+                        .Some(parsed) => {
+                            match lsp.jget(parsed.clone(), "params") {
+                                .Some(params) => lsp.jstr(params.clone(), "uri") == uri,
+                                .None => false,
+                            }
+                        },
+                        .None => false,
+                    }
+                    if matched {
+                        rendered = lsp.render_diagnostics(m.body.clone(), display_path.clone())
+                        got = true
+                        grace_started = std.sys.Clock.now()
+                    }
+                }
+            },
+        }
+    }
+    (tools.Outcome { text: rendered.clone(), is_error: false }, cur)
+}
+
+/// Runs one full stateless exchange on a spawned session: initialize,
+/// initialized, didOpen, then the op. Always returns the session so
+/// the caller can funnel it through shutdown_kill exactly once.
+priv fn lsp.exchange(
+    move s: lsp.Session,
+    op: str,
+    root_canon: str,
+    display_path: str,
+    uri: str,
+    language_id: str,
+    text: str,
+    line1: u64,
+    character0: u64,
+) -> (tools.Outcome, lsp.Session) needs { std.sys.Process, std.sys.Clock } {
+    let init_params: str = lsp.init_params(root_canon.clone())
+    let (id_init, ok_init, s1): (u64, bool, lsp.Session) = lsp.send_request(move s, "initialize".clone(), init_params.clone())
+    if !ok_init {
+        return (lsp.err_outcome("Error: lsp: failed to write initialize request to language server for ${display_path}"), s1)
+    }
+    let _ = id_init
+    let (init_msg, s2, init_reason): (Option<lsp.Msg>, lsp.Session, str) = lsp.await_response(move s1, 1u64, lsp.INIT_TIMEOUT_MS)
+    match init_msg.clone() {
+        .None => return (lsp.err_outcome("Error: lsp: initialize failed for ${display_path}: no response (${init_reason})"), s2),
+        .Some(m) => {
+            if m.kind == "rpc_error" {
+                let detail: str = if m.error_message.len() > 0u64 { m.error_message.clone() } else { "language server returned an error".clone() }
+                return (lsp.err_outcome("Error: lsp: initialize failed for ${display_path}: ${detail}"), s2)
+            }
+        },
+    }
+    let (ok_inited, s3): (bool, lsp.Session) = lsp.send_notification(move s2, "initialized".clone(), "{}".clone())
+    if !ok_inited {
+        return (lsp.err_outcome("Error: lsp: failed to write initialized notification for ${display_path}"), s3)
+    }
+    let didopen: str = lsp.didopen_params(uri.clone(), language_id.clone(), text.clone())
+    let (ok_open, s4): (bool, lsp.Session) = lsp.send_notification(move s3, "textDocument/didOpen".clone(), didopen.clone())
+    if !ok_open {
+        return (lsp.err_outcome("Error: lsp: failed to write textDocument/didOpen for ${display_path}"), s4)
+    }
+    if op == "diagnostics" {
+        return lsp.collect_diagnostics(move s4, uri.clone(), display_path.clone())
+    }
+    let method: str = if op == "hover" { "textDocument/hover".clone() } else { "textDocument/definition".clone() }
+    let line0: u64 = if line1 == 0u64 { 0u64 } else { line1 - 1u64 }
+    let params: str = lsp.position_params(uri.clone(), line0, character0)
+    let (id_req, ok_req, s5): (u64, bool, lsp.Session) = lsp.send_request(move s4, method.clone(), params.clone())
+    if !ok_req {
+        return (lsp.err_outcome("Error: lsp: failed to write ${method} request for ${display_path}"), s5)
+    }
+    let (resp, s6, reason): (Option<lsp.Msg>, lsp.Session, str) = lsp.await_response(move s5, id_req, lsp.REQUEST_TIMEOUT_MS)
+    match resp.clone() {
+        .None => (lsp.err_outcome("Error: lsp: ${method} failed for ${display_path}:${line1}:${character0}: no response (${reason})"), s6),
+        .Some(m) => {
+            if m.kind == "rpc_error" {
+                let detail: str = if m.error_message.len() > 0u64 { m.error_message.clone() } else { "language server returned an error".clone() }
+                (lsp.err_outcome("Error: lsp: ${method} failed for ${display_path}:${line1}:${character0}: ${detail}"), s6)
+            } else if op == "hover" {
+                let hover_text: str = lsp.render_hover(m.body.clone())
+                if hover_text.len() == 0u64 {
+                    (tools.Outcome { text: "No hover information at ${display_path}:${line1}:${character0}", is_error: false }, s6)
+                } else {
+                    (tools.Outcome { text: hover_text.clone(), is_error: false }, s6)
+                }
+            } else {
+                let defs: str = lsp.render_definition(m.body.clone())
+                if defs.len() == 0u64 {
+                    (tools.Outcome { text: "No definition found at ${display_path}:${line1}:${character0}", is_error: false }, s6)
+                } else {
+                    (tools.Outcome { text: defs.clone(), is_error: false }, s6)
+                }
+            }
+        },
+    }
+}
+
+/// Shared core behind every entry point. `override_argv` None selects
+/// env/default resolution; Some uses the argv verbatim (test seam and
+/// explicit-argv callers). Every post-spawn path ends in
+/// shutdown_kill exactly once.
+priv fn lsp.run_core(op: str, requested: str, line1: u64, character0: u64, root: str, override_argv: Option<Vec<str>>) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if root.trim().len() == 0u64 {
+        return lsp.err_outcome("Error: workspace root is required")
+    }
+    if requested.trim().len() == 0u64 {
+        return lsp.err_outcome("Error: lsp: `path` is required")
+    }
+    let (lang, language_id): (str, str) = match lsp.language_for_path(requested.clone()) {
+        .Err(message) => return lsp.err_outcome(message),
+        .Ok(v) => v,
+    }
+    let argv: Vec<str> = match lsp.resolve_with_override(override_argv.clone(), lang.clone()) {
+        .Err(message) => return lsp.err_outcome(message),
+        .Ok(v) => v,
+    }
+    let (canon, text): (str, str) = match lsp.read_confined(root.clone(), requested.clone()) {
+        .Err(message) => return lsp.err_outcome(message),
+        .Ok(v) => v,
+    }
+    let root_canon: str = match try std.sys.Fs.resolve(root.clone()) {
+        .Ok(p) => p,
+        .Err(_) => root.clone(),
+    }
+    let session: lsp.Session = match lsp.spawn_session(argv.clone(), root_canon.clone()) {
+        .Err(message) => return lsp.err_outcome(message),
+        .Ok(s) => s,
+    }
+    let uri: str = lsp.file_uri(canon.clone())
+    let (outcome, s2): (tools.Outcome, lsp.Session) = lsp.exchange(move session, op.clone(), root_canon.clone(), requested.clone(), uri.clone(), language_id.clone(), text.clone(), line1, character0)
+    lsp.shutdown_kill(move s2)
+    outcome
+}
+
+// --- arguments + dispatch entries ---------------------------------------
+
+priv fn lsp.root_object(arguments: str, tool: str) -> Result<std.json.Value, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => Result.Ok(root),
+        _ => Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+}
+
+priv fn lsp.path_field(root: std.json.Value, tool: str) -> Result<str, str> {
+    match lsp.jget(root.clone(), "path") {
+        .Some(.Str { value }) => {
+            if value.trim().len() == 0u64 {
+                Result.Err("Error: tool arguments: field 'path' must be a non-empty string")
+            } else {
+                Result.Ok(value.clone())
+            }
+        },
+        .Some(_) => Result.Err("Error: tool arguments: field 'path' must be a string"),
+        .None => {
+            match lsp.jget(root.clone(), "file_path") {
+                .Some(.Str { value }) => {
+                    if value.trim().len() == 0u64 {
+                        Result.Err("Error: tool arguments: field 'path' must be a non-empty string")
+                    } else {
+                        Result.Ok(value.clone())
+                    }
+                },
+                .Some(_) => Result.Err("Error: tool arguments: field 'path' must be a string"),
+                .None => Result.Err("Error: tool arguments: missing required field 'path'"),
+            }
+        },
+    }
+}
+
+priv fn lsp.u64_field(root: std.json.Value, key: str) -> Result<u64, str> {
+    match lsp.jget(root.clone(), key.clone()) {
+        .Some(.Number { value }) => try {
+            Result.Ok(std.num.parse_u64(value.text.clone())?)
+        } catch {
+            std.Malformed { .. } => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+            std.Overflow { .. } => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+        },
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a non-negative integer"),
+        .None => Result.Err("Error: tool arguments: missing required field '${key}'"),
+    }
+}
+
+/// Parses `{"path": "..."}` for lsp_diagnostics (`file_path` accepted
+/// as an alias for `path`).
+pub fn lsp.parse_diagnostics_arguments(arguments: str) -> Result<lsp.DiagnosticsArgs, str> {
+    let root: std.json.Value = match lsp.root_object(arguments.clone(), "lsp_diagnostics") {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let path: str = match lsp.path_field(root.clone(), "lsp_diagnostics") {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    Result.Ok(lsp.DiagnosticsArgs { path })
+}
+
+/// Parses `{"path": "...", "line": n, "character": n}` for lsp_hover /
+/// lsp_definition. line is 1-based and must be >= 1.
+pub fn lsp.parse_position_arguments(arguments: str, tool: str) -> Result<lsp.PositionArgs, str> {
+    let root: std.json.Value = match lsp.root_object(arguments.clone(), tool.clone()) {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let path: str = match lsp.path_field(root.clone(), tool.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let line: u64 = match lsp.u64_field(root.clone(), "line") {
+        .Ok(n) => n,
+        .Err(message) => return Result.Err(message),
+    }
+    if line == 0u64 {
+        return Result.Err("Error: tool arguments: field 'line' must be >= 1 (lines are 1-based)")
+    }
+    let character: u64 = match lsp.u64_field(root.clone(), "character") {
+        .Ok(n) => n,
+        .Err(message) => return Result.Err(message),
+    }
+    Result.Ok(lsp.PositionArgs { path, line, character })
+}
+
+/// Dispatch entry for `lsp_diagnostics` with env/default server
+/// resolution: parse raw arguments JSON, spawn the server, collect
+/// publishDiagnostics for the file, shut down. All failures are named
+/// error Outcomes.
+pub fn lsp.run_diagnostics_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_diagnostics_arguments(args_json.clone()) {
+        .Err(message) => lsp.err_outcome(message),
+        .Ok(args) => lsp.run_core("diagnostics".clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.None),
+    }
+}
+
+/// Dispatch entry for `lsp_hover` (env/default resolution).
+pub fn lsp.run_hover_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_position_arguments(args_json.clone(), "lsp_hover".clone()) {
+        .Err(message) => lsp.err_outcome(message),
+        .Ok(args) => lsp.run_core("hover".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+    }
+}
+
+/// Dispatch entry for `lsp_definition` (env/default resolution).
+pub fn lsp.run_definition_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match lsp.parse_position_arguments(args_json.clone(), "lsp_definition".clone()) {
+        .Err(message) => lsp.err_outcome(message),
+        .Ok(args) => lsp.run_core("definition".clone(), args.path.clone(), args.line, args.character, root.clone(), Option.None),
+    }
+}
+
+/// Explicit-argv entry (test seam and callers that resolved a server
+/// themselves): `op` is "diagnostics", "hover", or "definition";
+/// `argv` is used verbatim as the language server command. This is
+/// the same seam `DSH_BLOOD_LSP_ARGV_JSON` feeds, minus the env read.
+pub fn lsp.run_with_argv(argv: Vec<str>, op: str, args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if op != "diagnostics" && op != "hover" && op != "definition" {
+        return lsp.err_outcome("Error: lsp: unknown op '${op}' (expected diagnostics, hover, or definition)")
+    }
+    if op == "diagnostics" {
+        match lsp.parse_diagnostics_arguments(args_json.clone()) {
+            .Err(message) => lsp.err_outcome(message),
+            .Ok(args) => lsp.run_core(op.clone(), args.path.clone(), 1u64, 0u64, root.clone(), Option.Some { value: argv.clone() }),
+        }
+    } else {
+        match lsp.parse_position_arguments(args_json.clone(), op.clone()) {
+            .Err(message) => lsp.err_outcome(message),
+            .Ok(args) => lsp.run_core(op.clone(), args.path.clone(), args.line, args.character, root.clone(), Option.Some { value: argv.clone() }),
+        }
+    }
+}
+
+// --- specs --------------------------------------------------------------
+
+/// Model-visible spec for `lsp_diagnostics`. NOT registered in
+/// tools.specs yet: registration and dispatch are the CTO's step.
+pub fn lsp.diagnostics_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "lsp_diagnostics",
+        description: "Ask the language server for diagnostics (compiler errors and warnings) for one file in the workspace. The server is spawned fresh for this call (per-language default binary, or DSH_BLOOD_LSP_ARGV_JSON argv). Returns path:line:col: severity: message lines, or a named error (unsupported extension, missing server binary, timeout).",
+        parameters: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for `lsp_hover`.
+pub fn lsp.hover_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "lsp_hover",
+        description: "Ask the language server for hover information at a 1-based line and 0-based character in one workspace file. The server is spawned fresh for this call. Returns the hover text, or a named error.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"character\":{\"type\":\"integer\"}},\"required\":[\"path\",\"line\",\"character\"],\"additionalProperties\":false}",
+    }
+}
+
+/// Model-visible spec for `lsp_definition`.
+pub fn lsp.definition_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "lsp_definition",
+        description: "Ask the language server for the definition location(s) of the symbol at a 1-based line and 0-based character in one workspace file. The server is spawned fresh for this call. Returns one path:line:col per line, or a named error.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"character\":{\"type\":\"integer\"}},\"required\":[\"path\",\"line\",\"character\"],\"additionalProperties\":false}",
+    }
+}
+
+/// Alias of `diagnostics_spec` under the tool's own name.
+pub fn lsp.lsp_diagnostics_spec() -> wire.ToolSpec {
+    lsp.diagnostics_spec()
+}
+
+/// Alias of `hover_spec` under the tool's own name.
+pub fn lsp.lsp_hover_spec() -> wire.ToolSpec {
+    lsp.hover_spec()
+}
+
+/// Alias of `definition_spec` under the tool's own name.
+pub fn lsp.lsp_definition_spec() -> wire.ToolSpec {
+    lsp.definition_spec()
+}
+
+// --- tests --------------------------------------------------------------
+
+test "lsp framing parser handles split feeds and back-to-back frames" {
+    let f1: str = lsp.encode_frame("{\"a\":1}".clone())
+    let f2: str = lsp.encode_frame("{\"b\":22}".clone())
+    // Header parse over a complete frame.
+    let p: lsp.Parsed = lsp.parse_headers(f1.clone())
+    assert p.ready
+    assert !p.error
+    assert p.content_length == 7u64
+    assert p.header_len == 21u64
+    // Incomplete header: incremental, not an error.
+    let partial_head: str = f1[0u64..9u64].clone()
+    let ph: lsp.Parsed = lsp.parse_headers(partial_head.clone())
+    assert !ph.ready
+    assert !ph.error
+    let (none1, rest1): (Option<str>, str) = lsp.try_take_frame(partial_head.clone())
+    match none1 {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    assert rest1 == partial_head
+    // Header complete, body split across feeds.
+    let half: str = f1[0u64..24u64].clone()
+    let (none2, rest2): (Option<str>, str) = lsp.try_take_frame(half.clone())
+    match none2 {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    assert rest2 == half
+    let joined: str = half.clone()
+    joined.push(f1[24u64..f1.len()].clone())
+    let (body1, rest3): (Option<str>, str) = lsp.try_take_frame(joined.clone())
+    match body1 {
+        .Some(b) => assert b == "{\"a\":1}",
+        .None => assert false,
+    }
+    assert rest3 == ""
+    // Two frames back to back drain in order, then report empty.
+    let both: str = f1.clone()
+    both.push(f2.clone())
+    let (b1, r1): (Option<str>, str) = lsp.try_take_frame(both.clone())
+    match b1 {
+        .Some(v) => assert v == "{\"a\":1}",
+        .None => assert false,
+    }
+    let (b2, r2): (Option<str>, str) = lsp.try_take_frame(r1.clone())
+    match b2 {
+        .Some(v) => assert v == "{\"b\":22}",
+        .None => assert false,
+    }
+    assert r2 == ""
+    let (b3, _r3): (Option<str>, str) = lsp.try_take_frame(r2.clone())
+    match b3 {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    // Extra headers and a lowercase content-length are tolerated.
+    let extra: str = "content-type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 5\r\n\r\nhelloREST"
+    let (bx, rx): (Option<str>, str) = lsp.try_take_frame(extra.clone())
+    match bx {
+        .Some(v) => assert v == "hello",
+        .None => assert false,
+    }
+    assert rx == "REST"
+    // Completed headers without Content-Length are a hard error.
+    let bad: lsp.Parsed = lsp.parse_headers("Content-Type: text/plain\r\n\r\n".clone())
+    assert bad.error
+    assert !bad.ready
+    // Encoding round-trips through one take.
+    let rt: str = lsp.encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1}".clone())
+    let (rb, _rr): (Option<str>, str) = lsp.try_take_frame(rt.clone())
+    match rb {
+        .Some(v) => assert v == "{\"jsonrpc\":\"2.0\",\"id\":1}",
+        .None => assert false,
+    }
+}
+
+test "lsp language mapping argv json parsing and message classification" {
+    match lsp.language_for_path("src/a.ts") {
+        .Ok((lang, lid)) => {
+            assert lang == "typescript"
+            assert lid == "typescript"
+        },
+        .Err(_) => assert false,
+    }
+    match lsp.language_for_path("a.tsx") {
+        .Ok((lang, _lid)) => assert lang == "typescript",
+        .Err(_) => assert false,
+    }
+    match lsp.language_for_path("a.jsx") {
+        .Ok((lang, lid)) => {
+            assert lang == "typescript"
+            assert lid == "javascript"
+        },
+        .Err(_) => assert false,
+    }
+    match lsp.language_for_path("a.py") {
+        .Ok((lang, _lid)) => assert lang == "python",
+        .Err(_) => assert false,
+    }
+    match lsp.language_for_path("a.rs") {
+        .Ok((lang, _lid)) => assert lang == "rust",
+        .Err(_) => assert false,
+    }
+    match lsp.language_for_path("sub/a.go") {
+        .Ok((lang, _lid)) => assert lang == "go",
+        .Err(_) => assert false,
+    }
+    match lsp.language_for_path("a.txt") {
+        .Err(message) => {
+            assert message.contains("unsupported file extension")
+            assert message.contains(".py")
+            assert message.contains(".go")
+        },
+        .Ok(_) => assert false,
+    }
+    match lsp.language_for_path("noext") {
+        .Err(message) => assert message.contains("(no extension)"),
+        .Ok(_) => assert false,
+    }
+    let ts_argv: Vec<str> = lsp.default_argv("typescript")
+    assert ts_argv.len() == 2u64
+    assert ts_argv[0u64] == "typescript-language-server"
+    assert ts_argv[1u64] == "--stdio"
+    assert lsp.default_argv("python")[0u64] == "pyright-langserver"
+    assert lsp.default_argv("rust")[0u64] == "rust-analyzer"
+    assert lsp.default_argv("rust").len() == 1u64
+    assert lsp.default_argv("go")[0u64] == "gopls"
+    match lsp.parse_argv_json("[\"/bin/true\",\"--x\"]") {
+        .Ok(argv) => {
+            assert argv.len() == 2u64
+            assert argv[1u64] == "--x"
+        },
+        .Err(_) => assert false,
+    }
+    match lsp.parse_argv_json("[]") {
+        .Err(message) => assert message.contains(lsp.ENV_VAR),
+        .Ok(_) => assert false,
+    }
+    match lsp.parse_argv_json("[1]") {
+        .Err(message) => assert message.contains("is not a string"),
+        .Ok(_) => assert false,
+    }
+    match lsp.parse_argv_json("not json") {
+        .Err(message) => assert message.contains(lsp.ENV_VAR),
+        .Ok(_) => assert false,
+    }
+    match lsp.parse_argv_json("  ") {
+        .Err(message) => assert message.contains("is empty"),
+        .Ok(_) => assert false,
+    }
+    // Message classification mirrors the wire shapes we depend on.
+    let resp: lsp.Msg = lsp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+    assert resp.kind == "response"
+    assert resp.id_token == "2"
+    let notif: lsp.Msg = lsp.parse_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{}}")
+    assert notif.kind == "notification"
+    assert notif.method == "textDocument/publishDiagnostics"
+    let srv_req: lsp.Msg = lsp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":\"cfg-1\",\"method\":\"workspace/configuration\",\"params\":{}}")
+    assert srv_req.kind == "request"
+    assert srv_req.id_token == "\"cfg-1\""
+    let rpc_err: lsp.Msg = lsp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"boom\"}}")
+    assert rpc_err.kind == "rpc_error"
+    assert rpc_err.error_message == "boom"
+    let bogus: lsp.Msg = lsp.parse_message("garbage")
+    assert bogus.kind == "malformed"
+}
+
+test "lsp result renderers format diagnostics hover and definitions" {
+    let diag_body: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///ws/a.ts\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":7}},\"severity\":2,\"message\":\"careful now\",\"source\":\"ts\"},{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"message\":\"plain one\"}]}}"
+    let rendered: str = lsp.render_diagnostics(diag_body.clone(), "a.ts")
+    assert rendered.contains("a.ts:2:5: Warning: careful now (ts)")
+    assert rendered.contains("a.ts:1:1: Error: plain one")
+    assert rendered.contains("(2 diagnostics)")
+    let empty_diag: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///ws/a.ts\",\"diagnostics\":[]}}"
+    assert lsp.render_diagnostics(empty_diag.clone(), "a.ts").contains("(0 diagnostics)")
+    let hover_body: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"fake hover\"}}}"
+    assert lsp.render_hover(hover_body.clone()) == "fake hover"
+    let hover_str: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":\"bare hover\"}}"
+    assert lsp.render_hover(hover_str.clone()) == "bare hover"
+    let hover_null: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"
+    assert lsp.render_hover(hover_null.clone()) == ""
+    let def_body: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"uri\":\"file:///ws/a.ts\",\"range\":{\"start\":{\"line\":2,\"character\":3},\"end\":{\"line\":2,\"character\":6}}},{\"uri\":\"file:///ws/b.ts\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}}}]}"
+    let defs: str = lsp.render_definition(def_body.clone())
+    assert defs.contains("/ws/a.ts:3:4")
+    assert defs.contains("/ws/b.ts:1:1")
+    let def_single: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"uri\":\"file:///ws/a.ts\",\"range\":{\"start\":{\"line\":4,\"character\":1},\"end\":{\"line\":4,\"character\":2}}}}"
+    assert lsp.render_definition(def_single.clone()) == "/ws/a.ts:5:2"
+    let def_link: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"targetUri\":\"file:///ws/a.ts\",\"targetSelectionRange\":{\"start\":{\"line\":9,\"character\":8},\"end\":{\"line\":9,\"character\":9}}}]}"
+    assert lsp.render_definition(def_link.clone()) == "/ws/a.ts:10:9"
+    let def_null: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"
+    assert lsp.render_definition(def_null.clone()) == ""
+    // Specs.
+    assert lsp.diagnostics_spec().name == "lsp_diagnostics"
+    assert lsp.hover_spec().name == "lsp_hover"
+    assert lsp.definition_spec().name == "lsp_definition"
+    assert lsp.lsp_diagnostics_spec().parameters.contains("\"path\"")
+    assert lsp.lsp_hover_spec().parameters.contains("\"character\"")
+    assert lsp.lsp_definition_spec().parameters.contains("\"line\"")
+}
+
+test "lsp argument errors and missing server name the field or binary" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-lsp-args")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "a.py"), "x = 1\n")?
+        std.sys.write_text(std.path.join(root.clone(), "a.txt"), "hello\n")?
+        // Argument-shape errors surface before any spawn.
+        let no_path: tools.Outcome = lsp.run_diagnostics_arguments("{}".clone(), root.clone())
+        assert no_path.is_error
+        assert no_path.text.contains("missing required field 'path'")
+        let no_line: tools.Outcome = lsp.run_hover_arguments("{\"path\":\"a.py\",\"character\":0}".clone(), root.clone())
+        assert no_line.is_error
+        assert no_line.text.contains("missing required field 'line'")
+        let zero_line: tools.Outcome = lsp.run_hover_arguments("{\"path\":\"a.py\",\"line\":0,\"character\":0}".clone(), root.clone())
+        assert zero_line.is_error
+        assert zero_line.text.contains("1-based")
+        let bad_char: tools.Outcome = lsp.run_definition_arguments("{\"path\":\"a.py\",\"line\":1,\"character\":-2}".clone(), root.clone())
+        assert bad_char.is_error
+        assert bad_char.text.contains("field 'character'")
+        let bad_op: tools.Outcome = lsp.run_with_argv(Vec.new(), "references".clone(), "{\"path\":\"a.py\"}".clone(), root.clone())
+        assert bad_op.is_error
+        assert bad_op.text.contains("unknown op")
+        // Unknown extension names the supported set (before any spawn).
+        let txt: tools.Outcome = lsp.run_diagnostics_arguments("{\"path\":\"a.txt\"}".clone(), root.clone())
+        assert txt.is_error
+        assert txt.text.contains("unsupported file extension")
+        assert txt.text.contains(".ts")
+        // Empty PATH under Env.Fixed: the pyright default cannot be
+        // found, and the error names the binary and the resolved argv.
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", td.path()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let missing: tools.Outcome = lsp.run_diagnostics_arguments("{\"path\":\"a.py\"}".clone(), root.clone())
+            assert missing.is_error
+            assert missing.text.contains("pyright-langserver")
+            assert missing.text.contains("not found on PATH")
+            assert missing.text.contains("--stdio")
+            // A malformed env override names the env var.
+            let bad_map: std.sys.EnvMap = std.sys.EnvMap.from([
+                ("PATH", td.path()),
+                (lsp.ENV_VAR, "not json"),
+            ])?
+            provide { std.sys.Env.Fixed(move bad_map) } {
+                let bad_env: tools.Outcome = lsp.run_diagnostics_arguments("{\"path\":\"a.py\"}".clone(), root.clone())
+                assert bad_env.is_error
+                assert bad_env.text.contains(lsp.ENV_VAR)
+            }
+        }
+        // Confinement: escape outside the root is refused (argv is
+        // valid and non-empty so resolution passes and the rooted
+        // resolve is what refuses, before any spawn).
+        let dummy_argv: Vec<str> = Vec.new()
+        dummy_argv.push("/bin/true".clone())
+        let escape: tools.Outcome = lsp.run_with_argv(dummy_argv.clone(), "diagnostics".clone(), "{\"path\":\"../a.py\"}".clone(), root.clone())
+        assert escape.is_error
+        assert escape.text.contains("escapes workspace root")
+    }
+}
+
+/// Fake language server script (python3): Content-Length framing,
+/// initialize/didOpen/hover/definition/shutdown/exit. Built line by
+/// line so the Blood literal stays readable.
+priv fn lsp.fake_server_script() -> str {
+    let s: str = ""
+    s.push("import sys, json\n")
+    s.push("def rd():\n")
+    s.push("    h = {}\n")
+    s.push("    while True:\n")
+    s.push("        line = sys.stdin.buffer.readline()\n")
+    s.push("        if not line:\n")
+    s.push("            return None\n")
+    s.push("        line = line.strip()\n")
+    s.push("        if not line:\n")
+    s.push("            break\n")
+    s.push("        k, v = line.decode().split(':', 1)\n")
+    s.push("        h[k.strip().lower()] = v.strip()\n")
+    s.push("    n = int(h.get('content-length', '0'))\n")
+    s.push("    body = sys.stdin.buffer.read(n) if n else b''\n")
+    s.push("    return json.loads(body.decode()) if body else {}\n")
+    s.push("def send(o):\n")
+    s.push("    b = json.dumps(o).encode()\n")
+    s.push("    sys.stdout.buffer.write(b'Content-Length: %d\\r\\n\\r\\n' % len(b) + b)\n")
+    s.push("    sys.stdout.buffer.flush()\n")
+    s.push("while True:\n")
+    s.push("    m = rd()\n")
+    s.push("    if m is None:\n")
+    s.push("        break\n")
+    s.push("    meth = m.get('method')\n")
+    s.push("    mid = m.get('id')\n")
+    s.push("    if meth == 'initialize':\n")
+    s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': {'capabilities': {'hoverProvider': True, 'definitionProvider': True}}})\n")
+    s.push("    elif meth == 'textDocument/didOpen':\n")
+    s.push("        uri = m['params']['textDocument']['uri']\n")
+    s.push("        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri, 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'severity': 1, 'message': 'fake diagnostic error', 'source': 'fake'}]}})\n")
+    s.push("    elif meth == 'textDocument/hover':\n")
+    s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': {'contents': {'kind': 'markdown', 'value': 'fake hover'}}})\n")
+    s.push("    elif meth == 'textDocument/definition':\n")
+    s.push("        uri = m['params']['textDocument']['uri']\n")
+    s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': [{'uri': uri, 'range': {'start': {'line': 0, 'character': 2}, 'end': {'line': 0, 'character': 5}}}]})\n")
+    s.push("    elif meth == 'shutdown':\n")
+    s.push("        send({'jsonrpc': '2.0', 'id': mid, 'result': None})\n")
+    s.push("    elif meth == 'exit':\n")
+    s.push("        break\n")
+    s
+}
+
+test "lsp tools talk to a fake python server over framing" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-lsp-fake")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "fake.ts"), "const x = 1\n")?
+        let py: str = match std.sys.which("python3", std.sys.WhichMode.AllowScripts) {
+            .Some(p) => p,
+            .None => "python3".clone(),
+        }
+        let script: str = lsp.fake_server_script()
+        let argv: Vec<str> = Vec.new()
+        argv.push(py.clone())
+        argv.push("-c".clone())
+        argv.push(script.clone())
+        // Diagnostics via the explicit-argv seam.
+        let diag: tools.Outcome = lsp.run_with_argv(argv.clone(), "diagnostics".clone(), "{\"path\":\"fake.ts\"}".clone(), root.clone())
+        assert !diag.is_error
+        assert diag.text.contains("fake diagnostic error")
+        assert diag.text.contains("fake.ts:1:1: Error:")
+        // Hover via the explicit-argv seam.
+        let hov: tools.Outcome = lsp.run_with_argv(argv.clone(), "hover".clone(), "{\"path\":\"fake.ts\",\"line\":1,\"character\":0}".clone(), root.clone())
+        assert !hov.is_error
+        assert hov.text.contains("fake hover")
+        // Definition via the explicit-argv seam.
+        let def: tools.Outcome = lsp.run_with_argv(argv.clone(), "definition".clone(), "{\"path\":\"fake.ts\",\"line\":1,\"character\":0}".clone(), root.clone())
+        assert !def.is_error
+        assert def.text.contains("fake.ts")
+        assert def.text.contains(":1:3")
+        // The env override path: DSH_BLOOD_LSP_ARGV_JSON under
+        // Env.Fixed drives the plain dispatch entries, no seam argv.
+        let argv_json: str = "["
+        argv_json.push(lsp.js(py.clone()))
+        argv_json.push(",")
+        argv_json.push(lsp.js("-c".clone()))
+        argv_json.push(",")
+        argv_json.push(lsp.js(script.clone()))
+        argv_json.push("]")
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            (lsp.ENV_VAR, argv_json.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let hov2: tools.Outcome = lsp.run_hover_arguments("{\"path\":\"fake.ts\",\"line\":1,\"character\":0}".clone(), root.clone())
+            assert !hov2.is_error
+            assert hov2.text.contains("fake hover")
+            let diag2: tools.Outcome = lsp.run_diagnostics_arguments("{\"path\":\"fake.ts\"}".clone(), root.clone())
+            assert !diag2.is_error
+            assert diag2.text.contains("fake diagnostic error")
+        }
+    }
+}

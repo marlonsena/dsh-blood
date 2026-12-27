@@ -1,0 +1,1042 @@
+/// Phase 4 multi-provider seams (docs/SPIKE-providers.md §2.2): one
+/// flavor dispatch at the three seams — request build, SSE-to-Chunk
+/// translation, transport URL/auth. The deepseek flavor delegates to the
+/// historic builders in request.blood byte-identically; openai is the
+/// generic completions dialect (no thinking fields, no
+/// reasoning_content replay); anthropic and responses get their own
+/// builders and stateful translators producing wire.Chunk values for the
+/// neutral accumulator in src/wire/assembler.blood.
+///
+/// Reasoning replay degradation (documented choice): stored reasoning
+/// carries no Anthropic signature and no Responses reasoning-item id,
+/// so anthropic/responses request builders OMIT reasoning on replay
+/// (text and tool calls are kept verbatim, tool-call ids preserved).
+/// DeepSeek replays reasoning_content exactly as today.
+namespace deepseek
+
+priv fn aget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn aopt_str(v: std.json.Value, key: str) -> Option<str> {
+    match aget(v, key) {
+        .Some(.Str { value }) => Option.Some { value },
+        _ => Option.None,
+    }
+}
+
+priv fn anum(v: std.json.Value, key: str) -> Option<u64> {
+    match aget(v, key) {
+        .Some(.Number { value }) => try {
+            Option.Some { value: std.num.parse_u64(value.text)? }
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn anum_or(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match anum(v, key) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn fnum_in(v: std.json.Value, outer: str, inner_key: str) -> u64 {
+    match aget(v, outer) {
+        .Some(detail) => anum_or(detail, inner_key, 0u64),
+        .None => 0u64,
+    }
+}
+
+priv fn adecode(payload: str) -> std.json.Value fails { wire.SseError } {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(payload)?
+    } catch {
+        std.json.Bad { .. } => fail wire.SseError.Malformed { message: "malformed JSON chunk payload" },
+    }
+    root
+}
+
+priv fn fconfig_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92u8 || b == 34u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Effective base URL per flavor: an explicit base always wins; empty
+/// bases fall back to the flavor's stock endpoint (anthropic/responses
+/// only — deepseek/openai keep the historic empty behavior via the
+/// CurlTransport default in the app layer).
+pub fn deepseek.effective_base_url(base_url: str, flavor: str) -> str {
+    if base_url.len() > 0u64 {
+        return base_url.clone()
+    }
+    if flavor == "anthropic" {
+        return "https://api.anthropic.com/v1".clone()
+    }
+    if flavor == "responses" {
+        return "https://api.openai.com/v1".clone()
+    }
+    base_url.clone()
+}
+
+/// Transport URL per flavor (trailing slashes stripped first).
+pub fn deepseek.url_for(base_url: str, flavor: str) -> str {
+    let url: str = deepseek.effective_base_url(base_url, flavor)
+    while url.ends_with("/") {
+        url = url[0u64..url.len() - 1u64].clone()
+    }
+    if flavor == "anthropic" {
+        url.push("/messages")
+    } else if flavor == "responses" {
+        url.push("/responses")
+    } else {
+        url.push("/chat/completions")
+    }
+    url
+}
+
+/// Curl config auth per flavor: Bearer for deepseek/openai/responses
+/// (byte-identical to the historic build_curl_config), x-api-key plus
+/// anthropic-version for anthropic. Secret hygiene (0600 file, never
+/// argv) is unchanged — this only changes header lines.
+pub fn deepseek.build_curl_config_for(flavor: str, api_key: str, url: str, body_path: str) -> str {
+    let out: str = "url = \""
+    out.push(deepseek.fconfig_quote(url))
+    out.push("\"\nrequest = \"POST\"\n")
+    if flavor == "anthropic" {
+        out.push("header = \"x-api-key: ")
+        out.push(deepseek.fconfig_quote(api_key))
+        out.push("\"\nheader = \"anthropic-version: 2023-06-01\"\n")
+    } else {
+        out.push("header = \"Authorization: Bearer ")
+        out.push(deepseek.fconfig_quote(api_key))
+        out.push("\"\n")
+    }
+    out.push("header = \"Content-Type: application/json\"\nheader = \"Accept: text/event-stream\"\ndata-binary = \"@")
+    out.push(deepseek.fconfig_quote(body_path))
+    out.push("\"\n")
+    out
+}
+
+/// Effort folding for the generic completions / responses spellings:
+/// "max" has no spelling there and folds to "xhigh"; "off" omits.
+priv fn fold_effort(effort: str) -> str {
+    if effort == "max" {
+        return "xhigh".clone()
+    }
+    if effort == "off" {
+        return "".clone()
+    }
+    effort.clone()
+}
+
+/// System/developer extraction shared by anthropic (`system`) and
+/// responses (`instructions`): concatenated with newline joins.
+pub fn deepseek.extract_system(messages: Vec<wire.WireMessage>) -> str {
+    let out: str = ""
+    let first: bool = true
+    for i in 0u64..messages.len() {
+        let m: wire.WireMessage = messages.get_cloned(i) ?? wire.WireMessage {}
+        if m.role == "system" || m.role == "developer" {
+            if !first {
+                out.push("\n")
+            }
+            out.push(m.content.clone())
+            first = false
+        }
+    }
+    let _ = first
+    out
+}
+
+/// Generic openai-chat message shape: the deepseek shape minus
+/// reasoning_content (generic endpoints reject or ignore it).
+pub fn deepseek.message_json_generic(m: wire.WireMessage) -> str fails { std.Malformed } {
+    let out: str = "{\"role\":"
+    out.push(wire.json_string(m.role)?)
+    if m.role == "tool" {
+        out.push(",\"tool_call_id\":")
+        out.push(wire.json_string(m.tool_call_id)?)
+        let body: str = if m.content.len() == 0u64 { "(no output)" } else { m.content.clone() }
+        out.push(",\"content\":")
+        out.push(wire.json_string(body)?)
+        out.push("}")
+        return out
+    }
+    out.push(",\"content\":")
+    out.push(wire.json_string(m.content)?)
+    if m.tool_calls.len() > 0u64 {
+        out.push(",\"tool_calls\":[")
+        for i in 0u64..m.tool_calls.len() {
+            let c: wire.ToolCall = m.tool_calls.get_cloned(i) ?? wire.ToolCall {}
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push("{\"id\":")
+            out.push(wire.json_string(c.id)?)
+            out.push(",\"type\":\"function\",\"function\":{\"name\":")
+            out.push(wire.json_string(c.name)?)
+            out.push(",\"arguments\":")
+            out.push(wire.json_string(c.arguments)?)
+            out.push("}}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn deepseek.build_openai_request(
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> str fails { std.Malformed } {
+    let out: str = "{\"model\":"
+    out.push(wire.json_string(cfg.model)?)
+    out.push(",\"messages\":[")
+    for i in 0u64..messages.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let m: wire.WireMessage = messages.get_cloned(i) ?? wire.WireMessage {}
+        out.push(deepseek.message_json_generic(m)?)
+    }
+    out.push("],\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    match cfg.effort.clone() {
+        .Some(e) => {
+            let folded: str = deepseek.fold_effort(e)
+            if folded.len() > 0u64 {
+                out.push(",\"reasoning_effort\":")
+                out.push(wire.json_string(folded)?)
+            }
+        },
+        .None => (),
+    }
+    match cfg.max_tokens {
+        .Some(n) => {
+            out.push(",\"max_tokens\":")
+            out.push_u64(n)
+        },
+        .None => (),
+    }
+    if tools.len() > 0u64 {
+        out.push(",\"tools\":[")
+        for i in 0u64..tools.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let t: wire.ToolSpec = tools.get_cloned(i) ?? wire.ToolSpec {}
+            out.push("{\"type\":\"function\",\"function\":{\"name\":")
+            out.push(wire.json_string(t.name)?)
+            out.push(",\"description\":")
+            out.push(wire.json_string(t.description)?)
+            out.push(",\"parameters\":")
+            out.push(t.parameters.clone())
+            out.push("}}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn anthropic_budget(effort: str, max_tokens: u64) -> u64 {
+    let budget: u64 = if effort == "low" {
+        2048u64
+    } else if effort == "medium" {
+        8192u64
+    } else if effort == "high" {
+        16384u64
+    } else if effort == "xhigh" || effort == "max" {
+        32768u64
+    } else {
+        4096u64
+    }
+    if budget >= max_tokens {
+        if max_tokens > 1025u64 {
+            return max_tokens - 1024u64
+        }
+        let half: u64 = max_tokens / 2u64
+        if half == 0u64 {
+            return 1u64
+        }
+        return half
+    }
+    budget
+}
+
+priv fn anthropic_thinking_enabled(cfg: deepseek.RequestConfig) -> bool {
+    match cfg.effort.clone() {
+        .Some(e) => {
+            if e == "off" || e == "minimal" {
+                return false
+            }
+        },
+        .None => (),
+    }
+    match cfg.thinking.clone() {
+        .Some(t) => {
+            if t == "disabled" {
+                return false
+            }
+            if t == "enabled" {
+                return true
+            }
+        },
+        .None => (),
+    }
+    match cfg.effort.clone() {
+        .Some(e) => e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max",
+        .None => false,
+    }
+}
+
+pub fn deepseek.build_anthropic_request(
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> str fails { std.Malformed } {
+    let max_tokens: u64 = match cfg.max_tokens {
+        .Some(n) => n,
+        .None => 8192u64,
+    }
+    let out: str = "{\"model\":"
+    out.push(wire.json_string(cfg.model)?)
+    out.push(",\"max_tokens\":")
+    out.push_u64(max_tokens)
+    let system: str = deepseek.extract_system(messages.clone())
+    if system.len() > 0u64 {
+        out.push(",\"system\":")
+        out.push(wire.json_string(system)?)
+    }
+    out.push(",\"messages\":[")
+    let first_msg: bool = true
+    let pending: str = ""
+    let has_pending: bool = false
+    for i in 0u64..messages.len() {
+        let m: wire.WireMessage = messages.get_cloned(i) ?? wire.WireMessage {}
+        if m.role == "tool" {
+            if has_pending {
+                pending.push(",")
+            }
+            pending.push("{\"type\":\"tool_result\",\"tool_use_id\":")
+            pending.push(wire.json_string(m.tool_call_id)?)
+            let body: str = if m.content.len() == 0u64 { "(no output)" } else { m.content.clone() }
+            pending.push(",\"content\":")
+            pending.push(wire.json_string(body)?)
+            pending.push("}")
+            has_pending = true
+            continue
+        }
+        if m.role == "system" || m.role == "developer" {
+            continue
+        }
+        if has_pending {
+            if !first_msg {
+                out.push(",")
+            }
+            out.push("{\"role\":\"user\",\"content\":[")
+            out.push(pending.clone())
+            out.push("]}")
+            first_msg = false
+            pending = ""
+            has_pending = false
+        }
+        if !first_msg {
+            out.push(",")
+        }
+        if m.role == "assistant" {
+            out.push("{\"role\":\"assistant\",\"content\":[")
+            let first_block: bool = true
+            // Reasoning replay omitted (no signature stored): see header.
+            if m.content.len() > 0u64 {
+                out.push("{\"type\":\"text\",\"text\":")
+                out.push(wire.json_string(m.content)?)
+                out.push("}")
+                first_block = false
+            }
+            for j in 0u64..m.tool_calls.len() {
+                let c: wire.ToolCall = m.tool_calls.get_cloned(j) ?? wire.ToolCall {}
+                if !first_block {
+                    out.push(",")
+                }
+                out.push("{\"type\":\"tool_use\",\"id\":")
+                out.push(wire.json_string(c.id)?)
+                out.push(",\"name\":")
+                out.push(wire.json_string(c.name)?)
+                out.push(",\"input\":")
+                out.push(if c.arguments.len() > 0u64 { c.arguments.clone() } else { "{}".clone() })
+                out.push("}")
+                first_block = false
+            }
+            if first_block {
+                out.push("{\"type\":\"text\",\"text\":")
+                out.push(wire.json_string(m.content)?)
+                out.push("}")
+            }
+            out.push("]}")
+        } else {
+            out.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+            out.push(wire.json_string(m.content)?)
+            out.push("}]}")
+        }
+        first_msg = false
+    }
+    if has_pending {
+        if !first_msg {
+            out.push(",")
+        }
+        out.push("{\"role\":\"user\",\"content\":[")
+        out.push(pending.clone())
+        out.push("]}")
+    }
+    out.push("],\"stream\":true")
+    if deepseek.anthropic_thinking_enabled(cfg.clone()) {
+        let effort_name: str = match cfg.effort.clone() {
+            .Some(e) => e,
+            .None => "high".clone(),
+        }
+        out.push(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+        out.push_u64(deepseek.anthropic_budget(effort_name, max_tokens))
+        out.push("}")
+    }
+    if tools.len() > 0u64 {
+        out.push(",\"tools\":[")
+        for i in 0u64..tools.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let t: wire.ToolSpec = tools.get_cloned(i) ?? wire.ToolSpec {}
+            out.push("{\"name\":")
+            out.push(wire.json_string(t.name)?)
+            out.push(",\"description\":")
+            out.push(wire.json_string(t.description)?)
+            out.push(",\"input_schema\":")
+            out.push(t.parameters.clone())
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn deepseek.build_responses_request(
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> str fails { std.Malformed } {
+    let out: str = "{\"model\":"
+    out.push(wire.json_string(cfg.model)?)
+    let instructions: str = deepseek.extract_system(messages.clone())
+    if instructions.len() > 0u64 {
+        out.push(",\"instructions\":")
+        out.push(wire.json_string(instructions)?)
+    }
+    out.push(",\"input\":[")
+    let first_item: bool = true
+    for i in 0u64..messages.len() {
+        let m: wire.WireMessage = messages.get_cloned(i) ?? wire.WireMessage {}
+        if m.role == "system" || m.role == "developer" {
+            continue
+        }
+        if m.role == "tool" {
+            if !first_item {
+                out.push(",")
+            }
+            out.push("{\"type\":\"function_call_output\",\"call_id\":")
+            out.push(wire.json_string(m.tool_call_id)?)
+            let body: str = if m.content.len() == 0u64 { "(no output)" } else { m.content.clone() }
+            out.push(",\"output\":")
+            out.push(wire.json_string(body)?)
+            out.push("}")
+            first_item = false
+        } else if m.role == "assistant" {
+            // Reasoning items omitted on replay (no item id stored): see header.
+            if m.content.len() > 0u64 {
+                if !first_item {
+                    out.push(",")
+                }
+                out.push("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+                out.push(wire.json_string(m.content)?)
+                out.push("}]}")
+                first_item = false
+            }
+            for j in 0u64..m.tool_calls.len() {
+                let c: wire.ToolCall = m.tool_calls.get_cloned(j) ?? wire.ToolCall {}
+                if !first_item {
+                    out.push(",")
+                }
+                out.push("{\"type\":\"function_call\",\"call_id\":")
+                out.push(wire.json_string(c.id)?)
+                out.push(",\"name\":")
+                out.push(wire.json_string(c.name)?)
+                out.push(",\"arguments\":")
+                out.push(wire.json_string(c.arguments)?)
+                out.push("}")
+                first_item = false
+            }
+        } else {
+            if !first_item {
+                out.push(",")
+            }
+            out.push("{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
+            out.push(wire.json_string(m.content)?)
+            out.push("}]}")
+            first_item = false
+        }
+    }
+    out.push("],\"stream\":true")
+    match cfg.effort.clone() {
+        .Some(e) => {
+            let folded: str = deepseek.fold_effort(e)
+            if folded.len() > 0u64 {
+                out.push(",\"reasoning\":{\"effort\":")
+                out.push(wire.json_string(folded)?)
+                out.push("}")
+            }
+        },
+        .None => (),
+    }
+    match cfg.max_tokens {
+        .Some(n) => {
+            out.push(",\"max_output_tokens\":")
+            out.push_u64(n)
+        },
+        .None => (),
+    }
+    if tools.len() > 0u64 {
+        out.push(",\"tools\":[")
+        for i in 0u64..tools.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let t: wire.ToolSpec = tools.get_cloned(i) ?? wire.ToolSpec {}
+            out.push("{\"type\":\"function\",\"name\":")
+            out.push(wire.json_string(t.name)?)
+            out.push(",\"description\":")
+            out.push(wire.json_string(t.description)?)
+            out.push(",\"parameters\":")
+            out.push(t.parameters.clone())
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// Request-build seam: match on flavor. deepseek delegates to the
+/// historic builder so its bytes never change.
+pub fn deepseek.build_request_for(
+    cfg: deepseek.RequestConfig,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> str fails { std.Malformed } {
+    if cfg.flavor == "anthropic" {
+        return deepseek.build_anthropic_request(cfg, messages, tools)?
+    }
+    if cfg.flavor == "responses" {
+        return deepseek.build_responses_request(cfg, messages, tools)?
+    }
+    if cfg.flavor == "openai" {
+        return deepseek.build_openai_request(cfg, messages, tools)?
+    }
+    deepseek.build_request(cfg, messages, tools)?
+}
+
+/// Anthropic SSE translator state. Framing note: the SSE parser drops
+/// `event:` lines (src/wire/sse.blood is out of this phase's write
+/// scope), but every Anthropic data payload carries its own `type`
+/// field, so dispatch on payload type here in the translation layer.
+/// The terminal event is message_stop (st.terminal); the transport
+/// requires it instead of [DONE] for this flavor.
+pub struct deepseek.AnthropicState {
+    pub tool_ids: Vec<str> = Vec.new(),
+    pub tool_names: Vec<str> = Vec.new(),
+    pub block_indexes: Vec<u64> = Vec.new(),
+    pub seed_input: u64 = 0u64,
+    pub seed_cache_read: u64 = 0u64,
+    pub seed_cache_write: u64 = 0u64,
+    pub finish_seen: bool = false,
+    pub terminal: bool = false,
+}
+
+priv fn anthropic_usage_chunk(st: deepseek.AnthropicState, u: std.json.Value) -> wire.Chunk {
+    let input: u64 = match anum(u.clone(), "input_tokens") {
+        .Some(n) => n,
+        .None => st.seed_input,
+    }
+    let cache_read: u64 = match anum(u.clone(), "cache_read_input_tokens") {
+        .Some(n) => n,
+        .None => st.seed_cache_read,
+    }
+    let cache_write: u64 = match anum(u.clone(), "cache_creation_input_tokens") {
+        .Some(n) => n,
+        .None => st.seed_cache_write,
+    }
+    wire.Chunk {
+        kind: "usage",
+        input_tokens: input,
+        output_tokens: anum_or(u, "output_tokens", 0u64),
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+    }
+}
+
+pub fn deepseek.AnthropicState.translate(mut st: deepseek.AnthropicState, payload: str) -> Vec<wire.Chunk> fails { wire.SseError } {
+    let chunks: Vec<wire.Chunk> = Vec.new()
+    let root: std.json.Value = deepseek.adecode(payload)?
+    let typ: str = match deepseek.aopt_str(root.clone(), "type") {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    if typ == "message_start" {
+        match deepseek.aget(root.clone(), "message") {
+            .Some(msg) => match deepseek.aget(msg, "usage") {
+                .Some(u) => {
+                    st.seed_input = deepseek.anum_or(u.clone(), "input_tokens", 0u64)
+                    st.seed_cache_read = deepseek.anum_or(u.clone(), "cache_read_input_tokens", 0u64)
+                    st.seed_cache_write = deepseek.anum_or(u.clone(), "cache_creation_input_tokens", 0u64)
+                    chunks.push(deepseek.anthropic_usage_chunk(st.clone(), u))
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    } else if typ == "content_block_start" {
+        let idx: u64 = deepseek.anum_or(root.clone(), "index", 0u64)
+        match deepseek.aget(root.clone(), "content_block") {
+            .Some(cb) => {
+                let ctype: str = match deepseek.aopt_str(cb.clone(), "type") {
+                    .Some(s) => s,
+                    .None => "".clone(),
+                }
+                if ctype == "tool_use" {
+                    let id_str: str = match deepseek.aopt_str(cb.clone(), "id") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    let name_str: str = match deepseek.aopt_str(cb.clone(), "name") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    st.tool_ids.push(id_str.clone())
+                    st.tool_names.push(name_str.clone())
+                    st.block_indexes.push(idx)
+                    chunks.push(wire.Chunk { kind: "tool_delta", tool_index: idx, tool_id: id_str, tool_name: name_str })
+                } else if ctype == "text" {
+                    match deepseek.aopt_str(cb, "text") {
+                        .Some(s) => chunks.push(wire.Chunk { kind: "text", text: s }),
+                        .None => (),
+                    }
+                } else if ctype == "thinking" {
+                    match deepseek.aopt_str(cb, "thinking") {
+                        .Some(s) => chunks.push(wire.Chunk { kind: "reasoning", text: s }),
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    } else if typ == "content_block_delta" {
+        let idx: u64 = deepseek.anum_or(root.clone(), "index", 0u64)
+        match deepseek.aget(root, "delta") {
+            .Some(delta) => {
+                let dtype: str = match deepseek.aopt_str(delta.clone(), "type") {
+                    .Some(s) => s,
+                    .None => "".clone(),
+                }
+                if dtype == "text_delta" {
+                    match deepseek.aopt_str(delta.clone(), "text") {
+                        .Some(s) => chunks.push(wire.Chunk { kind: "text", text: s }),
+                        .None => (),
+                    }
+                } else if dtype == "thinking_delta" {
+                    match deepseek.aopt_str(delta.clone(), "thinking") {
+                        .Some(s) => chunks.push(wire.Chunk { kind: "reasoning", text: s }),
+                        .None => (),
+                    }
+                } else if dtype == "input_json_delta" {
+                    match deepseek.aopt_str(delta.clone(), "partial_json") {
+                        .Some(s) => chunks.push(wire.Chunk { kind: "tool_delta", tool_index: idx, tool_args_fragment: s }),
+                        .None => chunks.push(wire.Chunk { kind: "tool_delta", tool_index: idx }),
+                    }
+                } else if dtype == "signature_delta" {
+                    match deepseek.aopt_str(delta, "signature") {
+                        .Some(s) => chunks.push(wire.Chunk { kind: "reasoning", signature: s }),
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    } else if typ == "message_delta" {
+        match deepseek.aget(root.clone(), "delta") {
+            .Some(delta) => match deepseek.aopt_str(delta, "stop_reason") {
+                .Some(sr) => {
+                    if sr.len() > 0u64 {
+                        chunks.push(wire.Chunk { kind: "finish", finish_reason: sr })
+                        st.finish_seen = true
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        match deepseek.aget(root, "usage") {
+            .Some(u) => chunks.push(deepseek.anthropic_usage_chunk(st.clone(), u)),
+            .None => (),
+        }
+    } else if typ == "message_stop" {
+        st.terminal = true
+        if !st.finish_seen {
+            if st.tool_ids.len() > 0u64 {
+                chunks.push(wire.Chunk { kind: "finish", finish_reason: "tool_use" })
+            } else {
+                chunks.push(wire.Chunk { kind: "finish", finish_reason: "end_turn" })
+            }
+            st.finish_seen = true
+        }
+    } else if typ == "error" {
+        let msg: str = match deepseek.aget(root.clone(), "error") {
+            .Some(ev) => match deepseek.aopt_str(ev.clone(), "message") {
+                .Some(s) => s,
+                .None => match deepseek.aopt_str(ev, "type") {
+                    .Some(s) => s,
+                    .None => "anthropic stream error".clone(),
+                },
+            },
+            .None => "anthropic stream error".clone(),
+        }
+        chunks.push(wire.Chunk { kind: "error", text: msg })
+    }
+    chunks
+}
+
+/// Responses SSE translator state, keyed by output_index. The SSE
+/// `event:` line is dropped by the parser; every payload carries its
+/// own `type`. Terminal event is response.completed (st.terminal).
+pub struct deepseek.ResponsesState {
+    pub indexes: Vec<u64> = Vec.new(),
+    pub item_ids: Vec<str> = Vec.new(),
+    pub call_ids: Vec<str> = Vec.new(),
+    pub call_names: Vec<str> = Vec.new(),
+    pub finish_seen: bool = false,
+    pub terminal: bool = false,
+}
+
+priv fn responses_usage_chunk(u: std.json.Value) -> wire.Chunk {
+    let cached: u64 = deepseek.fnum_in(u.clone(), "input_tokens_details", "cached_tokens")
+    let input_total: u64 = deepseek.anum_or(u.clone(), "input_tokens", 0u64)
+    let output: u64 = deepseek.anum_or(u.clone(), "output_tokens", 0u64)
+    let total: Option<u64> = Option.None
+    match deepseek.anum(u.clone(), "total_tokens") {
+        .Some(wire_total) => {
+            if wire_total >= input_total && wire_total - input_total == output {
+                total = Option.Some { value: wire_total }
+            }
+        },
+        .None => (),
+    }
+    wire.Chunk {
+        kind: "usage",
+        input_tokens: if cached > input_total { 0u64 } else { input_total - cached },
+        output_tokens: output,
+        cache_read_tokens: cached,
+        reasoning_tokens: deepseek.fnum_in(u, "output_tokens_details", "reasoning_tokens"),
+        total_tokens: total,
+    }
+}
+
+priv fn responses_index(st: deepseek.ResponsesState, root: std.json.Value) -> u64 {
+    match deepseek.anum(root.clone(), "output_index") {
+        .Some(n) => return n,
+        .None => (),
+    }
+    let item_id: str = match deepseek.aopt_str(root, "item_id") {
+        .Some(s) => s,
+        .None => return 0u64,
+    }
+    for j in 0u64..st.item_ids.len() {
+        if (st.item_ids.get_cloned(j) ?? "").clone() == item_id {
+            return st.indexes.get_cloned(j) ?? 0u64
+        }
+    }
+    0u64
+}
+
+pub fn deepseek.ResponsesState.translate(mut st: deepseek.ResponsesState, payload: str) -> Vec<wire.Chunk> fails { wire.SseError } {
+    let chunks: Vec<wire.Chunk> = Vec.new()
+    let root: std.json.Value = deepseek.adecode(payload)?
+    let typ: str = match deepseek.aopt_str(root.clone(), "type") {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    if typ == "response.output_text.delta" {
+        match deepseek.aopt_str(root.clone(), "delta") {
+            .Some(s) => chunks.push(wire.Chunk { kind: "text", text: s }),
+            .None => (),
+        }
+    } else if typ == "response.reasoning_summary_text.delta" || typ == "response.reasoning_text.delta" {
+        match deepseek.aopt_str(root.clone(), "delta") {
+            .Some(s) => chunks.push(wire.Chunk { kind: "reasoning", text: s }),
+            .None => (),
+        }
+    } else if typ == "response.output_item.added" {
+        let idx: u64 = deepseek.anum_or(root.clone(), "output_index", 0u64)
+        match deepseek.aget(root.clone(), "item") {
+            .Some(item) => {
+                let itype: str = match deepseek.aopt_str(item.clone(), "type") {
+                    .Some(s) => s,
+                    .None => "".clone(),
+                }
+                if itype == "function_call" {
+                    let call_id: str = match deepseek.aopt_str(item.clone(), "call_id") {
+                        .Some(s) => s,
+                        .None => match deepseek.aopt_str(item.clone(), "id") {
+                            .Some(s) => s,
+                            .None => "".clone(),
+                        },
+                    }
+                    let name_str: str = match deepseek.aopt_str(item.clone(), "name") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    let item_id: str = match deepseek.aopt_str(item, "id") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    st.indexes.push(idx)
+                    st.item_ids.push(item_id)
+                    st.call_ids.push(call_id.clone())
+                    st.call_names.push(name_str.clone())
+                    chunks.push(wire.Chunk { kind: "tool_delta", tool_index: idx, tool_id: call_id, tool_name: name_str })
+                }
+            },
+            .None => (),
+        }
+    } else if typ == "response.function_call_arguments.delta" {
+        let idx: u64 = deepseek.responses_index(st.clone(), root.clone())
+        match deepseek.aopt_str(root.clone(), "delta") {
+            .Some(s) => chunks.push(wire.Chunk { kind: "tool_delta", tool_index: idx, tool_args_fragment: s }),
+            .None => (),
+        }
+    } else if typ == "response.completed" || typ == "response.incomplete" {
+        st.terminal = true
+        match deepseek.aget(root.clone(), "response") {
+            .Some(resp) => {
+                match deepseek.aget(resp.clone(), "usage") {
+                    .Some(u) => chunks.push(deepseek.responses_usage_chunk(u)),
+                    .None => (),
+                }
+                if !st.finish_seen {
+                    let status: str = match deepseek.aopt_str(resp.clone(), "status") {
+                        .Some(s) => s,
+                        .None => "".clone(),
+                    }
+                    if status == "incomplete" || typ == "response.incomplete" {
+                        chunks.push(wire.Chunk { kind: "finish", finish_reason: "length" })
+                    } else if st.call_ids.len() > 0u64 {
+                        chunks.push(wire.Chunk { kind: "finish", finish_reason: "tool_calls" })
+                    } else {
+                        chunks.push(wire.Chunk { kind: "finish", finish_reason: "stop" })
+                    }
+                    st.finish_seen = true
+                }
+            },
+            .None => {
+                if !st.finish_seen {
+                    chunks.push(wire.Chunk { kind: "finish", finish_reason: "stop" })
+                    st.finish_seen = true
+                }
+            },
+        }
+    } else if typ == "response.failed" {
+        st.terminal = true
+        let msg: str = match deepseek.aget(root.clone(), "response") {
+            .Some(resp) => match deepseek.aget(resp, "error") {
+                .Some(ev) => match deepseek.aopt_str(ev.clone(), "message") {
+                    .Some(s) => s,
+                    .None => match deepseek.aopt_str(ev, "code") {
+                        .Some(s) => s,
+                        .None => "response failed".clone(),
+                    },
+                },
+                .None => "response failed".clone(),
+            },
+            .None => "response failed".clone(),
+        }
+        chunks.push(wire.Chunk { kind: "error", text: msg })
+    } else if typ == "error" {
+        let msg: str = match deepseek.aopt_str(root.clone(), "message") {
+            .Some(s) => s,
+            .None => match deepseek.aopt_str(root.clone(), "code") {
+                .Some(s) => s,
+                .None => "stream error".clone(),
+            },
+        }
+        chunks.push(wire.Chunk { kind: "error", text: msg })
+    }
+    chunks
+}
+
+test "openai generic builder omits thinking and reasoning_content" {
+    let cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "gpt-x", flavor: "openai", provider_name: "openai" }
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "assistant", content: "hi", reasoning: Option.Some { value: "secret" } })
+    let body: str = deepseek.build_request_for(cfg.clone(), msgs, Vec.new())?
+    assert !body.contains("thinking")
+    assert !body.contains("reasoning_content")
+    assert !body.contains("reasoning_effort")
+    assert body.contains("\"stream_options\":{\"include_usage\":true}")
+    let eff: deepseek.RequestConfig = deepseek.RequestConfig { model: "gpt-x", flavor: "openai", effort: Option.Some { value: "max" } }
+    let body2: str = deepseek.build_request_for(eff, Vec.new(), Vec.new())?
+    assert body2.contains("\"reasoning_effort\":\"xhigh\"")
+}
+
+test "anthropic builder extracts system, groups tool results, defaults max_tokens" {
+    let cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "claude-x", flavor: "anthropic" }
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "be brief" })
+    msgs.push(wire.WireMessage { role: "user", content: "hi" })
+    let call: wire.ToolCall = wire.ToolCall { index: 0u64, id: "toolu_1", name: "read", arguments: "{\"path\":\"a\"}" }
+    let calls: Vec<wire.ToolCall> = Vec.new()
+    calls.push(call)
+    msgs.push(wire.WireMessage { role: "assistant", content: "", reasoning: Option.Some { value: "thinking text" }, tool_calls: calls })
+    msgs.push(wire.WireMessage { role: "tool", content: "file body", tool_call_id: "toolu_1" })
+    let body: str = deepseek.build_request_for(cfg, msgs, Vec.new())?
+    assert body.contains("\"max_tokens\":8192")
+    assert body.contains("\"system\":\"be brief\"")
+    assert !body.contains("\"role\":\"system\"")
+    assert body.contains("\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}")
+    assert body.contains("\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"file body\"")
+    // Reasoning is dropped on anthropic replay (no signature stored).
+    assert !body.contains("thinking text")
+    assert body.contains("\"stream\":true")
+}
+
+test "anthropic builder thinking budget clamps below max_tokens" {
+    let cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "m", flavor: "anthropic", effort: Option.Some { value: "high" }, max_tokens: Option.Some { value: 4096u64 } }
+    let body: str = deepseek.build_request_for(cfg, Vec.new(), Vec.new())?
+    assert body.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":3072}")
+}
+
+test "responses builder extracts instructions and flattens tools" {
+    let cfg: deepseek.RequestConfig = deepseek.RequestConfig { model: "gpt-x", flavor: "responses", effort: Option.Some { value: "max" } }
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "be brief" })
+    msgs.push(wire.WireMessage { role: "user", content: "hi" })
+    let call: wire.ToolCall = wire.ToolCall { index: 0u64, id: "call_9", name: "read", arguments: "{}" }
+    let calls: Vec<wire.ToolCall> = Vec.new()
+    calls.push(call)
+    msgs.push(wire.WireMessage { role: "assistant", content: "", reasoning: Option.Some { value: "hidden" }, tool_calls: calls })
+    msgs.push(wire.WireMessage { role: "tool", content: "out", tool_call_id: "call_9" })
+    let tools: Vec<wire.ToolSpec> = Vec.new()
+    tools.push(wire.ToolSpec { name: "read", description: "read files", parameters: "{\"type\":\"object\"}" })
+    let body: str = deepseek.build_request_for(cfg, msgs, tools)?
+    assert body.contains("\"instructions\":\"be brief\"")
+    assert body.contains("\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"read\",\"arguments\":\"{}\"")
+    assert body.contains("\"type\":\"function_call_output\",\"call_id\":\"call_9\",\"output\":\"out\"")
+    assert body.contains("\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"description\":\"read files\",\"parameters\":{\"type\":\"object\"}}]")
+    assert body.contains("\"reasoning\":{\"effort\":\"xhigh\"}")
+    // Reasoning items are dropped on responses replay (no item id stored).
+    assert !body.contains("hidden")
+}
+
+test "url_for and auth headers per flavor" {
+    assert deepseek.url_for("https://api.deepseek.com", "deepseek") == "https://api.deepseek.com/chat/completions"
+    assert deepseek.url_for("https://api.anthropic.com/v1/", "anthropic") == "https://api.anthropic.com/v1/messages"
+    assert deepseek.url_for("", "anthropic") == "https://api.anthropic.com/v1/messages"
+    assert deepseek.url_for("https://api.openai.com/v1", "responses") == "https://api.openai.com/v1/responses"
+    let anth: str = deepseek.build_curl_config_for("anthropic", "sk-ant", "https://api.anthropic.com/v1/messages", "/tmp/x/body.json")
+    assert anth.contains("x-api-key: sk-ant")
+    assert anth.contains("anthropic-version: 2023-06-01")
+    assert !anth.contains("Bearer")
+    let ds: str = deepseek.build_curl_config_for("deepseek", "sk-ds", "https://api.deepseek.com/chat/completions", "/tmp/x/body.json")
+    assert ds.contains("Authorization: Bearer sk-ds")
+    assert !ds.contains("x-api-key")
+}
+
+test "anthropic translator assembles text thinking tool use and usage" {
+    let st: deepseek.AnthropicState = deepseek.AnthropicState {}
+    let a: wire.Assembler = wire.Assembler.new()
+    let _ = a.apply_chunks(st.translate("{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"why \"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"not\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_stop\",\"index\":0}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.blood\\\"}\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"content_block_stop\",\"index\":1}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":33}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"message_stop\"}")?)?
+    assert st.terminal
+    let done: wire.Assembled = a.finish()?
+    assert done.reasoning == "why not"
+    assert done.calls.len() == 1u64
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "toolu_1"
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).arguments == "{\"path\":\"a.blood\"}"
+    assert done.finish is wire.FinishKind.ToolCalls
+    let u: wire.Usage = done.usage ?? wire.Usage {}
+    assert u.input_tokens == 50u64
+    assert u.cache_read_tokens == 10u64
+    assert u.cache_write_tokens == 5u64
+    assert u.output_tokens == 33u64
+}
+
+test "responses translator assembles reasoning text function call and usage" {
+    let st: deepseek.ResponsesState = deepseek.ResponsesState {}
+    let a: wire.Assembler = wire.Assembler.new()
+    let _ = a.apply_chunks(st.translate("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"think\"}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_7\",\"name\":\"read\"}}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\"}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"\\\"b.blood\\\"}\"}")?)?
+    let _ = a.apply_chunks(st.translate("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":80,\"output_tokens\":12,\"total_tokens\":92,\"input_tokens_details\":{\"cached_tokens\":30},\"output_tokens_details\":{\"reasoning_tokens\":4}}}}")?)?
+    assert st.terminal
+    let done: wire.Assembled = a.finish()?
+    assert done.reasoning == "think"
+    assert done.calls.len() == 1u64
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "call_7"
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).name == "read"
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).arguments == "{\"path\":\"b.blood\"}"
+    assert done.finish is wire.FinishKind.ToolCalls
+    let u: wire.Usage = done.usage ?? wire.Usage {}
+    assert u.input_tokens == 50u64
+    assert u.cache_read_tokens == 30u64
+    assert u.output_tokens == 12u64
+    assert u.reasoning_tokens == 4u64
+    assert u.total_tokens == Option.Some { value: 92u64 }
+}
+
+test "anthropic and responses error events become error chunks" {
+    let ast: deepseek.AnthropicState = deepseek.AnthropicState {}
+    let ach: Vec<wire.Chunk> = ast.translate("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"too busy\"}}")?
+    assert ach.len() == 1u64
+    assert (ach.get_cloned(0u64) ?? wire.Chunk {}).kind == "error"
+    assert (ach.get_cloned(0u64) ?? wire.Chunk {}).text == "too busy"
+    let rst: deepseek.ResponsesState = deepseek.ResponsesState {}
+    let rch: Vec<wire.Chunk> = rst.translate("{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\",\"code\":\"server_error\"}}}")?
+    assert rch.len() == 1u64
+    assert (rch.get_cloned(0u64) ?? wire.Chunk {}).kind == "error"
+    assert (rch.get_cloned(0u64) ?? wire.Chunk {}).text == "boom"
+}

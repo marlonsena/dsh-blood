@@ -1,0 +1,333 @@
+/// Phase 4 multi-provider v1 config + selection (docs/SPIKE-providers.md
+/// §2.2-2.3). ProviderCfg is the one config struct; flavor dispatch lives
+/// in provider-deepseek/flavors.blood (request build + SSE translation)
+/// and in transport.blood (URL/auth). The credential VALUE is resolved by
+/// the caller exactly as today; ProviderCfg.api_key_env is only the env
+/// NAME the transport drops from the curl child environment.
+///
+/// Selection contract (env only, no settings change):
+///   DSH_BLOOD_PROVIDER=deepseek|openai|anthropic|responses wins.
+///   Legacy DSH_BLOOD_WIRE=openai|deepseek is honored when PROVIDER is
+///   unset (openai -> "openai", anything else non-empty -> normalized
+///   provider-style unless it is the old deepseek marker).
+///   Unset: "deepseek" when base_url contains "deepseek", else "openai".
+/// The recorded provider name is the flavor string itself.
+namespace provider
+
+pub struct provider.ProviderCfg {
+    pub flavor: str = "deepseek",
+    pub name: str = "deepseek",
+    pub base_url: str = "",
+    pub api_key_env: str = "DEEPSEEK_API_KEY",
+    pub model: str = "",
+    pub effort: Option<str> = Option.None,
+    pub thinking: Option<str> = Option.None,
+    pub max_tokens: Option<u64> = Option.None,
+}
+
+/// Normalized chunk mirror at the provider layer (same fields as
+/// wire.Chunk, which the accumulator consumes). Translators in
+/// flavors.blood produce wire.Chunk; provider-level consumers use this
+/// shape via the conversion helpers below.
+pub struct provider.Chunk {
+    pub kind: str = "",
+    pub text: str = "",
+    pub tool_index: u64 = 0u64,
+    pub tool_id: str = "",
+    pub tool_name: str = "",
+    pub tool_args_fragment: str = "",
+    pub finish_reason: str = "",
+    pub signature: str = "",
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cache_read_tokens: u64 = 0u64,
+    pub cache_write_tokens: u64 = 0u64,
+    pub reasoning_tokens: u64 = 0u64,
+    pub total_tokens: Option<u64> = Option.None,
+}
+
+pub fn provider.chunk_from_wire(c: wire.Chunk) -> provider.Chunk {
+    provider.Chunk {
+        kind: c.kind.clone(),
+        text: c.text.clone(),
+        tool_index: c.tool_index,
+        tool_id: c.tool_id.clone(),
+        tool_name: c.tool_name.clone(),
+        tool_args_fragment: c.tool_args_fragment.clone(),
+        finish_reason: c.finish_reason.clone(),
+        signature: c.signature.clone(),
+        input_tokens: c.input_tokens,
+        output_tokens: c.output_tokens,
+        cache_read_tokens: c.cache_read_tokens,
+        cache_write_tokens: c.cache_write_tokens,
+        reasoning_tokens: c.reasoning_tokens,
+        total_tokens: c.total_tokens,
+    }
+}
+
+pub fn provider.wire_from_chunk(c: provider.Chunk) -> wire.Chunk {
+    wire.Chunk {
+        kind: c.kind.clone(),
+        text: c.text.clone(),
+        tool_index: c.tool_index,
+        tool_id: c.tool_id.clone(),
+        tool_name: c.tool_name.clone(),
+        tool_args_fragment: c.tool_args_fragment.clone(),
+        finish_reason: c.finish_reason.clone(),
+        signature: c.signature.clone(),
+        input_tokens: c.input_tokens,
+        output_tokens: c.output_tokens,
+        cache_read_tokens: c.cache_read_tokens,
+        cache_write_tokens: c.cache_write_tokens,
+        reasoning_tokens: c.reasoning_tokens,
+        total_tokens: c.total_tokens,
+    }
+}
+
+priv fn normalize_flavor(v: str) -> str {
+    if v == "deepseek" {
+        return "deepseek".clone()
+    }
+    if v == "anthropic" {
+        return "anthropic".clone()
+    }
+    if v == "responses" {
+        return "responses".clone()
+    }
+    // openai | openai-chat | chat | anything unrecognized: the generic
+    // completions flavor is the lenient fallback (never send DeepSeek
+    // thinking fields to an endpoint we did not positively identify).
+    "openai".clone()
+}
+
+/// Flavor selection over raw env values (pure; the agent reads the env).
+pub fn provider.select_flavor(provider_env: Option<str>, wire_env: Option<str>, base_url: str) -> str {
+    match provider_env.clone() {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                return provider.normalize_flavor(v)
+            }
+        },
+        .None => (),
+    }
+    match wire_env.clone() {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                if v == "deepseek" {
+                    return "deepseek".clone()
+                }
+                return provider.normalize_flavor(v)
+            }
+        },
+        .None => (),
+    }
+    if base_url.contains("deepseek") {
+        return "deepseek".clone()
+    }
+    "openai".clone()
+}
+
+/// Full cfg construction from (flavor envs, base_url, model, credential
+/// env name). Defaults preserve today's agent behavior: deepseek gets
+/// thinking=enabled + effort=high; every other flavor omits both unless
+/// the caller overrides the fields afterwards.
+pub fn provider.cfg_for(
+    provider_env: Option<str>,
+    wire_env: Option<str>,
+    base_url: str,
+    model: str,
+    api_key_env: str,
+) -> provider.ProviderCfg {
+    let flavor: str = provider.select_flavor(provider_env, wire_env, base_url.clone())
+    let deepseek_wire: bool = flavor == "deepseek"
+    provider.ProviderCfg {
+        flavor: flavor.clone(),
+        name: flavor,
+        base_url: base_url.clone(),
+        api_key_env: api_key_env.clone(),
+        model: model.clone(),
+        effort: if deepseek_wire { Option.Some { value: "high" } } else { Option.None },
+        thinking: if deepseek_wire { Option.Some { value: "enabled" } } else { Option.None },
+        max_tokens: Option.None,
+    }
+}
+
+pub fn provider.to_request_config(pcfg: provider.ProviderCfg) -> deepseek.RequestConfig {
+    deepseek.RequestConfig {
+        model: pcfg.model.clone(),
+        thinking: pcfg.thinking.clone(),
+        effort: pcfg.effort.clone(),
+        max_tokens: pcfg.max_tokens,
+        flavor: pcfg.flavor.clone(),
+        provider_name: pcfg.name.clone(),
+        api_key_env: pcfg.api_key_env.clone(),
+    }
+}
+
+pub fn provider.build_request(
+    pcfg: provider.ProviderCfg,
+    messages: Vec<wire.WireMessage>,
+    tools: Vec<wire.ToolSpec>,
+) -> str fails { std.Malformed } {
+    deepseek.build_request_for(provider.to_request_config(pcfg), messages, tools)?
+}
+
+pub fn provider.url_for(pcfg: provider.ProviderCfg) -> str {
+    deepseek.url_for(pcfg.base_url.clone(), pcfg.flavor.clone())
+}
+
+/// Terminal SSE marker per flavor: "[DONE]" for the completions flavors,
+/// the payload-type terminators otherwise (the transport checks the
+/// translator state, this names the contract in one place).
+pub fn provider.terminal_marker(flavor: str) -> str {
+    if flavor == "anthropic" {
+        return "message_stop".clone()
+    }
+    if flavor == "responses" {
+        return "response.completed".clone()
+    }
+    "[DONE]".clone()
+}
+
+/// Completions payload -> provider chunks (deepseek/openai grammar).
+pub fn provider.translate_completions(payload: str) -> Vec<provider.Chunk> fails { wire.SseError } {
+    let wire_chunks: Vec<wire.Chunk> = wire.translate_completions(payload)?
+    let chunks: Vec<provider.Chunk> = Vec.new()
+    for c in wire_chunks {
+        chunks.push(provider.chunk_from_wire(c.clone()))
+    }
+    chunks
+}
+
+test "flavor selection: provider env wins, legacy wire honored, base inference last" {
+    assert provider.select_flavor(Option.Some { value: "anthropic" }, Option.Some { value: "openai" }, "https://api.deepseek.com") == "anthropic"
+    assert provider.select_flavor(Option.Some { value: "responses" }, Option.None, "https://api.deepseek.com") == "responses"
+    assert provider.select_flavor(Option.None, Option.Some { value: "openai" }, "https://api.deepseek.com") == "openai"
+    assert provider.select_flavor(Option.None, Option.Some { value: "deepseek" }, "https://example.test") == "deepseek"
+    assert provider.select_flavor(Option.None, Option.None, "https://api.deepseek.com") == "deepseek"
+    assert provider.select_flavor(Option.None, Option.None, "https://api.openai.com/v1") == "openai"
+    assert provider.select_flavor(Option.Some { value: "" }, Option.None, "https://api.deepseek.com") == "deepseek"
+}
+
+test "cfg_for defaults match the historic agent behavior per flavor" {
+    let ds: provider.ProviderCfg = provider.cfg_for(Option.None, Option.None, "https://api.deepseek.com", "deepseek-v4-flash", "DEEPSEEK_API_KEY")
+    assert ds.flavor == "deepseek"
+    assert ds.name == "deepseek"
+    assert ds.effort == Option.Some { value: "high" }
+    assert ds.thinking == Option.Some { value: "enabled" }
+    let generic: provider.ProviderCfg = provider.cfg_for(Option.None, Option.None, "https://api.openai.com/v1", "gpt-x", "OPENAI_API_KEY")
+    assert generic.flavor == "openai"
+    assert generic.name == "openai"
+    assert generic.effort is Option.None
+    assert generic.thinking is Option.None
+    let anth: provider.ProviderCfg = provider.cfg_for(Option.Some { value: "anthropic" }, Option.None, "", "claude-x", "ANTHROPIC_API_KEY")
+    assert anth.flavor == "anthropic"
+    assert provider.url_for(anth) == "https://api.anthropic.com/v1/messages"
+}
+
+test "provider build_request routes anthropic system extraction" {
+    let pcfg: provider.ProviderCfg = provider.cfg_for(Option.Some { value: "anthropic" }, Option.None, "https://api.anthropic.com/v1", "claude-x", "ANTHROPIC_API_KEY")
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "system", content: "sys" })
+    msgs.push(wire.WireMessage { role: "user", content: "hi" })
+    let body: str = provider.build_request(pcfg, msgs, Vec.new())?
+    assert body.contains("\"system\":\"sys\"")
+    assert body.contains("\"max_tokens\":8192")
+}
+
+test "deepseek provider cfg builds the historic request bytes" {
+    let pcfg: provider.ProviderCfg = provider.cfg_for(Option.None, Option.None, "https://api.deepseek.com", "deepseek-v4-flash", "DEEPSEEK_API_KEY")
+    let rc: deepseek.RequestConfig = provider.to_request_config(pcfg.clone())
+    let msgs: Vec<wire.WireMessage> = Vec.new()
+    msgs.push(wire.WireMessage { role: "user", content: "hi" })
+    let via_provider: str = provider.build_request(pcfg, msgs.clone(), Vec.new())?
+    let direct: str = deepseek.build_request(rc, msgs, Vec.new())?
+    assert via_provider == direct
+    assert via_provider.contains("\"thinking\":{\"type\":\"enabled\"}")
+    assert via_provider.contains("\"reasoning_effort\":\"high\"")
+}
+
+priv fn assert_case(done: wire.Assembled) {
+    assert done.text == "answer"
+    assert done.reasoning == "think"
+    assert done.calls.len() == 1u64
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).name == "read"
+    assert (done.calls.get_cloned(0u64) ?? wire.ToolCall {}).arguments == "{\"path\":\"a\"}"
+    assert done.finish is wire.FinishKind.ToolCalls
+    let u: wire.Usage = done.usage ?? wire.Usage {}
+    assert u.input_tokens == 70u64
+    assert u.output_tokens == 20u64
+    assert u.cache_read_tokens == 30u64
+}
+
+test "same logical stream assembles identically across flavors" {
+    // DeepSeek completions grammar.
+    let da: wire.Assembler = wire.Assembler.new()
+    let pchunks: Vec<provider.Chunk> = provider.translate_completions("{\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}")?
+    assert pchunks.len() == 1u64
+    assert (pchunks.get_cloned(0u64) ?? provider.Chunk {}).kind == "reasoning"
+    for pc in pchunks {
+        let wv: Vec<wire.Chunk> = Vec.new()
+        wv.push(provider.wire_from_chunk(pc.clone()))
+        let _ = da.apply_chunks(wv)?
+    }
+    let _ = da.apply("{\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}")?
+    let _ = da.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}")?
+    let _ = da.apply("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]}}]}")?
+    let _ = da.apply("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_cache_hit_tokens\":30,\"total_tokens\":120}}")?
+    let dcase: wire.Assembled = da.finish()?
+
+    // Anthropic event grammar for the same logical content.
+    let ast: deepseek.AnthropicState = deepseek.AnthropicState {}
+    let aa: wire.Assembler = wire.Assembler.new()
+    let a_events: Vec<str> = Vec.new()
+    a_events.push("{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":70,\"cache_read_input_tokens\":30,\"output_tokens\":1}}}")
+    a_events.push("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}")
+    a_events.push("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}")
+    a_events.push("{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}")
+    a_events.push("{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\"}}")
+    a_events.push("{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}}")
+    a_events.push("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}")
+    a_events.push("{\"type\":\"message_stop\"}")
+    for ev in a_events {
+        let wchunks: Vec<wire.Chunk> = ast.translate(ev.clone())?
+        for wc in wchunks {
+            let pc: provider.Chunk = provider.chunk_from_wire(wc.clone())
+            let one: Vec<wire.Chunk> = Vec.new()
+            one.push(provider.wire_from_chunk(pc))
+            let _ = aa.apply_chunks(one)?
+        }
+    }
+    let acase: wire.Assembled = aa.finish()?
+
+    // Responses typed-event grammar for the same logical content.
+    let rst: deepseek.ResponsesState = deepseek.ResponsesState {}
+    let ra: wire.Assembler = wire.Assembler.new()
+    let r_events: Vec<str> = Vec.new()
+    r_events.push("{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"think\"}")
+    r_events.push("{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"answer\"}")
+    r_events.push("{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_7\",\"name\":\"read\"}}")
+    r_events.push("{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"a\\\"}\"}")
+    r_events.push("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":30}}}}")
+    for ev in r_events {
+        let wchunks: Vec<wire.Chunk> = rst.translate(ev.clone())?
+        for wc in wchunks {
+            let pc: provider.Chunk = provider.chunk_from_wire(wc.clone())
+            let one: Vec<wire.Chunk> = Vec.new()
+            one.push(provider.wire_from_chunk(pc))
+            let _ = ra.apply_chunks(one)?
+        }
+    }
+    let rdone: wire.Assembled = ra.finish()?
+
+    provider.assert_case(dcase.clone())
+    provider.assert_case(acase.clone())
+    provider.assert_case(rdone.clone())
+    // Tool-call ids preserved per flavor.
+    assert (dcase.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "call_1"
+    assert (acase.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "toolu_1"
+    assert (rdone.calls.get_cloned(0u64) ?? wire.ToolCall {}).id == "call_7"
+    assert provider.terminal_marker("anthropic") == "message_stop"
+    assert provider.terminal_marker("responses") == "response.completed"
+    assert provider.terminal_marker("deepseek") == "[DONE]"
+}

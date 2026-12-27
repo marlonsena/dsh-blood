@@ -31,6 +31,7 @@ pub struct wire.Usage {
     pub input_tokens: u64 = 0u64,
     pub output_tokens: u64 = 0u64,
     pub cache_read_tokens: u64 = 0u64,
+    pub cache_write_tokens: u64 = 0u64,
     pub reasoning_tokens: u64 = 0u64,
     pub total_tokens: Option<u64> = Option.None,
 }
@@ -41,9 +42,35 @@ pub enum wire.Delta {
     ToolCall { call: wire.ToolCall },
 }
 
+/// Normalized internal chunk (phase 4 multi-provider): every flavor
+/// translator (completions here, Anthropic/Responses in
+/// src/ai/provider-deepseek/flavors.blood) reduces its wire events to
+/// this shape and the accumulator below consumes only this shape.
+/// `kind` is one of text|reasoning|tool_delta|finish|usage|error.
+/// `finish_reason` keeps the wire spelling (stop|tool_calls|length|
+/// end_turn|max_tokens|...); the accumulator maps it to FinishKind.
+/// Usage fields are disjoint counts (input excludes cache reads).
+pub struct wire.Chunk {
+    pub kind: str = "",
+    pub text: str = "",
+    pub tool_index: u64 = 0u64,
+    pub tool_id: str = "",
+    pub tool_name: str = "",
+    pub tool_args_fragment: str = "",
+    pub finish_reason: str = "",
+    pub signature: str = "",
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cache_read_tokens: u64 = 0u64,
+    pub cache_write_tokens: u64 = 0u64,
+    pub reasoning_tokens: u64 = 0u64,
+    pub total_tokens: Option<u64> = Option.None,
+}
+
 pub struct wire.Assembled {
     pub text: str = "",
     pub reasoning: str = "",
+    pub reasoning_sig: str = "",
     pub calls: Vec<wire.ToolCall> = Vec.new(),
     pub finish: wire.FinishKind = wire.FinishKind.Stop,
     pub usage: Option<wire.Usage> = Option.None,
@@ -158,23 +185,31 @@ priv fn clone_call(c: wire.ToolCall) -> wire.ToolCall {
     wire.ToolCall { index: c.index, id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() }
 }
 
-/// Applies one SSE data payload (not [DONE]). Finish and usage are recorded
-/// as pending and only surface from `finish`.
-pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Delta> fails { wire.SseError } {
-    a.chunks_seen = a.chunks_seen + 1u64
-    if a.chunks_seen > wire.MAX_CHUNKS {
-        fail wire.SseError.Malformed { message: "assembler chunk cap exceeded (1000000 chunks per response)" }
-    }
-    let deltas: Vec<wire.Delta> = Vec.new()
+/// Completions translator (DeepSeek + generic OpenAI-chat share this SSE
+/// grammar): one data payload becomes normalized chunks. Bad JSON and a
+/// missing/invalid tool-call index fail Malformed, exactly as the old
+/// direct apply did; usage and finish_reason become chunks the
+/// accumulator records as pending.
+pub fn wire.translate_completions(payload: str) -> Vec<wire.Chunk> fails { wire.SseError } {
+    let chunks: Vec<wire.Chunk> = Vec.new()
     let root: std.json.Value = try {
         std.json.decode<std.json.Value>(payload)?
     } catch {
         std.json.Bad { .. } => fail wire.SseError.Malformed { message: "malformed JSON chunk payload" },
     }
-    match vget(root, "usage") {
+    match vget(root.clone(), "usage") {
         .Some(u) => {
             if !(u is .Null) {
-                a.pending_usage = Option.Some { value: map_usage(u) }
+                let mu: wire.Usage = map_usage(u)
+                chunks.push(wire.Chunk {
+                    kind: "usage",
+                    input_tokens: mu.input_tokens,
+                    output_tokens: mu.output_tokens,
+                    cache_read_tokens: mu.cache_read_tokens,
+                    cache_write_tokens: mu.cache_write_tokens,
+                    reasoning_tokens: mu.reasoning_tokens,
+                    total_tokens: mu.total_tokens,
+                })
             }
         },
         .None => (),
@@ -182,50 +217,30 @@ pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Del
     let choice: std.json.Value = match vget(root, "choices") {
         .Some(.List { items }) => {
             if items.len() == 0u64 {
-                return deltas
+                return chunks
             }
             items.get(0u64).clone()
         },
-        _ => return deltas,
+        _ => return chunks,
     }
     match vopt_str(choice.clone(), "finish_reason") {
         .Some(fr) => {
             if fr.len() > 0u64 {
-                if fr == "stop" {
-                    a.pending_finish = Option.Some { value: wire.FinishKind.Stop }
-                } else if fr == "tool_calls" {
-                    a.pending_finish = Option.Some { value: wire.FinishKind.ToolCalls }
-                } else if fr == "length" {
-                    a.pending_finish = Option.Some { value: wire.FinishKind.MaxTokens }
-                } else {
-                    fail wire.SseError.Malformed { message: "unknown finish_reason: ${fr}" }
-                }
+                chunks.push(wire.Chunk { kind: "finish", finish_reason: fr })
             }
         },
         .None => (),
     }
     let delta: std.json.Value = match vget(choice, "delta") {
         .Some(d) => d,
-        .None => return deltas,
+        .None => return chunks,
     }
     match vopt_str(delta.clone(), "content") {
-        .Some(text) => {
-            if text.len() > 0u64 {
-                a.acc.text.push(text.clone())
-                a.acc.opened_any = true
-                deltas.push(wire.Delta.Text { text })
-            }
-        },
+        .Some(text) => chunks.push(wire.Chunk { kind: "text", text }),
         .None => (),
     }
     match vopt_str(delta.clone(), "reasoning_content") {
-        .Some(text) => {
-            if text.len() > 0u64 {
-                a.acc.reasoning.push(text.clone())
-                a.acc.opened_any = true
-                deltas.push(wire.Delta.Reasoning { text })
-            }
-        },
+        .Some(text) => chunks.push(wire.Chunk { kind: "reasoning", text }),
         .None => (),
     }
     match vget(delta, "tool_calls") {
@@ -240,20 +255,17 @@ pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Del
                     .Some(n) => n,
                     .None => fail wire.SseError.Malformed { message: "tool_calls delta missing or invalid index" },
                 }
-                let id_opt: Option<str> = match vopt_str(tc.clone(), "id") {
-                    .Some(s) => if s.len() > 0u64 { Option.Some { value: s } } else { Option.None },
-                    .None => Option.None,
+                let id_str: str = ""
+                match vopt_str(tc.clone(), "id") {
+                    .Some(s) => id_str = s,
+                    .None => (),
                 }
-                let name_opt: Option<str> = Option.None
+                let name_str: str = ""
                 let args_frag: str = ""
                 match vget(tc.clone(), "function") {
                     .Some(f) => {
                         match vopt_str(f.clone(), "name") {
-                            .Some(s) => {
-                                if s.len() > 0u64 {
-                                    name_opt = Option.Some { value: s }
-                                }
-                            },
+                            .Some(s) => name_str = s,
                             .None => (),
                         }
                         match vopt_str(f, "arguments") {
@@ -263,64 +275,164 @@ pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Del
                     },
                     .None => (),
                 }
-                // Merge lookup by index (review 3, N1): fast path is the
-                // call sitting at position idx (the normal provider shape:
-                // dense indexes in first-appearance order), verified
-                // against the parallel key vec; otherwise a linear scan of
-                // the u64 keys only. No ToolCall is cloned per comparison,
-                // so a delta costs O(1) key compares in the normal shape
-                // and the scan is bounded by MAX_TOOL_CALLS regardless.
-                let pos: u64 = a.acc.calls.len()
-                if idx < a.call_indexes.len() && (a.call_indexes.get_cloned(idx) ?? 18446744073709551615u64) == idx {
-                    pos = idx
-                } else {
-                    for j in 0u64..a.acc.calls.len() {
-                        if (a.call_indexes.get_cloned(j) ?? 18446744073709551615u64) == idx {
-                            pos = j
-                            break
-                        }
-                    }
-                }
-                if pos == a.acc.calls.len() {
-                    if a.acc.calls.len() >= wire.MAX_TOOL_CALLS {
-                        fail wire.SseError.Malformed { message: "tool call cap exceeded (256 calls per response)" }
-                    }
-                    let fresh: wire.ToolCall = wire.ToolCall {
-                        index: idx,
-                        id: match id_opt {
-                            .Some(s) => s,
-                            .None => "",
-                        },
-                        name: match name_opt {
-                            .Some(s) => s,
-                            .None => "",
-                        },
-                        arguments: args_frag.clone(),
-                    }
-                    a.acc.calls.push(fresh)
-                    a.call_indexes.push(idx)
-                    a.acc.opened_any = true
-                } else {
-                    let cur: wire.ToolCall = a.acc.calls.get_cloned(pos) ?? wire.ToolCall {}
-                    match id_opt {
-                        .Some(s) => cur.id = s,
-                        .None => (),
-                    }
-                    match name_opt {
-                        .Some(s) => cur.name = s,
-                        .None => (),
-                    }
-                    cur.arguments.push(args_frag)
-                    a.acc.calls[pos] = cur
-                    a.acc.opened_any = true
-                }
-                let snap2: wire.ToolCall = clone_call(a.acc.calls.get_cloned(pos) ?? wire.ToolCall {})
-                deltas.push(wire.Delta.ToolCall { call: snap2 })
+                chunks.push(wire.Chunk {
+                    kind: "tool_delta",
+                    tool_index: idx,
+                    tool_id: id_str,
+                    tool_name: name_str,
+                    tool_args_fragment: args_frag,
+                })
             }
         },
         _ => (),
     }
+    chunks
+}
+
+priv fn map_finish_reason(fr: str) -> Option<wire.FinishKind> fails { wire.SseError } {
+    if fr.len() == 0u64 {
+        return Option.None
+    }
+    if fr == "stop" || fr == "end_turn" || fr == "stop_sequence" {
+        return Option.Some { value: wire.FinishKind.Stop }
+    }
+    if fr == "tool_calls" || fr == "tool_use" {
+        return Option.Some { value: wire.FinishKind.ToolCalls }
+    }
+    if fr == "length" || fr == "max_tokens" {
+        return Option.Some { value: wire.FinishKind.MaxTokens }
+    }
+    fail wire.SseError.Malformed { message: "unknown finish_reason: ${fr}" }
+}
+
+/// Neutral accumulator: consumes normalized chunks from any flavor
+/// translator. Tool deltas merge by tool_index ('' id/name unchanged),
+/// finish and usage stay pending until `finish`, error chunks are the
+/// transport's business and are ignored here. With count_each, every
+/// chunk counts against MAX_CHUNKS; without it the caller already
+/// counted the payload (the completions apply path).
+priv fn process_chunks(mut a: wire.Assembler, chunks: Vec<wire.Chunk>, count_each: bool) -> Vec<wire.Delta> fails { wire.SseError } {
+    let deltas: Vec<wire.Delta> = Vec.new()
+    for chunk in chunks {
+        if count_each {
+            a.chunks_seen = a.chunks_seen + 1u64
+            if a.chunks_seen > wire.MAX_CHUNKS {
+                fail wire.SseError.Malformed { message: "assembler chunk cap exceeded (1000000 chunks per response)" }
+            }
+        }
+        let c: wire.Chunk = chunk.clone()
+        if c.kind == "text" {
+            if c.text.len() > 0u64 {
+                a.acc.text.push(c.text.clone())
+                a.acc.opened_any = true
+                deltas.push(wire.Delta.Text { text: c.text })
+            }
+        } else if c.kind == "reasoning" {
+            if c.signature.len() > 0u64 {
+                a.acc.reasoning_sig = c.signature.clone()
+            }
+            if c.text.len() > 0u64 {
+                a.acc.reasoning.push(c.text.clone())
+                a.acc.opened_any = true
+                deltas.push(wire.Delta.Reasoning { text: c.text })
+            }
+        } else if c.kind == "tool_delta" {
+            let idx: u64 = c.tool_index
+            let id_opt: Option<str> = if c.tool_id.len() > 0u64 { Option.Some { value: c.tool_id.clone() } } else { Option.None }
+            let name_opt: Option<str> = if c.tool_name.len() > 0u64 { Option.Some { value: c.tool_name.clone() } } else { Option.None }
+            let args_frag: str = c.tool_args_fragment.clone()
+            // Merge lookup by index (review 3, N1): fast path is the
+            // call sitting at position idx (the normal provider shape:
+            // dense indexes in first-appearance order), verified
+            // against the parallel key vec; otherwise a linear scan of
+            // the u64 keys only. No ToolCall is cloned per comparison,
+            // so a delta costs O(1) key compares in the normal shape
+            // and the scan is bounded by MAX_TOOL_CALLS regardless.
+            let pos: u64 = a.acc.calls.len()
+            if idx < a.call_indexes.len() && (a.call_indexes.get_cloned(idx) ?? 18446744073709551615u64) == idx {
+                pos = idx
+            } else {
+                for j in 0u64..a.acc.calls.len() {
+                    if (a.call_indexes.get_cloned(j) ?? 18446744073709551615u64) == idx {
+                        pos = j
+                        break
+                    }
+                }
+            }
+            if pos == a.acc.calls.len() {
+                if a.acc.calls.len() >= wire.MAX_TOOL_CALLS {
+                    fail wire.SseError.Malformed { message: "tool call cap exceeded (256 calls per response)" }
+                }
+                let fresh: wire.ToolCall = wire.ToolCall {
+                    index: idx,
+                    id: match id_opt {
+                        .Some(s) => s,
+                        .None => "",
+                    },
+                    name: match name_opt {
+                        .Some(s) => s,
+                        .None => "",
+                    },
+                    arguments: args_frag.clone(),
+                }
+                a.acc.calls.push(fresh)
+                a.call_indexes.push(idx)
+                a.acc.opened_any = true
+            } else {
+                let cur: wire.ToolCall = a.acc.calls.get_cloned(pos) ?? wire.ToolCall {}
+                match id_opt {
+                    .Some(s) => cur.id = s,
+                    .None => (),
+                }
+                match name_opt {
+                    .Some(s) => cur.name = s,
+                    .None => (),
+                }
+                cur.arguments.push(args_frag)
+                a.acc.calls[pos] = cur
+                a.acc.opened_any = true
+            }
+            let snap2: wire.ToolCall = clone_call(a.acc.calls.get_cloned(pos) ?? wire.ToolCall {})
+            deltas.push(wire.Delta.ToolCall { call: snap2 })
+        } else if c.kind == "finish" {
+            let mf: Option<wire.FinishKind> = map_finish_reason(c.finish_reason.clone())?
+            match mf {
+                .Some(f) => a.pending_finish = Option.Some { value: f },
+                .None => (),
+            }
+        } else if c.kind == "usage" {
+            a.pending_usage = Option.Some {
+                value: wire.Usage {
+                    input_tokens: c.input_tokens,
+                    output_tokens: c.output_tokens,
+                    cache_read_tokens: c.cache_read_tokens,
+                    cache_write_tokens: c.cache_write_tokens,
+                    reasoning_tokens: c.reasoning_tokens,
+                    total_tokens: c.total_tokens,
+                },
+            }
+        } else {
+            // error and unknown kinds: no accumulator state change.
+        }
+    }
     deltas
+}
+
+/// Accumulator entry for already-translated chunks (any flavor).
+pub fn wire.Assembler.apply_chunks(mut a: wire.Assembler, chunks: Vec<wire.Chunk>) -> Vec<wire.Delta> fails { wire.SseError } {
+    process_chunks(mut a, chunks, true)?
+}
+
+/// Applies one completions SSE data payload (not [DONE]). Finish and usage
+/// are recorded as pending and only surface from `finish`. Byte-identical
+/// behavior to the pre-refactor direct apply: translate, then accumulate.
+pub fn wire.Assembler.apply(mut a: wire.Assembler, payload: str) -> Vec<wire.Delta> fails { wire.SseError } {
+    a.chunks_seen = a.chunks_seen + 1u64
+    if a.chunks_seen > wire.MAX_CHUNKS {
+        fail wire.SseError.Malformed { message: "assembler chunk cap exceeded (1000000 chunks per response)" }
+    }
+    let chunks: Vec<wire.Chunk> = wire.translate_completions(payload)?
+    process_chunks(mut a, chunks, false)?
 }
 
 /// Terminal assembly at [DONE]: deferred finish/usage surface here.

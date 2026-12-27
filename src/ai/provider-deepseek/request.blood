@@ -29,6 +29,12 @@ pub struct deepseek.RequestConfig {
     pub thinking: Option<str> = Option.None,
     pub effort: Option<str> = Option.None,
     pub max_tokens: Option<u64> = Option.None,
+    // Phase 4 multi-provider: wire flavor dispatched on by
+    // flavors.blood builders/translators and the transport.
+    // "deepseek" (default) keeps the historic request byte-identical.
+    pub flavor: str = "deepseek",
+    pub provider_name: str = "deepseek",
+    pub api_key_env: str = "DEEPSEEK_API_KEY",
 }
 
 /// Resolved wire thinking type: "enabled", "disabled", or "" when unresolved

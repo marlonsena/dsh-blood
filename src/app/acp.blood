@@ -464,6 +464,24 @@ priv fn existing_line_count(root: str, cwd: str, id: str) -> u64 needs { std.sys
     }
 }
 
+/// Heuristic title for one listed session, read from its session file
+/// (the first user entry, via [[session.title_from_lines]]). Returns
+/// (false, "") when the file is missing or unreadable: `session/list`
+/// then omits the additive `title` field instead of failing. Never
+/// fail the list.
+priv fn session_title(root: str, cwd: str, id: str) -> (bool, str) needs { std.sys.Fs } {
+    let got: Option<Vec<str>> = try {
+        Option.Some { value: session.read_lines(session.session_path(root, cwd.clone(), id.clone()))? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match got {
+        .Some(lines) => (true, session.title_from_lines(lines.clone())),
+        .None => (false, "".clone()),
+    }
+}
+
 /// Replays one finished prompt's committed session events (from log
 /// line `from_line`, the offset captured before the prompt appended)
 /// as ACP updates, in log order, and derives the stop reason from
@@ -875,6 +893,11 @@ pub fn acp.Server.handle_line(
                                     result.push(acp.js(rec.session_id.clone()))
                                     result.push(",\"cwd\":")
                                     result.push(acp.js(rec.cwd.clone()))
+                                    let (has_title, title): (bool, str) = acp.session_title(s.root.clone(), rec.cwd.clone(), rec.session_id.clone())
+                                    if has_title {
+                                        result.push(",\"title\":")
+                                        result.push(acp.js(title.clone()))
+                                    }
                                     result.push("}")
                                 }
                             }
@@ -1629,5 +1652,36 @@ test "ACP prompt via open_append recovers a torn-tail session file" {
         assert (lines.get_cloned(2u64) ?? "").contains("turn/start")
         assert !(lines.get_cloned(2u64) ?? "").contains("lost")
         assert (lines.get_cloned(6u64) ?? "").contains("request/header")
+    }
+}
+
+test "session/list enriches readable sessions with a heuristic title and omits it otherwise" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-acp-title")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let cwd: str = td.path()
+        let srv: acp.Server = acp.new_server("", "https://api.deepseek.com", "deepseek-v4-flash", root.clone())
+        let created: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${cwd}\",\"mcpServers\":[]}}")
+        let sid: str = acp.result_session_id(created.get_cloned(0u64) ?? "")
+        assert sid.len() > 0u64
+        // No session file yet: the list still answers, without a title.
+        let unseeded: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\",\"params\":{}}")
+        let unseeded_line: str = unseeded.get_cloned(0u64) ?? ""
+        assert unseeded_line.contains("\"sessionId\":\"${sid}\"")
+        assert !unseeded_line.contains("\"title\"")
+        // Seed the session file the list reads (zstd, via the writer):
+        // a system head and a two-line first prompt.
+        {
+            let w: session.Writer = session.open(root.clone(), cwd.clone(), sid.clone(), 1700000000000u64)?
+            defer w.close_quiet()
+            w.append("system/message", 1700000000001u64, "{\"message\":{\"id\":\"m-sys\",\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"SYS HEAD\"}]}}", true, Vec.new())?
+            w.append("user/message", 1700000000002u64, "{\"message\":{\"id\":\"m-u\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the login bug\\nand add a regression test\"}],\"source\":{\"kind\":\"user\"}}}", true, Vec.new())?
+        }
+        let listed: Vec<str> = srv.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}")
+        let listed_line: str = listed.get_cloned(0u64) ?? ""
+        assert listed_line.contains("\"sessionId\":\"${sid}\"")
+        assert listed_line.contains("\"cwd\":\"${cwd}\"")
+        assert listed_line.contains("\"title\":\"Fix the login bug\"")
     }
 }

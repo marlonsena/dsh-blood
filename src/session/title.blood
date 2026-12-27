@@ -1,0 +1,209 @@
+/// Heuristic session titles (phase 4 v1, no LLM call): the first user
+/// entry's text, reduced to its first line, whitespace-collapsed and
+/// capped at 80 chars on a word boundary. Pure functions over the
+/// shared projection fold ([[session.fold_lines]]); a session with no
+/// usable user text falls back to "Untitled session".
+namespace session
+
+pub const session.TITLE_MAX_CHARS: u64 = 80u64;
+pub const session.TITLE_FALLBACK: str = "Untitled session";
+
+priv fn title_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Trims and collapses every whitespace run to a single space. Byte-wise
+/// over ASCII whitespace only, so multi-byte UTF-8 sequences pass
+/// through untouched and the result stays valid UTF-8. Pure.
+priv fn title_collapse_ws(s: str) -> str {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending_space: bool = false
+    let started: bool = false
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if session.title_is_ws(b) {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                bytes.push_byte(32u8)
+                pending_space = false
+            }
+            bytes.push_byte(b)
+            started = true
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// First line of `s` (up to the first "\n"), whitespace-collapsed.
+priv fn title_first_line(s: str) -> str {
+    let end: u64 = s.len()
+    for i in 0u64..s.len() {
+        if s.byte(i) == 10u8 {
+            end = i
+            break
+        }
+    }
+    session.title_collapse_ws(s[0u64..end].clone())
+}
+
+/// Byte index just past the `n`-th char of `s` (`s.len()` when `s` has
+/// fewer). A char starts at every byte that is not a UTF-8 continuation
+/// byte (0x80..0xBF). Pure.
+priv fn title_byte_end_of_chars(s: str, n: u64) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 128u8 || b >= 192u8 {
+            count = count + 1u64
+            if count == n {
+                // Byte past this char: advance over its continuations.
+                let end: u64 = i + 1u64
+                while end < s.len() {
+                    let nb: u8 = s.byte(end)
+                    if nb >= 128u8 && nb < 192u8 {
+                        end = end + 1u64
+                    } else {
+                        break
+                    }
+                }
+                return end
+            }
+        }
+    }
+    s.len()
+}
+
+/// Caps `s` at TITLE_MAX_CHARS chars: when cut, the kept prefix backs
+/// off to the last space (word boundary) and gains a trailing "…", so
+/// the result never exceeds the cap. With no space to back off to, the
+/// prefix is a hard cut at cap-1 chars. Pure.
+priv fn title_cap(s: str) -> str {
+    let total: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 128u8 || b >= 192u8 {
+            total = total + 1u64
+        }
+    }
+    if total <= session.TITLE_MAX_CHARS {
+        return s.clone()
+    }
+    // Reserve one char for the ellipsis.
+    let hard_end: u64 = session.title_byte_end_of_chars(s.clone(), session.TITLE_MAX_CHARS - 1u64)
+    let mut_cut: u64 = hard_end
+    let mid_word: bool = hard_end < s.len() && s.byte(hard_end) != 32u8 && s.byte(hard_end - 1u64) != 32u8
+    if mid_word {
+        let last_space: u64 = 0u64
+        let found: bool = false
+        for i in 0u64..hard_end {
+            if s.byte(i) == 32u8 {
+                last_space = i
+                found = true
+            }
+        }
+        if found {
+            mut_cut = last_space
+        }
+    }
+    // Drop any trailing space the cut landed on.
+    while mut_cut > 0u64 && s.byte(mut_cut - 1u64) == 32u8 {
+        mut_cut = mut_cut - 1u64
+    }
+    if mut_cut == 0u64 {
+        mut_cut = hard_end
+    }
+    "${s[0u64..mut_cut].clone()}…"
+}
+
+/// Title from one user entry's text: first line, collapsed, capped.
+/// Empty after collapsing falls back to TITLE_FALLBACK. Pure.
+priv fn title_from_user_text(text: str) -> str {
+    let line: str = session.title_first_line(text.clone())
+    if line.len() == 0u64 {
+        session.TITLE_FALLBACK.clone()
+    } else {
+        session.title_cap(line.clone())
+    }
+}
+
+/// Derives the session title from a folded history: the first `user`
+/// entry wins (later user entries, system/assistant text and tool
+/// traffic never title a session). No user entry, or a first user
+/// entry whose first line is blank, yields "Untitled session". Pure.
+pub fn session.derive_title(folded: session.DerivedHistory) -> str {
+    for e in folded.entries.clone() {
+        if e.kind == "user" {
+            return session.title_from_user_text(e.text.clone())
+        }
+    }
+    session.TITLE_FALLBACK.clone()
+}
+
+/// Convenience: derives the title from raw session lines (JSONL text,
+/// header first) via [[session.fold_lines]]. Pure.
+pub fn session.title_from_lines(lines: Vec<str>) -> str {
+    session.derive_title(session.fold_lines(lines.clone()))
+}
+
+/// Test helper: a folded history holding one user entry with `text`.
+priv fn title_test_folded(text: str) -> session.DerivedHistory {
+    let entries: Vec<session.Entry> = Vec.new()
+    entries.push(session.Entry { kind: "user", text: text.clone() })
+    session.DerivedHistory { entries: entries.clone() }
+}
+
+test "derive_title takes the first user entry's first line only" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"session\",\"version\":4,\"id\":\"s1\",\"createdAt\":1}")
+    lines.push("{\"type\":\"system/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"id\":\"m-sys\",\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"SYS PROMPT\"}]}}}")
+    lines.push("{\"type\":\"user/message\",\"seq\":1,\"time\":2,\"data\":{\"message\":{\"id\":\"m-u1\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the login bug\\nand add a regression test\"}],\"source\":{\"kind\":\"user\"}}}}")
+    lines.push("{\"type\":\"user/message\",\"seq\":2,\"time\":3,\"data\":{\"message\":{\"id\":\"m-u2\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"later prompt ignored\"}],\"source\":{\"kind\":\"user\"}}}}")
+    assert session.title_from_lines(lines.clone()) == "Fix the login bug"
+    let folded: session.DerivedHistory = session.fold_lines(lines.clone())
+    assert session.derive_title(folded.clone()) == "Fix the login bug"
+}
+
+test "derive_title collapses whitespace runs and trims" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("{\"type\":\"user/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"id\":\"m\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"  hello\\t\\t  brave   new\\r world  \"}],\"source\":{\"kind\":\"user\"}}}}")
+    assert session.title_from_lines(lines.clone()) == "hello brave new world"
+}
+
+test "derive_title caps long prompts at a word boundary with an ellipsis" {
+    // 10 words of 10 chars + spaces = 109 chars; cap 80 incl. "…"
+    // keeps 7 words (76 chars) + "…" = 77, backing off the partial 8th.
+    let text: str = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee ffffffffff gggggggggg hhhhhhhhhh iiiiiiiiii jjjjjjjjjj"
+    let title: str = session.derive_title(session.title_test_folded(text.clone()))
+    assert title == "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee ffffffffff gggggggggg…"
+    // 76 ASCII chars + the 3-byte ellipsis.
+    assert title.len() == 79u64
+    // Exactly at the cap: untouched, no ellipsis.
+    let exact: str = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee ffffffffff gggggggggg hhh"
+    assert exact.len() == 80u64
+    assert session.derive_title(session.title_test_folded(exact.clone())) == exact
+    // One long word: hard cut at 79 chars + "…".
+    let long_word: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long_word.len() == 94u64
+    let cut_title: str = session.derive_title(session.title_test_folded(long_word.clone()))
+    // 79 ASCII chars + the 3-byte ellipsis = 80 chars.
+    assert cut_title.len() == 82u64
+    assert cut_title.ends_with("…")
+}
+
+test "derive_title falls back to Untitled session when no usable user text" {
+    let empty: session.DerivedHistory = session.fold_lines(Vec.new())
+    assert session.derive_title(empty.clone()) == "Untitled session"
+    let no_user: Vec<str> = Vec.new()
+    no_user.push("{\"type\":\"system/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"id\":\"m\",\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"only system\"}]}}}")
+    no_user.push("{\"type\":\"assistant/message\",\"seq\":1,\"time\":2,\"data\":{\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"only assistant\"}]}}}")
+    assert session.title_from_lines(no_user.clone()) == "Untitled session"
+    // First user entry blank on its first line: fallback, even though a
+    // later line/entry has text (the first user entry titles, or not).
+    let blank_first: Vec<str> = Vec.new()
+    blank_first.push("{\"type\":\"user/message\",\"seq\":0,\"time\":1,\"data\":{\"message\":{\"id\":\"m\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"   \\nreal second line\"}],\"source\":{\"kind\":\"user\"}}}}")
+    assert session.title_from_lines(blank_first.clone()) == "Untitled session"
+    assert session.derive_title(session.title_test_folded("  \t ".clone())) == "Untitled session"
+}

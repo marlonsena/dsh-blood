@@ -346,11 +346,18 @@ priv fn env_whitelisted(key: str) -> bool {
 /// Child environment for curl: whitelist only. The API key is never copied,
 /// even though it lives in the parent environment.
 pub fn deepseek.minimal_env(pairs: Vec<(str, str)>) -> Vec<str> {
+    deepseek.minimal_env_for(pairs, "DEEPSEEK_API_KEY")
+}
+
+/// minimal_env with the resolved provider's key env name dropped in
+/// addition to DEEPSEEK_API_KEY (phase 4: the name comes from
+/// ProviderCfg.api_key_env via RequestConfig, never hardcoded here).
+pub fn deepseek.minimal_env_for(pairs: Vec<(str, str)>, key_env: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let saw_path: bool = false
     for pair in pairs {
         let key: str = pair.0.clone()
-        if key == "DEEPSEEK_API_KEY" {
+        if key == "DEEPSEEK_API_KEY" || key == key_env {
             continue
         }
         if env_whitelisted(key.clone()) {
@@ -698,8 +705,12 @@ priv fn make_private_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Proce
 }
 
 priv fn map_sse_error(e: wire.SseError) -> deepseek.ProviderError {
+    deepseek.map_sse_error_for(e, "deepseek")
+}
+
+priv fn map_sse_error_for(e: wire.SseError, flavor: str) -> deepseek.ProviderError {
     match e {
-        wire.SseError.StreamClosed => deepseek.ProviderError { kind: deepseek.ErrKind.StreamClosed, message: "SSE stream ended without [DONE]" },
+        wire.SseError.StreamClosed => deepseek.ProviderError { kind: deepseek.ErrKind.StreamClosed, message: if flavor == "anthropic" { "SSE stream ended without message_stop" } else if flavor == "responses" { "SSE stream ended without response.completed" } else { "SSE stream ended without [DONE]" } },
         wire.SseError.Truncated => deepseek.ProviderError { kind: deepseek.ErrKind.Transport, message: "SSE stream truncated (unterminated event at EOF)" },
         wire.SseError.Malformed { message } => deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: message.clone() },
         wire.SseError.Oversized { message } => deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: message.clone() },
@@ -757,7 +768,7 @@ priv fn attempt_files(
     token: deepseek.CancelToken,
 ) -> wire.Assembled needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { deepseek.ProviderError } {
     let body: str = try {
-        deepseek.build_request(cfg.clone(), messages.clone(), tools.clone())?
+        deepseek.build_request_for(cfg.clone(), messages.clone(), tools.clone())?
     } catch {
         std.Malformed { .. } => fail deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: "cannot build request JSON" },
     }
@@ -769,18 +780,14 @@ priv fn attempt_files(
     } catch {
         std.sys.IoError { path } => fail transport_fail("cannot write request body file: ${path}"),
     }
-    let url: str = t.base_url.clone()
-    while url.ends_with("/") {
-        url = url[0u64..url.len() - 1u64].clone()
-    }
-    url.push("/chat/completions")
+    let url: str = deepseek.url_for(t.base_url.clone(), cfg.flavor.clone())
     // Last line of defense at the config write: no control bytes may
     // reach the curl config (base_url/api_key were already checked in
     // attempt_once; body_path derives from TMPDIR, so check it too).
     if !deepseek.curl_config_values_clean(api_key.clone(), url.clone(), body_path.clone()) {
         fail deepseek.ProviderError { kind: deepseek.ErrKind.InvalidRequest, message: "curl config value contains CR/LF/control characters; refusing to write config" }
     }
-    let config: str = deepseek.build_curl_config(api_key, url, body_path.clone())
+    let config: str = deepseek.build_curl_config_for(cfg.flavor.clone(), api_key, url, body_path.clone())
     try {
         deepseek.write_private_file(config_path.clone(), config)?
     } catch {
@@ -790,7 +797,7 @@ priv fn attempt_files(
     for a in deepseek.curl_argv(config_path.clone(), dump_path.clone()) {
         std.sys.arg(mut cmd, a)
     }
-    cmd.env = Option.Some { value: deepseek.minimal_env(std.sys.Env.vars()) }
+    cmd.env = Option.Some { value: deepseek.minimal_env_for(std.sys.Env.vars(), cfg.api_key_env.clone()) }
     let child: std.sys.IoChild = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     } catch {
@@ -810,6 +817,8 @@ priv fn attempt_files(
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let parser: wire.SseParser = wire.SseParser.new()
     let assembler: wire.Assembler = wire.Assembler.new()
+    let anth_state: deepseek.AnthropicState = deepseek.AnthropicState {}
+    let resp_state: deepseek.ResponsesState = deepseek.ResponsesState {}
     let read_err: Option<deepseek.ProviderError> = Option.None
     while true {
         // Cancel seam (phase 4): checked at every chunk boundary before
@@ -876,7 +885,7 @@ priv fn attempt_files(
             parser.feed(chunk.view_of())?
         } catch {
             e => {
-                read_err = Option.Some { value: deepseek.map_sse_error(e) }
+                read_err = Option.Some { value: deepseek.map_sse_error_for(e, cfg.flavor.clone()) }
                 Vec.new()
             },
         }
@@ -884,12 +893,56 @@ priv fn attempt_files(
             break
         }
         for e in events {
-            if !e.is_done {
+            if cfg.flavor == "anthropic" || cfg.flavor == "responses" {
+                // Flavor translation layer: payload `type` drives dispatch
+                // (the SSE parser drops event: lines); terminal is
+                // message_stop / response.completed, never [DONE].
+                let wchunks: Vec<wire.Chunk> = Vec.new()
+                let terr: Option<wire.SseError> = Option.None
+                if cfg.flavor == "anthropic" {
+                    let tr: Result<Vec<wire.Chunk>, wire.SseError> = try anth_state.translate(e.data.clone())
+                    match tr {
+                        .Ok(c) => wchunks = c,
+                        .Err(err) => terr = Option.Some { value: err },
+                    }
+                } else {
+                    let tr: Result<Vec<wire.Chunk>, wire.SseError> = try resp_state.translate(e.data.clone())
+                    match tr {
+                        .Ok(c) => wchunks = c,
+                        .Err(err) => terr = Option.Some { value: err },
+                    }
+                }
+                match terr {
+                    .Some(err) => {
+                        read_err = Option.Some { value: deepseek.map_sse_error_for(err, cfg.flavor.clone()) }
+                    },
+                    .None => {
+                        for wc in wchunks.clone() {
+                            if wc.kind == "error" {
+                                read_err = Option.Some { value: deepseek.ProviderError { kind: deepseek.ErrKind.MalformedResponse, message: wc.text.clone() } }
+                                break
+                            }
+                        }
+                        if read_err is Option.None {
+                            let applied: Result<Vec<wire.Delta>, wire.SseError> = try assembler.apply_chunks(wchunks.clone())
+                            match applied {
+                                .Ok(_) => (),
+                                .Err(err) => {
+                                    read_err = Option.Some { value: deepseek.map_sse_error_for(err, cfg.flavor.clone()) }
+                                },
+                            }
+                        }
+                    },
+                }
+                if read_err is Option.Some { .. } {
+                    break
+                }
+            } else if !e.is_done {
                 let applied: Result<Vec<wire.Delta>, wire.SseError> = try assembler.apply(e.data.clone())
                 match applied {
                     .Ok(_) => (),
                     .Err(err) => {
-                        read_err = Option.Some { value: deepseek.map_sse_error(err) }
+                        read_err = Option.Some { value: deepseek.map_sse_error_for(err, cfg.flavor.clone()) }
                         break
                     },
                 }
@@ -926,15 +979,29 @@ priv fn attempt_files(
     if status >= 400u64 {
         fail deepseek.http_error(status, body_text, out.stderr.clone(), retry_after)
     }
-    try {
-        wire.SseParser.finish(parser.clone())?
-    } catch {
-        e => fail deepseek.map_sse_error(e),
+    if cfg.flavor == "anthropic" || cfg.flavor == "responses" {
+        // The SSE parser's finish is [DONE]-based (sse.blood out of scope
+        // this phase); for these flavors truncation is still visible on
+        // the parser's public fields and the terminal event is the
+        // translator state's flag.
+        if parser.has_data || parser.buf.len() > 0u64 || parser.pending.len() > 0u64 {
+            fail deepseek.map_sse_error_for(wire.SseError.Truncated, cfg.flavor.clone())
+        }
+        let terminal: bool = if cfg.flavor == "anthropic" { anth_state.terminal } else { resp_state.terminal }
+        if !terminal {
+            fail deepseek.map_sse_error_for(wire.SseError.StreamClosed, cfg.flavor.clone())
+        }
+    } else {
+        try {
+            wire.SseParser.finish(parser.clone())?
+        } catch {
+            e => fail deepseek.map_sse_error_for(e, cfg.flavor.clone()),
+        }
     }
     try {
         assembler.finish()?
     } catch {
-        e => fail deepseek.map_sse_error(e),
+        e => fail deepseek.map_sse_error_for(e, cfg.flavor.clone()),
     }
 }
 
@@ -954,7 +1021,7 @@ priv fn attempt_once(
     // Pre-spawn policy gate: scheme allowlist + CR/LF/control rejection
     // for api key, base_url and model. Runs before any temp file exists,
     // and fails non-retryable so misconfiguration cannot burn 5 attempts.
-    if !deepseek.base_url_allowed(t.base_url.clone()) {
+    if !deepseek.base_url_allowed(deepseek.effective_base_url(t.base_url.clone(), cfg.flavor.clone())) {
         fail deepseek.ProviderError { kind: deepseek.ErrKind.InvalidRequest, message: "base_url must start with https:// (http:// allowed only for loopback hosts 127.0.0.1, localhost, [::1])" }
     }
     if !deepseek.config_value_clean(api_key.clone()) || !deepseek.config_value_clean(cfg.model.clone()) {

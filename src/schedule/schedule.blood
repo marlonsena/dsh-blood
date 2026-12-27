@@ -1,0 +1,1455 @@
+/// Recurring schedules (GAP-MOTOR 2.9, phase 4): a standalone cron
+/// module with NO daemon and no timer of its own. Execution is
+/// poll-driven by the caller: `due(root, now_ms)` returns what is
+/// due, the caller runs it (see the wiring contract below), then
+/// `mark_ran(root, id, now_ms)` advances it. This matches how the
+/// rest of Blood works (jobs enforce timeouts lazily at poll time,
+/// there is no background reaper thread anywhere).
+///
+/// Storage: one JSON file per schedule at
+/// `<root>/.dsh-blood/schedules/<id>.json` with fields
+/// {id, name, command, description, cron, workdir, created_ms,
+/// last_run_ms, next_run_ms, enabled}. JSON is read/written with the
+/// same std.json.Value DOM + seed-style manual serialization the
+/// settings/jobs modules use. `next_run_ms` 0 means "no occurrence
+/// within the lookahead window" (see next_run_after); such a
+/// schedule is never due. Writes are atomic: the new content goes to
+/// a sibling `<id>.json.tmp` file first and is then renamed over the
+/// target (`Fs.write` + `Fs.rename`, the same temp+rename shape the
+/// edit tool's atomic publish documents in tools.blood), so a crash
+/// mid-write never leaves a torn schedule file.
+///
+/// Cron (implemented here, no external parser): standard 5 fields,
+/// minute hour day-of-month month day-of-week, each supporting `*`,
+/// lists (`a,b,c`), ranges (`a-b`), steps (`*/n`, `a-b/n`, and
+/// `a/n` meaning a-max/n). Bounds: minute 0-59, hour 0-23,
+/// day-of-month 1-31, month 1-12, day-of-week 0-7 with both 0 and 7
+/// meaning Sunday (7 is normalized to 0 at parse time). Invalid
+/// expressions fail with a named `CronError` that shows the field.
+/// Day matching follows POSIX cron: when BOTH day-of-month and
+/// day-of-week are restricted (not `*`/`*/1`), a day matches when
+/// EITHER field matches (OR); otherwise both must match (an
+/// unrestricted field matches every day anyway, so this reduces to
+/// the restricted field alone). All cron math is UTC: timestamps are
+/// unsigned milliseconds since the Unix epoch, decomposed with
+/// `std.time.civil_from_days`; there is no local-timezone handling
+/// anywhere in this module. `next_run_after` scans minute by minute
+/// up to 366 days ahead and returns 0 when nothing matches in that
+/// window (e.g. Feb 30), which is the documented "no next run"
+/// sentinel, not an error.
+///
+/// No catch-up storm: `mark_ran` sets next = next_run_after(cron,
+/// now), strictly after the call time, so runs missed while the
+/// process was down are skipped, never replayed. `set_enabled`
+/// recomputes next the same way when re-enabling.
+///
+/// Wiring contract for the CTO (loop start, the only execution
+/// point; this module registers nothing and spawns nothing):
+///
+///   let now: u64 = <loop wall clock in ms>
+///   for s in schedule.due(root.clone(), now) ?? [] {
+///       match jobs.start_bash(root.clone(), s.command.clone(),
+///                             s.name.clone(), 0u64, s.workdir.clone()) {
+///           .Ok(_) => (),
+///           .Err(message) => <log the start failure>,
+///       }
+///       // Mark ran after the handoff attempt, success or failure,
+///       // so a command that cannot even start is not retried on
+///       // every loop start. next_run_after(now) skips missed runs.
+///       schedule.mark_ran(root.clone(), s.id.clone(), now)
+///   }
+///
+/// Tool surface for registration (NOT wired here): `run_add_arguments`,
+/// `run_list_arguments`, `run_remove_arguments` return
+/// `tools.Outcome`; `schedule_add_spec` / `schedule_list_spec` /
+/// `schedule_remove_spec` (tool names schedule_add, schedule_list,
+/// schedule_remove) plus `specs()` are the model-visible specs. Due
+/// checking is an internal loop concern, so there is deliberately
+/// no due tool/spec; `run_due_arguments` exists only as a render
+/// helper for the loop/tests. The core CRUD API takes explicit
+/// `now_ms` parameters everywhere (pure and testable); only the
+/// `run_*_arguments` wrappers read the live clock, like jobs does.
+/// The `run_add_arguments_at` / `run_due_arguments_at` variants take
+/// an injected now for tests.
+namespace schedule
+
+/// One parsed cron expression: the allowed value set per field
+/// (day-of-week already normalized so Sunday is only 0), plus the
+/// restricted flags the POSIX dom/dow OR rule keys on.
+pub struct schedule.CronExpr {
+    pub minutes: Vec<u64> = Vec.new(),
+    pub hours: Vec<u64> = Vec.new(),
+    pub doms: Vec<u64> = Vec.new(),
+    pub months: Vec<u64> = Vec.new(),
+    pub dows: Vec<u64> = Vec.new(),
+    pub dom_restricted: bool = false,
+    pub dow_restricted: bool = false,
+    pub source: str = "",
+}
+
+/// Typed cron failures. `Invalid` always names the field that
+/// failed; the expression is carried for display only.
+pub enum schedule.CronError {
+    Invalid { field: str, expr: str, message: str },
+    WrongFieldCount { expr: str, count: u64 },
+}
+
+pub fn schedule.CronError.message(e: schedule.CronError) -> str {
+    match e {
+        .Invalid { field, expr, message } => "schedule: invalid cron field '${field}' in '${expr}': ${message}",
+        .WrongFieldCount { expr, count } => "schedule: invalid cron '${expr}': expected 5 fields (minute hour day-of-month month day-of-week), got ${count}",
+    }
+}
+
+/// One stored schedule (mirrors the on-disk JSON exactly).
+/// `next_run_ms` 0 = no occurrence in the 366-day lookahead.
+/// `workdir` is the canonical resolved path inside the root
+/// (the root itself when no workdir was given).
+pub struct schedule.Schedule {
+    pub id: str = "",
+    pub name: str = "",
+    pub command: str = "",
+    pub description: str = "",
+    pub cron: str = "",
+    pub workdir: str = "",
+    pub created_ms: u64 = 0u64,
+    pub last_run_ms: u64 = 0u64,
+    pub next_run_ms: u64 = 0u64,
+    pub enabled: bool = true,
+}
+
+/// Input for `add`: the caller-supplied fields. workdir "" means
+/// the workspace root. `add(root, input, now_ms)` is the entry.
+pub struct schedule.NewSchedule {
+    pub name: str = "",
+    pub command: str = "",
+    pub description: str = "",
+    pub cron: str = "",
+    pub workdir: str = "",
+}
+
+pub const schedule.LOOKAHEAD_MINUTES: u64 = 527040u64;
+pub const schedule.MINUTE_MS: u64 = 60000u64;
+
+priv fn schedule.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn schedule.now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1000000i64).to_u64()
+    }
+}
+
+// --- cron parsing ------------------------------------------------------------
+
+priv fn schedule.invalid(field: str, expr: str, message: str) -> schedule.CronError {
+    schedule.CronError.Invalid { field: field.clone(), expr: expr.clone(), message: message.clone() }
+}
+
+priv fn schedule.is_digits(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn schedule.parse_num(text: str, field: str, expr: str) -> Result<u64, schedule.CronError> {
+    if !schedule.is_digits(text.clone()) {
+        return Result.Err(schedule.invalid(field.clone(), expr.clone(), "'${text}' is not a number".clone()))
+    }
+    let v: u64 = try {
+        std.num.parse_u64(text.clone())?
+    } catch {
+        std.Malformed { .. } => return Result.Err(schedule.invalid(field.clone(), expr.clone(), "'${text}' is not a number".clone())),
+        std.Overflow { .. } => return Result.Err(schedule.invalid(field.clone(), expr.clone(), "'${text}' is out of range".clone())),
+    }
+    Result.Ok(v)
+}
+
+priv fn schedule.parse_bounded(text: str, lo: u64, hi: u64, field: str, expr: str) -> Result<u64, schedule.CronError> {
+    let v: u64 = match schedule.parse_num(text.clone(), field.clone(), expr.clone()) {
+        .Ok(n) => n,
+        .Err(e) => return Result.Err(e),
+    }
+    if v < lo || v > hi {
+        return Result.Err(schedule.invalid(field.clone(), expr.clone(), "${v} out of range ${lo}-${hi}".clone()))
+    }
+    Result.Ok(v)
+}
+
+priv fn schedule.contains_u64(values: Vec<u64>, v: u64) -> bool {
+    for x in values.clone() {
+        if x == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn schedule.push_value(move out: Vec<u64>, v: u64, is_dow: bool) -> Vec<u64> {
+    let nv: u64 = if is_dow && v == 7u64 { 0u64 } else { v }
+    if !schedule.contains_u64(out.clone(), nv) {
+        out.push(nv)
+    }
+    out
+}
+
+/// Parses one cron field into its sorted-by-construction value list
+/// (day-of-week 7 normalized to 0, duplicates removed).
+priv fn schedule.parse_field(
+    text: str,
+    lo: u64,
+    hi: u64,
+    field: str,
+    expr: str,
+    is_dow: bool,
+) -> Result<Vec<u64>, schedule.CronError> {
+    let out: Vec<u64> = Vec.new()
+    let items: Vec<str> = text.split(",".clone())
+    for item in items.clone() {
+        if item.len() == 0u64 {
+            return Result.Err(schedule.invalid(field.clone(), expr.clone(), "empty list item in '${text}'".clone()))
+        }
+        let parts: Vec<str> = item.split("/".clone())
+        if parts.len() > 2u64 {
+            return Result.Err(schedule.invalid(field.clone(), expr.clone(), "invalid step in '${item}'".clone()))
+        }
+        let step: u64 = if parts.len() == 2u64 {
+            let raw: str = parts.get_cloned(1) ?? "".clone()
+            let n: u64 = match schedule.parse_num(raw.clone(), field.clone(), expr.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            if n == 0u64 {
+                return Result.Err(schedule.invalid(field.clone(), expr.clone(), "step must be positive in '${item}'".clone()))
+            }
+            n
+        } else {
+            1u64
+        }
+        let base: str = parts.get_cloned(0) ?? "".clone()
+        let range_lo: u64 = lo
+        let range_hi: u64 = hi
+        if base == "*" {
+            range_lo = lo
+            range_hi = hi
+        } else if base.contains("-".clone()) {
+            let rp: Vec<str> = base.split("-".clone())
+            if rp.len() != 2u64 {
+                return Result.Err(schedule.invalid(field.clone(), expr.clone(), "invalid range '${base}'".clone()))
+            }
+            let a: u64 = match schedule.parse_bounded(rp.get_cloned(0) ?? "".clone(), lo, hi, field.clone(), expr.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            let b: u64 = match schedule.parse_bounded(rp.get_cloned(1) ?? "".clone(), lo, hi, field.clone(), expr.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            if a > b {
+                return Result.Err(schedule.invalid(field.clone(), expr.clone(), "reversed range '${base}'".clone()))
+            }
+            range_lo = a
+            range_hi = b
+        } else {
+            let a: u64 = match schedule.parse_bounded(base.clone(), lo, hi, field.clone(), expr.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            range_lo = a
+            if parts.len() == 2u64 {
+                range_hi = hi
+            } else {
+                range_hi = a
+            }
+        }
+        let v: u64 = range_lo
+        while v <= range_hi {
+            out = schedule.push_value(move out, v, is_dow)
+            v = v + step
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn schedule.is_restricted(text: str) -> bool {
+    let t: str = text.trim().clone()
+    t != "*" && t != "*/1"
+}
+
+/// Splits on any run of space/tab/CR/LF.
+priv fn schedule.split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    for cp in text.chars() {
+        if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 {
+            if cur.len() > 0u64 {
+                let tok: str = match try cur.to_str() {
+                    .Ok(s) => s,
+                    .Err(_) => "".clone(),
+                }
+                if tok.len() > 0u64 {
+                    out.push(tok.clone())
+                }
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(cp.to_u8())
+        }
+    }
+    if cur.len() > 0u64 {
+        let tok: str = match try cur.to_str() {
+            .Ok(s) => s,
+            .Err(_) => "".clone(),
+        }
+        if tok.len() > 0u64 {
+            out.push(tok.clone())
+        }
+    }
+    out
+}
+
+priv fn schedule.parse_cron_result(expr: str) -> Result<schedule.CronExpr, schedule.CronError> {
+    let fields: Vec<str> = schedule.split_ws(expr.clone())
+    if fields.len() != 5u64 {
+        return Result.Err(schedule.CronError.WrongFieldCount { expr: expr.clone(), count: fields.len() })
+    }
+    let minutes: Vec<u64> = match schedule.parse_field(fields.get_cloned(0) ?? "".clone(), 0u64, 59u64, "minute".clone(), expr.clone(), false) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let hours: Vec<u64> = match schedule.parse_field(fields.get_cloned(1) ?? "".clone(), 0u64, 23u64, "hour".clone(), expr.clone(), false) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let doms: Vec<u64> = match schedule.parse_field(fields.get_cloned(2) ?? "".clone(), 1u64, 31u64, "day-of-month".clone(), expr.clone(), false) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let months: Vec<u64> = match schedule.parse_field(fields.get_cloned(3) ?? "".clone(), 1u64, 12u64, "month".clone(), expr.clone(), false) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let dows: Vec<u64> = match schedule.parse_field(fields.get_cloned(4) ?? "".clone(), 0u64, 7u64, "day-of-week".clone(), expr.clone(), true) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    Result.Ok(schedule.CronExpr {
+        minutes,
+        hours,
+        doms,
+        months,
+        dows,
+        dom_restricted: schedule.is_restricted(fields.get_cloned(2) ?? "".clone()),
+        dow_restricted: schedule.is_restricted(fields.get_cloned(4) ?? "".clone()),
+        source: expr.clone(),
+    })
+}
+
+/// Parses a 5-field cron expression (minute hour day-of-month
+/// month day-of-week; `*`, lists, ranges, steps; day-of-week 0-7
+/// with 0 and 7 = Sunday). Invalid input fails with a named
+/// `CronError` showing the offending field.
+pub fn schedule.parse_cron(expr: str) -> schedule.CronExpr fails { schedule.CronError } {
+    match schedule.parse_cron_result(expr.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+// --- cron matching / next run (all math UTC) ---------------------------------
+
+/// (month, day-of-month, hour, minute, day-of-week with Sunday = 0)
+/// for an epoch-ms instant, via std.time.civil_from_days. Pure.
+priv fn schedule.decompose_utc(ms: u64) -> (u64, u64, u64, u64, u64) {
+    let total_min: i64 = (ms / schedule.MINUTE_MS).to_i64()
+    let days: i64 = total_min / 1440i64
+    let rem: i64 = total_min - days * 1440i64
+    let hour: u64 = (rem / 60i64).to_u64()
+    let minute: u64 = (rem % 60i64).to_u64()
+    let date: std.time.Date = std.time.civil_from_days(days)
+    let month: u64 = date.month.to_u64()
+    let dom: u64 = date.day.to_u64()
+    // 1970-01-01 was a Thursday; with Sunday = 0, Thursday = 4.
+    let dow_mod: i64 = (days + 4i64) % 7i64
+    let dow_i: i64 = if dow_mod < 0i64 { dow_mod + 7i64 } else { dow_mod }
+    (month, dom, hour, minute, dow_i.to_u64())
+}
+
+priv fn schedule.day_matches(parsed: schedule.CronExpr, dom: u64, dow: u64) -> bool {
+    let dom_ok: bool = schedule.contains_u64(parsed.doms.clone(), dom)
+    let dow_ok: bool = schedule.contains_u64(parsed.dows.clone(), dow)
+    if parsed.dom_restricted && parsed.dow_restricted {
+        dom_ok || dow_ok
+    } else {
+        dom_ok && dow_ok
+    }
+}
+
+/// True when the UTC minute containing `ms` matches the parsed
+/// expression (seconds/ms within the minute are ignored). POSIX
+/// dom/dow OR applies when both day fields are restricted.
+pub fn schedule.cron_matches_parsed(parsed: schedule.CronExpr, ms: u64) -> bool {
+    let (month, dom, hour, minute, dow): (u64, u64, u64, u64, u64) = schedule.decompose_utc(ms)
+    if !schedule.contains_u64(parsed.months.clone(), month) {
+        return false
+    }
+    if !schedule.contains_u64(parsed.hours.clone(), hour) {
+        return false
+    }
+    if !schedule.contains_u64(parsed.minutes.clone(), minute) {
+        return false
+    }
+    schedule.day_matches(parsed.clone(), dom, dow)
+}
+
+/// String-expression form of `cron_matches_parsed`.
+pub fn schedule.cron_matches(expr: str, ms: u64) -> bool fails { schedule.CronError } {
+    schedule.cron_matches_parsed(schedule.parse_cron(expr.clone())?, ms)
+}
+
+/// First matching minute strictly after `from_ms`, scanning minute
+/// by minute up to 366 days ahead. Returns 0 when nothing matches
+/// in that window (the documented "no next run" sentinel).
+pub fn schedule.next_run_after_parsed(parsed: schedule.CronExpr, from_ms: u64) -> u64 {
+    let start_min: u64 = from_ms / schedule.MINUTE_MS + 1u64
+    let limit_min: u64 = start_min + schedule.LOOKAHEAD_MINUTES
+    let cur: u64 = start_min
+    while cur <= limit_min {
+        let ms: u64 = cur * schedule.MINUTE_MS
+        if schedule.cron_matches_parsed(parsed.clone(), ms) {
+            return ms
+        }
+        cur = cur + 1u64
+    }
+    0u64
+}
+
+/// First run of `expr` strictly after `from_ms` (UTC), or 0 when
+/// none occurs within 366 days. Invalid expressions fail with
+/// `CronError`.
+pub fn schedule.next_run_after(expr: str, from_ms: u64) -> u64 fails { schedule.CronError } {
+    schedule.next_run_after_parsed(schedule.parse_cron(expr.clone())?, from_ms)
+}
+
+// --- storage -----------------------------------------------------------------
+
+priv fn schedule.resolve_root(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    if root.trim().len() == 0u64 {
+        return Result.Err("Error: workspace root is required")
+    }
+    match try std.sys.Fs.resolve(root.clone()) {
+        .Ok(p) => Result.Ok(p),
+        .Err(_) => Result.Err("Error: cannot resolve workspace root ${root}"),
+    }
+}
+
+priv fn schedule.schedules_dir(root_canon: str) -> str {
+    std.path.join(std.path.join(root_canon.clone(), ".dsh-blood".clone()), "schedules".clone())
+}
+
+priv fn schedule.schedule_path(root_canon: str, id: str) -> str {
+    std.path.join(schedule.schedules_dir(root_canon.clone()), "${id}.json".clone())
+}
+
+/// Stored ids only: generated ids are `sch-s-<pid>-<ns>-<hex>`, and
+/// anything outside [A-Za-z0-9._-] (or "."/".." shaped, or starting
+/// with ".") can never name a schedule file, so a hostile id cannot
+/// escape the schedules directory.
+priv fn schedule.valid_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > 160u64 || id == "." || id == ".." || id.starts_with(".") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Creates `path` 0700 when missing (an existing dir is fine).
+priv fn schedule.ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    let exists: bool = match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if exists {
+        return true
+    }
+    let created: bool = try {
+        std.sys.Fs.create_dir_mode(path.clone(), 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if created {
+        return true
+    }
+    match try std.sys.Fs.exists(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn schedule.ensure_dirs(root_canon: str) -> bool needs { std.sys.Fs } {
+    schedule.ensure_dir(std.path.join(root_canon.clone(), ".dsh-blood".clone())) && schedule.ensure_dir(schedule.schedules_dir(root_canon.clone()))
+}
+
+priv fn schedule.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn schedule.jstr(v: std.json.Value, key: str) -> str {
+    match schedule.jget(v.clone(), key.clone()) {
+        .Some(.Str { value }) => value,
+        _ => "".clone(),
+    }
+}
+
+priv fn schedule.jnum_u64(v: std.json.Value, key: str) -> u64 {
+    match schedule.jget(v.clone(), key.clone()) {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn schedule.jbool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match schedule.jget(v.clone(), key.clone()) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+priv fn schedule.schedule_json(s: schedule.Schedule) -> Option<str> {
+    let enabled_part: str = if s.enabled { "true".clone() } else { "false".clone() }
+    let out: str = ""
+    try {
+        out.push("{\"id\":")
+        out.push(wire.json_string(s.id.clone())?)
+        out.push(",\"name\":")
+        out.push(wire.json_string(s.name.clone())?)
+        out.push(",\"command\":")
+        out.push(wire.json_string(s.command.clone())?)
+        out.push(",\"description\":")
+        out.push(wire.json_string(s.description.clone())?)
+        out.push(",\"cron\":")
+        out.push(wire.json_string(s.cron.clone())?)
+        out.push(",\"workdir\":")
+        out.push(wire.json_string(s.workdir.clone())?)
+        out.push(",\"created_ms\":${s.created_ms}")
+        out.push(",\"last_run_ms\":${s.last_run_ms}")
+        out.push(",\"next_run_ms\":${s.next_run_ms}")
+        out.push(",\"enabled\":${enabled_part}")
+        out.push("}")
+        Option.Some { value: out }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Atomic publish: write sibling temp file, then rename over the
+/// target (same shape as the edit tool's save_atomic note). On
+/// failure the temp is removed best-effort and an Err returned.
+priv fn schedule.write_schedule(root_canon: str, s: schedule.Schedule) -> Result<(), str> needs { std.sys.Fs } {
+    let text: str = match schedule.schedule_json(s.clone()) {
+        .Some(t) => t,
+        .None => return Result.Err("Error: cannot serialize schedule '${s.id}'"),
+    }
+    if !schedule.ensure_dirs(root_canon.clone()) {
+        return Result.Err("Error: cannot create schedules directory under ${root_canon}")
+    }
+    let path: str = schedule.schedule_path(root_canon.clone(), s.id.clone())
+    let tmp: str = "${path}.tmp".clone()
+    let wrote: bool = try {
+        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        return Result.Err("Error: cannot write schedule '${s.id}'")
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp.clone(), path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        let _cleaned: bool = try {
+            std.sys.Fs.remove(tmp.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return Result.Err("Error: cannot write schedule '${s.id}'")
+    }
+    Result.Ok(())
+}
+
+priv fn schedule.try_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some { value: std.sys.Fs.read_text(path.clone())? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn schedule.parse_schedule_text(text: str, file_id: str) -> Result<schedule.Schedule, str> {
+    let v: std.json.Value = try {
+        std.json.decode<std.json.Value>(text.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: corrupt schedule file for '${file_id}'"),
+    }
+    match v.clone() {
+        .Object { .. } => (),
+        _ => return Result.Err("Error: corrupt schedule file for '${file_id}'"),
+    }
+    let stored_id: str = schedule.jstr(v.clone(), "id")
+    Result.Ok(schedule.Schedule {
+        id: if stored_id.len() > 0u64 { stored_id } else { file_id.clone() },
+        name: schedule.jstr(v.clone(), "name"),
+        command: schedule.jstr(v.clone(), "command"),
+        description: schedule.jstr(v.clone(), "description"),
+        cron: schedule.jstr(v.clone(), "cron"),
+        workdir: schedule.jstr(v.clone(), "workdir"),
+        created_ms: schedule.jnum_u64(v.clone(), "created_ms"),
+        last_run_ms: schedule.jnum_u64(v.clone(), "last_run_ms"),
+        next_run_ms: schedule.jnum_u64(v.clone(), "next_run_ms"),
+        enabled: schedule.jbool(v.clone(), "enabled", true),
+    })
+}
+
+priv fn schedule.load_one(root_canon: str, id: str) -> Result<schedule.Schedule, str> needs { std.sys.Fs } {
+    if !schedule.valid_id(id.clone()) {
+        return Result.Err("Error: unknown schedule '${id}'")
+    }
+    let path: str = schedule.schedule_path(root_canon.clone(), id.clone())
+    let text: str = match schedule.try_read_text(path.clone()) {
+        .Some(t) => t,
+        .None => return Result.Err("Error: unknown schedule '${id}'"),
+    }
+    schedule.parse_schedule_text(text.clone(), id.clone())
+}
+
+priv fn schedule.next_sort_key(s: schedule.Schedule) -> u64 {
+    if s.next_run_ms == 0u64 {
+        std.u64.MAX
+    } else {
+        s.next_run_ms
+    }
+}
+
+/// Bubble sort by next_run_ms ascending (0 = no next run sorts
+/// last); ties keep insertion order. No Ord derive on Schedule.
+priv fn schedule.sort_by_next(list: Vec<schedule.Schedule>) -> Vec<schedule.Schedule> {
+    let out: Vec<schedule.Schedule> = Vec.new()
+    for s in list.clone() {
+        out.push(s.clone())
+    }
+    let n: u64 = out.len()
+    if n > 1u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let j: u64 = 0u64
+            while j + 1u64 + i < n {
+                let a: schedule.Schedule = out.get_cloned(j) ?? schedule.Schedule {}
+                let b: schedule.Schedule = out.get_cloned(j + 1u64) ?? schedule.Schedule {}
+                if schedule.next_sort_key(a.clone()) > schedule.next_sort_key(b.clone()) {
+                    out.swap(j, j + 1u64)
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn schedule.list_canon(root_canon: str) -> Result<Vec<schedule.Schedule>, str> needs { std.sys.Fs } {
+    let base: str = schedule.schedules_dir(root_canon.clone())
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(base.clone()) {
+        .Ok(e) => e,
+        .Err(_) => return Result.Ok(Vec.new()),
+    }
+    let out: Vec<schedule.Schedule> = Vec.new()
+    for entry in entries.clone() {
+        if entry.kind is std.sys.FileKind.File && entry.name.ends_with(".json") {
+            let file_id: str = entry.name[0u64..entry.name.len() - 5u64].clone()
+            match schedule.load_one(root_canon.clone(), file_id.clone()) {
+                .Ok(s) => out.push(s.clone()),
+                .Err(message) => return Result.Err(message),
+            }
+        }
+    }
+    Result.Ok(schedule.sort_by_next(out.clone()))
+}
+
+priv fn schedule.names_csv(list: Vec<schedule.Schedule>) -> str {
+    let out: str = ""
+    for s in list.clone() {
+        if out.len() > 0u64 {
+            out.push(",")
+        }
+        out.push(s.name.clone())
+    }
+    out
+}
+
+// --- CRUD --------------------------------------------------------------------
+
+/// Adds a schedule: validates the cron expression (named CronError
+/// text on failure), requires a unique name, and confines workdir
+/// inside root via tools.resolve_rooted ("" stores the root
+/// itself). created_ms = now_ms; next_run_ms is the first cron
+/// occurrence strictly after now_ms (0 when none within 366 days);
+/// enabled starts true. The id follows the session.new_session_id
+/// pattern (`sch-` + that id: pid + monotonic ns + random hex).
+pub fn schedule.add(root: str, input: schedule.NewSchedule, now_ms: u64) -> Result<schedule.Schedule, str> needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if input.name.trim().len() == 0u64 {
+        return Result.Err("Error: schedule name is required")
+    }
+    if input.command.trim().len() == 0u64 {
+        return Result.Err("Error: schedule command is required")
+    }
+    if input.cron.trim().len() == 0u64 {
+        return Result.Err("Error: schedule cron expression is required")
+    }
+    let parsed: schedule.CronExpr = match schedule.parse_cron_result(input.cron.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e.message()),
+    }
+    let root_canon: str = match schedule.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let existing: Vec<schedule.Schedule> = match schedule.list_canon(root_canon.clone()) {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    for s in existing.clone() {
+        if s.name == input.name {
+            return Result.Err("Error: schedule name '${input.name}' already exists (id ${s.id}); existing schedules: ${schedule.names_csv(existing.clone())}")
+        }
+    }
+    let resolved_wd: str = if input.workdir.trim().len() == 0u64 {
+        root_canon.clone()
+    } else {
+        match tools.resolve_rooted(root_canon.clone(), input.workdir.clone()) {
+            .Err(message) => return Result.Err(message),
+            .Ok(p) => p,
+        }
+    }
+    // Mint an id whose file does not exist yet (random makes a
+    // collision vanishingly unlikely; the exists check closes it).
+    let id: str = ""
+    let attempt: u64 = 0u64
+    while attempt < 8u64 {
+        let raw_id: str = try {
+            session.new_session_id()?
+        } catch {
+            std.os.Errno { .. } => return Result.Err("Error: cannot generate schedule id"),
+        }
+        let candidate: str = "sch-${raw_id}".clone()
+        let taken: bool = match try std.sys.Fs.exists(schedule.schedule_path(root_canon.clone(), candidate.clone())) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if !taken {
+            id = candidate.clone()
+            break
+        }
+        attempt = attempt + 1u64
+    }
+    if id.len() == 0u64 {
+        return Result.Err("Error: cannot generate schedule id")
+    }
+    let sched: schedule.Schedule = schedule.Schedule {
+        id: id.clone(),
+        name: input.name.clone(),
+        command: input.command.clone(),
+        description: input.description.clone(),
+        cron: input.cron.clone(),
+        workdir: resolved_wd.clone(),
+        created_ms: now_ms,
+        last_run_ms: 0u64,
+        next_run_ms: schedule.next_run_after_parsed(parsed.clone(), now_ms),
+        enabled: true,
+    }
+    match schedule.write_schedule(root_canon.clone(), sched.clone()) {
+        .Ok(_) => Result.Ok(sched.clone()),
+        .Err(message) => Result.Err(message),
+    }
+}
+
+/// All schedules under root, sorted by next_run_ms ascending
+/// (0 = no next run sorts last). A missing schedules directory
+/// lists empty; a corrupt schedule file fails loud naming it.
+pub fn schedule.list(root: str) -> Result<Vec<schedule.Schedule>, str> needs { std.sys.Fs } {
+    let root_canon: str = match schedule.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    schedule.list_canon(root_canon.clone())
+}
+
+/// Deletes one schedule file. Unknown or unsafe ids are an error.
+pub fn schedule.remove(root: str, id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let root_canon: str = match schedule.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    match schedule.load_one(root_canon.clone(), id.clone()) {
+        .Ok(_) => (),
+        .Err(message) => return Result.Err(message),
+    }
+    let path: str = schedule.schedule_path(root_canon.clone(), id.clone())
+    let removed: bool = try {
+        std.sys.Fs.remove(path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if removed {
+        Result.Ok(())
+    } else {
+        Result.Err("Error: cannot remove schedule '${id}'")
+    }
+}
+
+/// Enables or disables a schedule, persisted atomically. When
+/// enabling, next_run_ms is recomputed strictly after now_ms (no
+/// stale past-due entry, no catch-up of runs missed while disabled).
+pub fn schedule.set_enabled(root: str, id: str, enabled: bool, now_ms: u64) -> Result<schedule.Schedule, str> needs { std.sys.Fs } {
+    let root_canon: str = match schedule.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let sched: schedule.Schedule = match schedule.load_one(root_canon.clone(), id.clone()) {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    sched.enabled = enabled
+    if enabled {
+        let parsed: schedule.CronExpr = match schedule.parse_cron_result(sched.cron.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e.message()),
+        }
+        sched.next_run_ms = schedule.next_run_after_parsed(parsed.clone(), now_ms)
+    }
+    match schedule.write_schedule(root_canon.clone(), sched.clone()) {
+        .Ok(_) => Result.Ok(sched.clone()),
+        .Err(message) => Result.Err(message),
+    }
+}
+
+/// Enabled schedules whose next_run_ms is at or before now_ms
+/// (next_run_ms 0 never due), sorted by next_run_ms ascending.
+/// This is the loop-start poll; it mutates nothing.
+pub fn schedule.due(root: str, now_ms: u64) -> Result<Vec<schedule.Schedule>, str> needs { std.sys.Fs } {
+    let all: Vec<schedule.Schedule> = match schedule.list(root.clone()) {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let out: Vec<schedule.Schedule> = Vec.new()
+    for s in all.clone() {
+        if s.enabled && s.next_run_ms > 0u64 && s.next_run_ms <= now_ms {
+            out.push(s.clone())
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Records a run at now_ms: last_run_ms = now_ms and
+/// next_run_ms = first cron occurrence strictly after now_ms,
+/// persisted atomically. Because next is computed from now (not
+/// from the old next), runs missed while down are skipped: no
+/// catch-up storm, exactly one execution per mark.
+pub fn schedule.mark_ran(root: str, id: str, now_ms: u64) -> Result<schedule.Schedule, str> needs { std.sys.Fs } {
+    let root_canon: str = match schedule.resolve_root(root.clone()) {
+        .Ok(p) => p,
+        .Err(message) => return Result.Err(message),
+    }
+    let sched: schedule.Schedule = match schedule.load_one(root_canon.clone(), id.clone()) {
+        .Ok(v) => v,
+        .Err(message) => return Result.Err(message),
+    }
+    let parsed: schedule.CronExpr = match schedule.parse_cron_result(sched.cron.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e.message()),
+    }
+    sched.last_run_ms = now_ms
+    sched.next_run_ms = schedule.next_run_after_parsed(parsed.clone(), now_ms)
+    match schedule.write_schedule(root_canon.clone(), sched.clone()) {
+        .Ok(_) => Result.Ok(sched.clone()),
+        .Err(message) => Result.Err(message),
+    }
+}
+
+// --- tool-ready wrappers -------------------------------------------------------
+
+priv fn schedule.parse_object(arguments: str, tool: str) -> Result<std.json.Value, str> {
+    let v: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+    match v.clone() {
+        .Object { .. } => Result.Ok(v),
+        _ => Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+}
+
+priv fn schedule.req_str(v: std.json.Value, key: str) -> Result<str, str> {
+    match schedule.jget(v.clone(), key.clone()) {
+        .Some(.Str { value }) => Result.Ok(value),
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a string"),
+        .None => Result.Err("Error: tool arguments: missing required field '${key}'"),
+    }
+}
+
+priv fn schedule.opt_str(v: std.json.Value, key: str) -> Result<str, str> {
+    match schedule.jget(v.clone(), key.clone()) {
+        .Some(.Str { value }) => Result.Ok(value),
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a string"),
+        .None => Result.Ok("".clone()),
+    }
+}
+
+priv fn schedule.bool_word(b: bool) -> str {
+    if b {
+        "true".clone()
+    } else {
+        "false".clone()
+    }
+}
+
+priv fn schedule.shown_command(command: str) -> str {
+    if command.len() > 80u64 {
+        command[0u64..80u64].clone()
+    } else {
+        command.clone()
+    }
+}
+
+/// Dispatch core for schedule_add with an injected now (tests).
+/// Parses {"name", "command", "description"?, "cron", "workdir"?}.
+pub fn schedule.run_add_arguments_at(args_json: str, root: str, now_ms: u64) -> tools.Outcome needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let v: std.json.Value = match schedule.parse_object(args_json.clone(), "schedule_add") {
+        .Ok(x) => x,
+        .Err(message) => return schedule.err_outcome(message),
+    }
+    let name: str = match schedule.req_str(v.clone(), "name") {
+        .Ok(x) => x,
+        .Err(message) => return schedule.err_outcome(message),
+    }
+    let command: str = match schedule.req_str(v.clone(), "command") {
+        .Ok(x) => x,
+        .Err(message) => return schedule.err_outcome(message),
+    }
+    let cron: str = match schedule.req_str(v.clone(), "cron") {
+        .Ok(x) => x,
+        .Err(message) => return schedule.err_outcome(message),
+    }
+    let description: str = match schedule.opt_str(v.clone(), "description") {
+        .Ok(x) => x,
+        .Err(message) => return schedule.err_outcome(message),
+    }
+    let workdir: str = match schedule.opt_str(v.clone(), "workdir") {
+        .Ok(x) => x,
+        .Err(message) => return schedule.err_outcome(message),
+    }
+    let input: schedule.NewSchedule = schedule.NewSchedule {
+        name: name.clone(),
+        command: command.clone(),
+        description: description.clone(),
+        cron: cron.clone(),
+        workdir: workdir.clone(),
+    }
+    match schedule.add(root.clone(), input.clone(), now_ms) {
+        .Err(message) => schedule.err_outcome(message),
+        .Ok(s) => tools.Outcome {
+            text: "schedule ${s.id} added (name=${s.name}, cron=${s.cron}, next_run_ms=${s.next_run_ms}, enabled=${schedule.bool_word(s.enabled)})",
+            is_error: false,
+        },
+    }
+}
+
+/// Dispatch entry for schedule_add: like the _at variant but with
+/// the live wall clock as now.
+pub fn schedule.run_add_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    schedule.run_add_arguments_at(args_json.clone(), root.clone(), schedule.now_ms())
+}
+
+/// Dispatch entry for schedule_list: one line per schedule, sorted
+/// by next_run_ms: id, name, next_run_ms, cron, enabled, command.
+pub fn schedule.run_list_arguments(root: str) -> tools.Outcome needs { std.sys.Fs } {
+    match schedule.list(root.clone()) {
+        .Err(message) => schedule.err_outcome(message),
+        .Ok(list) => {
+            if list.len() == 0u64 {
+                return tools.Outcome { text: "(no schedules)\n".clone(), is_error: false }
+            }
+            let out: str = ""
+            for s in list.clone() {
+                out.push("${s.id} ${s.name} next_run_ms=${s.next_run_ms} cron=${s.cron} enabled=${schedule.bool_word(s.enabled)} command=${schedule.shown_command(s.command.clone())}\n")
+            }
+            tools.Outcome { text: out, is_error: false }
+        },
+    }
+}
+
+/// Dispatch entry for schedule_remove: parses {"id": "..."}
+/// (`schedule_id` alias accepted) and deletes the schedule file.
+pub fn schedule.run_remove_arguments(args_json: str, root: str) -> tools.Outcome needs { std.sys.Fs } {
+    let v: std.json.Value = match schedule.parse_object(args_json.clone(), "schedule_remove") {
+        .Ok(x) => x,
+        .Err(message) => return schedule.err_outcome(message),
+    }
+    let id: str = match schedule.req_str(v.clone(), "id") {
+        .Ok(x) => x,
+        .Err(_) => match schedule.req_str(v.clone(), "schedule_id") {
+            .Ok(x) => x,
+            .Err(message) => return schedule.err_outcome(message),
+        },
+    }
+    if id.trim().len() == 0u64 {
+        return schedule.err_outcome("Error: tool arguments: field 'id' must be non-empty")
+    }
+    match schedule.remove(root.clone(), id.clone()) {
+        .Err(message) => schedule.err_outcome(message),
+        .Ok(_) => tools.Outcome { text: "schedule ${id} removed", is_error: false },
+    }
+}
+
+/// Dispatch core for the internal due render with an injected now:
+/// one `id name next_run_ms=... command=...` line per due schedule.
+pub fn schedule.run_due_arguments_at(root: str, now_ms: u64) -> tools.Outcome needs { std.sys.Fs } {
+    match schedule.due(root.clone(), now_ms) {
+        .Err(message) => schedule.err_outcome(message),
+        .Ok(list) => {
+            if list.len() == 0u64 {
+                return tools.Outcome { text: "(no due schedules)\n".clone(), is_error: false }
+            }
+            let out: str = ""
+            for s in list.clone() {
+                out.push("${s.id} ${s.name} next_run_ms=${s.next_run_ms} command=${s.command.clone()}\n")
+            }
+            tools.Outcome { text: out, is_error: false }
+        },
+    }
+}
+
+/// Internal due render with the live wall clock (loop/tests; there
+/// is deliberately no schedule_due model tool or spec).
+pub fn schedule.run_due_arguments(root: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    schedule.run_due_arguments_at(root.clone(), schedule.now_ms())
+}
+
+/// Model-visible spec for schedule_add. NOT registered here:
+/// registration and dispatch wiring are the CTO's step.
+pub fn schedule.schedule_add_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "schedule_add",
+        description: "Add a recurring schedule: a shell command run on a 5-field UTC cron expression (minute hour day-of-month month day-of-week; *, lists, ranges and steps supported; day-of-week 0-7). The schedule is stored under .dsh-blood/schedules and fired by the loop when due (missed runs are skipped, never caught up). workdir must stay inside the workspace.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"cron\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"name\",\"command\",\"cron\"]}",
+    }
+}
+
+/// Model-visible spec for schedule_list (see schedule_add_spec note).
+pub fn schedule.schedule_list_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "schedule_list",
+        description: "List recurring schedules sorted by next run: id, name, next_run_ms, cron, enabled flag and command.",
+        parameters: "{\"type\":\"object\",\"properties\":{}}",
+    }
+}
+
+/// Model-visible spec for schedule_remove (see schedule_add_spec note).
+pub fn schedule.schedule_remove_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "schedule_remove",
+        description: "Remove a recurring schedule by its id (from schedule_add or schedule_list).",
+        parameters: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+    }
+}
+
+/// All three schedule specs in registration order (add, list,
+/// remove). There is no due spec: due execution is internal.
+pub fn schedule.specs() -> Vec<wire.ToolSpec> {
+    let out: Vec<wire.ToolSpec> = Vec.new()
+    out.push(schedule.schedule_add_spec())
+    out.push(schedule.schedule_list_spec())
+    out.push(schedule.schedule_remove_spec())
+    out
+}
+
+// --- tests -------------------------------------------------------------------
+
+priv fn schedule.test_invalid(expr: str, expected_field: str) -> bool {
+    let bad: bool = try {
+        let _parsed: schedule.CronExpr = schedule.parse_cron(expr.clone())?
+        false
+    } catch {
+        schedule.CronError.Invalid { field, .. } => field == expected_field,
+        _ => false,
+    }
+    bad
+}
+
+priv fn schedule.test_unwrap_schedule(r: Result<schedule.Schedule, str>) -> schedule.Schedule {
+    match r {
+        .Ok(s) => s.clone(),
+        .Err(_) => {
+            assert false
+            schedule.Schedule {}
+        },
+    }
+}
+
+priv fn schedule.test_unwrap_list(r: Result<Vec<schedule.Schedule>, str>) -> Vec<schedule.Schedule> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+}
+
+priv fn schedule.test_unwrap_unit(r: Result<(), str>) -> bool {
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+test "cron parser valid table: star lists ranges steps dow 7" {
+    let star: schedule.CronExpr = schedule.parse_cron("* * * * *")?
+    assert star.minutes.len() == 60u64
+    assert star.hours.len() == 24u64
+    assert star.doms.len() == 31u64
+    assert star.months.len() == 12u64
+    assert !star.dom_restricted
+    assert !star.dow_restricted
+    let listed: schedule.CronExpr = schedule.parse_cron("1,2,10-12/2 9-17/4 * * *")?
+    assert listed.minutes.len() == 4u64
+    assert (listed.minutes.get_cloned(0) ?? 99u64) == 1u64
+    assert (listed.minutes.get_cloned(1) ?? 99u64) == 2u64
+    assert (listed.minutes.get_cloned(2) ?? 99u64) == 10u64
+    assert (listed.minutes.get_cloned(3) ?? 99u64) == 12u64
+    assert listed.hours.len() == 3u64
+    assert (listed.hours.get_cloned(1) ?? 99u64) == 13u64
+    let stepped: schedule.CronExpr = schedule.parse_cron("*/15 * * * *")?
+    assert stepped.minutes.len() == 4u64
+    assert (stepped.minutes.get_cloned(3) ?? 99u64) == 45u64
+    let sunday7: schedule.CronExpr = schedule.parse_cron("0 0 * * 7")?
+    assert sunday7.dows.len() == 1u64
+    assert (sunday7.dows.get_cloned(0) ?? 99u64) == 0u64
+    assert sunday7.dow_restricted
+    let sun_range: schedule.CronExpr = schedule.parse_cron("0 0 * * 5-7")?
+    assert sun_range.dows.len() == 3u64
+    assert schedule.contains_u64(sun_range.dows.clone(), 0u64)
+    assert schedule.contains_u64(sun_range.dows.clone(), 5u64)
+    assert schedule.contains_u64(sun_range.dows.clone(), 6u64)
+    // Whitespace runs (tabs, multiple spaces) still split to 5 fields.
+    let spaced: schedule.CronExpr = schedule.parse_cron("0  9\t* * *")?
+    assert (spaced.hours.get_cloned(0) ?? 99u64) == 9u64
+}
+
+test "cron parser invalid table names the field" {
+    assert schedule.test_invalid("61 * * * *", "minute")
+    assert schedule.test_invalid("a * * * *", "minute")
+    assert schedule.test_invalid("* 24 * * *", "hour")
+    assert schedule.test_invalid("* * 0 * *", "day-of-month")
+    assert schedule.test_invalid("* * 32 * *", "day-of-month")
+    assert schedule.test_invalid("* * * 13 *", "month")
+    assert schedule.test_invalid("* * * 0 *", "month")
+    assert schedule.test_invalid("* * * * 8", "day-of-week")
+    assert schedule.test_invalid("*/0 * * * *", "minute")
+    assert schedule.test_invalid("5-2 * * * *", "minute")
+    assert schedule.test_invalid("1,,2 * * * *", "minute")
+    assert schedule.test_invalid("1- * * * *", "minute")
+    assert schedule.test_invalid("-5 * * * *", "minute")
+    assert schedule.test_invalid("1/2/3 * * * *", "minute")
+    let short_count: bool = try {
+        let _parsed: schedule.CronExpr = schedule.parse_cron("* * * *")?
+        false
+    } catch { schedule.CronError.WrongFieldCount { count, .. } => count == 4u64, _ => false }
+    assert short_count
+    let long_count: bool = try {
+        let _parsed: schedule.CronExpr = schedule.parse_cron("* * * * * *")?
+        false
+    } catch { schedule.CronError.WrongFieldCount { count, .. } => count == 6u64, _ => false }
+    assert long_count
+    let msg: str = try {
+        let _parsed: schedule.CronExpr = schedule.parse_cron("* 24 * * *")?
+        "NOERROR".clone()
+    } catch { e => e.message() }
+    assert msg.contains("hour")
+    assert msg.contains("* 24 * * *")
+}
+
+test "cron matcher truth table incl POSIX dom/dow OR" {
+    // 2024-01-01T00:00:00Z = 1704067200000 (a Monday).
+    let jan1: u64 = 1704067200000u64
+    assert schedule.cron_matches("* * * * *", jan1)?
+    assert schedule.cron_matches("0 0 * * *", jan1)?
+    assert !schedule.cron_matches("0 9 * * *", jan1)?
+    assert schedule.cron_matches("0 9 * * *", jan1 + 32400000u64)?
+    assert schedule.cron_matches("*/15 * * * *", jan1 + 900000u64)?
+    assert !schedule.cron_matches("*/15 * * * *", jan1 + 960000u64)?
+    // Weekday-only: Monday Jan 1 matches 1-5, Saturday Jan 6 does not.
+    assert schedule.cron_matches("0 9 * * 1-5", jan1 + 32400000u64)?
+    assert !schedule.cron_matches("0 9 * * 1-5", jan1 + 432000000u64 + 32400000u64)?
+    // Sunday = 0 and = 7: Jan 7 2024 is a Sunday.
+    let jan7: u64 = jan1 + 518400000u64
+    assert schedule.cron_matches("0 0 * * 0", jan7)?
+    assert schedule.cron_matches("0 0 * * 7", jan7)?
+    assert !schedule.cron_matches("0 0 * * 0", jan1)?
+    // DOM-only restricted: 15th matches on Jan 15 regardless of weekday.
+    assert schedule.cron_matches("0 0 15 * *", jan1 + 1209600000u64)?
+    assert !schedule.cron_matches("0 0 15 * *", jan1 + 604800000u64)?
+    // POSIX OR: both restricted -> Monday Jan 8 matches via dow even
+    // though dom is 8, and Feb 15 (Thursday) matches via dom.
+    assert schedule.cron_matches("0 0 15 * 1", jan1 + 604800000u64)?
+    assert schedule.cron_matches("0 0 15 * 1", jan1 + 3888000000u64)?
+    // Tuesday Jan 9 matches neither dom=15 nor dow=Monday.
+    assert !schedule.cron_matches("0 0 15 * 1", jan1 + 691200000u64)?
+}
+
+test "next_run_after: hourly daily weekday leap and no-match" {
+    let jan1: u64 = 1704067200000u64
+    // Hourly: strictly after Jan 1 00:00 is 01:00.
+    assert schedule.next_run_after("0 * * * *", jan1)? == jan1 + 3600000u64
+    // Daily 9am: same morning.
+    assert schedule.next_run_after("0 9 * * *", jan1)? == jan1 + 32400000u64
+    // Weekday 9am after Friday Jan 5 09:00 -> Monday Jan 8 09:00.
+    let fri9: u64 = jan1 + 345600000u64 + 32400000u64
+    assert schedule.next_run_after("0 9 * * 1-5", fri9)? == jan1 + 604800000u64 + 32400000u64
+    // Every minute: next minute boundary.
+    assert schedule.next_run_after("* * * * *", jan1 + 30000u64)? == jan1 + 60000u64
+    // Feb 29 leap: after 2023-03-01T00:00Z (1677628800000) the next
+    // Feb 29 is 2024-02-29T00:00Z (1709164800000).
+    assert schedule.next_run_after("0 0 29 2 *", 1677628800000u64)? == 1709164800000u64
+    // Feb 30 never happens: 0 sentinel within the 366-day window.
+    assert schedule.next_run_after("0 0 30 2 *", jan1)? == 0u64
+    // POSIX OR via next_run: after Tue Jan 16 the next hit for
+    // "15th OR Monday" is Monday Jan 22, before Feb 15.
+    let jan16: u64 = jan1 + 1296000000u64
+    assert schedule.next_run_after("0 0 15 * 1", jan16)? == jan1 + 1814400000u64
+}
+
+test "schedule CRUD due mark_ran cycle in a temp workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-schedule")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        let jan1: u64 = 1704067200000u64
+        let hourly: schedule.Schedule = schedule.test_unwrap_schedule(schedule.add(root.clone(), schedule.NewSchedule {
+            name: "hourly".clone(),
+            command: "echo hourly".clone(),
+            description: "every hour".clone(),
+            cron: "0 * * * *".clone(),
+            workdir: "".clone(),
+        }, jan1))
+        assert hourly.id.starts_with("sch-")
+        assert hourly.enabled
+        assert hourly.created_ms == jan1
+        assert hourly.last_run_ms == 0u64
+        assert hourly.next_run_ms == jan1 + 3600000u64
+        // Stored as exactly one JSON file under .dsh-blood/schedules.
+        let stored_path: str = std.path.join(std.path.join(std.path.join(root.clone(), ".dsh-blood"), "schedules"), "${hourly.id}.json".clone())
+        let stored: str = std.sys.Fs.read_text(stored_path.clone())?
+        assert stored.contains("\"cron\":\"0 * * * *\"")
+        assert stored.contains("\"name\":\"hourly\"")
+        let daily: schedule.Schedule = schedule.test_unwrap_schedule(schedule.add(root.clone(), schedule.NewSchedule {
+            name: "daily".clone(),
+            command: "echo daily".clone(),
+            description: "".clone(),
+            cron: "0 9 * * *".clone(),
+            workdir: "sub".clone(),
+        }, jan1))
+        assert daily.next_run_ms == jan1 + 32400000u64
+        assert daily.workdir.ends_with("/sub")
+        // Duplicate name: loud error listing existing names.
+        let dup: bool = match schedule.add(root.clone(), schedule.NewSchedule {
+            name: "hourly".clone(),
+            command: "echo again".clone(),
+            description: "".clone(),
+            cron: "* * * * *".clone(),
+            workdir: "".clone(),
+        }, jan1) {
+            .Err(message) => message.contains("already exists") && message.contains("daily") && message.contains("hourly"),
+            .Ok(_) => false,
+        }
+        assert dup
+        // Invalid cron rejected at add time, naming the field.
+        let bad_cron: bool = match schedule.add(root.clone(), schedule.NewSchedule {
+            name: "broken".clone(),
+            command: "echo x".clone(),
+            description: "".clone(),
+            cron: "* 24 * * *".clone(),
+            workdir: "".clone(),
+        }, jan1) {
+            .Err(message) => message.contains("hour"),
+            .Ok(_) => false,
+        }
+        assert bad_cron
+        // Workdir escapes (relative and absolute) are rejected.
+        let esc_rel: bool = match schedule.add(root.clone(), schedule.NewSchedule {
+            name: "escape-rel".clone(),
+            command: "echo x".clone(),
+            description: "".clone(),
+            cron: "* * * * *".clone(),
+            workdir: "../outside".clone(),
+        }, jan1) {
+            .Err(message) => message.contains("escapes workspace root"),
+            .Ok(_) => false,
+        }
+        assert esc_rel
+        let esc_abs: bool = match schedule.add(root.clone(), schedule.NewSchedule {
+            name: "escape-abs".clone(),
+            command: "echo x".clone(),
+            description: "".clone(),
+            cron: "* * * * *".clone(),
+            workdir: td.path().clone(),
+        }, jan1) {
+            .Err(message) => message.contains("escapes workspace root"),
+            .Ok(_) => false,
+        }
+        assert esc_abs
+        // list sorted by next_run: hourly (01:00) before daily (09:00).
+        let all: Vec<schedule.Schedule> = schedule.test_unwrap_list(schedule.list(root.clone()))
+        assert all.len() == 2u64
+        assert (all.get_cloned(0) ?? schedule.Schedule {}).name == "hourly"
+        assert (all.get_cloned(1) ?? schedule.Schedule {}).name == "daily"
+        // due: nothing at creation instant; hourly at exactly 01:00.
+        assert schedule.test_unwrap_list(schedule.due(root.clone(), jan1)).len() == 0u64
+        let due1: Vec<schedule.Schedule> = schedule.test_unwrap_list(schedule.due(root.clone(), jan1 + 3600000u64))
+        assert due1.len() == 1u64
+        assert (due1.get_cloned(0) ?? schedule.Schedule {}).id == hourly.id
+        // mark_ran at 05:00 skips the missed 02/03/04 runs: next 06:00.
+        let ran: schedule.Schedule = schedule.test_unwrap_schedule(schedule.mark_ran(root.clone(), hourly.id.clone(), jan1 + 18000000u64))
+        assert ran.last_run_ms == jan1 + 18000000u64
+        assert ran.next_run_ms == jan1 + 21600000u64
+        assert schedule.test_unwrap_list(schedule.due(root.clone(), jan1 + 18000000u64)).len() == 0u64
+        // Disable daily: it is not due at 09:00 while disabled.
+        let disabled: schedule.Schedule = schedule.test_unwrap_schedule(schedule.set_enabled(root.clone(), daily.id.clone(), false, jan1))
+        assert !disabled.enabled
+        let due2: Vec<schedule.Schedule> = schedule.test_unwrap_list(schedule.due(root.clone(), jan1 + 32400000u64))
+        assert due2.len() == 1u64
+        assert (due2.get_cloned(0) ?? schedule.Schedule {}).id == hourly.id
+        // Re-enable at 10:00: next recomputed to Jan 2 09:00, not due now.
+        let enabled: schedule.Schedule = schedule.test_unwrap_schedule(schedule.set_enabled(root.clone(), daily.id.clone(), true, jan1 + 36000000u64))
+        assert enabled.enabled
+        assert enabled.next_run_ms == jan1 + 86400000u64 + 32400000u64
+        // Atomic writes left no temp files behind.
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(std.path.join(root.clone(), ".dsh-blood"), "schedules"))?
+        for entry in entries.clone() {
+            assert !entry.name.contains(".tmp")
+        }
+        // Remove: file gone from list; second removal errors; hostile
+        // ids cannot escape the schedules directory.
+        assert schedule.test_unwrap_unit(schedule.remove(root.clone(), hourly.id.clone()))
+        assert schedule.test_unwrap_list(schedule.list(root.clone())).len() == 1u64
+        let gone: bool = match schedule.remove(root.clone(), hourly.id.clone()) {
+            .Err(message) => message.contains("unknown schedule"),
+            .Ok(_) => false,
+        }
+        assert gone
+        let hostile: bool = match schedule.remove(root.clone(), "../daily") {
+            .Err(message) => message.contains("unknown schedule"),
+            .Ok(_) => false,
+        }
+        assert hostile
+        let unknown_mark: bool = match schedule.mark_ran(root.clone(), "sch-nope", jan1) {
+            .Err(message) => message.contains("unknown schedule"),
+            .Ok(_) => false,
+        }
+        assert unknown_mark
+    }
+}
+
+test "run_arguments renders and specs have the tools shape" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-schedule-args")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let jan1: u64 = 1704067200000u64
+        let bad: tools.Outcome = schedule.run_add_arguments_at("{\"name\":\"x\"}".clone(), root.clone(), jan1)
+        assert bad.is_error
+        let bad_cron_out: tools.Outcome = schedule.run_add_arguments_at("{\"name\":\"x\",\"command\":\"echo x\",\"cron\":\"61 * * * *\"}".clone(), root.clone(), jan1)
+        assert bad_cron_out.is_error
+        assert bad_cron_out.text.contains("minute")
+        let out: tools.Outcome = schedule.run_add_arguments_at("{\"name\":\"args-hourly\",\"command\":\"echo via-args\",\"cron\":\"0 * * * *\"}".clone(), root.clone(), jan1)
+        assert !out.is_error
+        assert out.text.contains("args-hourly")
+        let list_out: tools.Outcome = schedule.run_list_arguments(root.clone())
+        assert !list_out.is_error
+        assert list_out.text.contains("args-hourly")
+        assert list_out.text.contains("0 * * * *")
+        assert list_out.text.contains("enabled=true")
+        // Due render (internal): due at exactly its next_run, not before.
+        let not_due: tools.Outcome = schedule.run_due_arguments_at(root.clone(), jan1)
+        assert not_due.text.contains("(no due schedules)")
+        let due_out: tools.Outcome = schedule.run_due_arguments_at(root.clone(), jan1 + 3600000u64)
+        assert due_out.text.contains("args-hourly")
+        assert due_out.text.contains("echo via-args")
+        assert due_out.text.contains("next_run_ms=")
+        // Remove via the id shown in the list render.
+        let all: Vec<schedule.Schedule> = schedule.test_unwrap_list(schedule.list(root.clone()))
+        let id: str = (all.get_cloned(0) ?? schedule.Schedule {}).id.clone()
+        let removed: tools.Outcome = schedule.run_remove_arguments("{\"id\":\"${id}\"}".clone(), root.clone())
+        assert !removed.is_error
+        assert removed.text.contains("removed")
+        let removed_again: tools.Outcome = schedule.run_remove_arguments("{\"id\":\"${id}\"}".clone(), root.clone())
+        assert removed_again.is_error
+        let empty_list: tools.Outcome = schedule.run_list_arguments(root.clone())
+        assert empty_list.text.contains("(no schedules)")
+        // Live-clock wrappers exist and do not error on an empty root dir.
+        let live_due: tools.Outcome = schedule.run_due_arguments(root.clone())
+        assert !live_due.is_error
+        // Specs: exactly add/list/remove, no due tool.
+        assert schedule.schedule_add_spec().name == "schedule_add"
+        assert schedule.schedule_add_spec().parameters.contains("\"cron\"")
+        assert schedule.schedule_add_spec().parameters.contains("\"workdir\"")
+        assert schedule.schedule_list_spec().name == "schedule_list"
+        assert schedule.schedule_remove_spec().name == "schedule_remove"
+        assert schedule.schedule_remove_spec().parameters.contains("\"id\"")
+        assert schedule.specs().len() == 3u64
+        for spec in schedule.specs().clone() {
+            assert spec.name != "schedule_due"
+        }
+    }
+}

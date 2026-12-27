@@ -871,6 +871,27 @@ pub fn tools.specs() -> Vec<wire.ToolSpec> {
     for job_spec in jobs.specs().clone() {
         specs.push(job_spec.clone())
     }
+    // Phase 4 (GAP-MOTOR 2.5): terminal sessions, appended last
+    // in this order. Spec bodies live in terminal.blood;
+    // dispatch in agent.blood (registry threaded through
+    // dispatch_with_terminals).
+    for term_spec in terminal.specs().clone() {
+        specs.push(term_spec.clone())
+    }
+    // Phase 4 remainder: LSP diagnostics/hover/definition, goal
+    // tools and recurring schedules, appended last in this order.
+    // Spec bodies live in lsp.blood / goal.blood / schedule.blood;
+    // dispatch lives in agent.blood (goal state threaded through
+    // ApprovalPolicy.goal_state).
+    specs.push(lsp.diagnostics_spec())
+    specs.push(lsp.hover_spec())
+    specs.push(lsp.definition_spec())
+    specs.push(goal.start_spec())
+    specs.push(goal.complete_spec())
+    specs.push(goal.block_spec())
+    for sched_spec in schedule.specs().clone() {
+        specs.push(sched_spec.clone())
+    }
     specs
 }
 

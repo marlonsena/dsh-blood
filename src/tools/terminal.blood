@@ -1,0 +1,894 @@
+/// `terminal_*` tools (phase 4, GAP-MOTOR 2.5): long-lived shell
+/// sessions the model creates, writes input to, reads incremental
+/// output from, lists and kills. Upstream names mirrored:
+/// `terminal_create`, `terminal_write`, `terminal_read`,
+/// `terminal_kill`, `terminal_list`.
+///
+/// PTY path chosen, with probe evidence (2026-12-26, /tmp probes):
+/// - `pkg/pty` exists in the blood repo (`pty.Pty.spawn` with
+///   `SpawnOptions{cwd, env, size}`, `read_within`, `write_all`,
+///   `resize`, `kill_and_close`; every op `needs { pty.PtySys,
+///   std.os.Libc }`). `Dep { name: "pty", source: .Blood,
+///   allow_ffi: true }` + `ffi: Ffi {}` + `blood pkg lock` DID
+///   resolve online (locked v0.0.24) and a /tmp program built and
+///   ran a real PTY bash (`PTY_OK`, echo + prompt + output). Bare
+///   `Dep { name: "pty" }` fails ("not a workspace member"), the
+///   `.Path` source fails outside a common-ancestor workspace, and
+///   offline lock fails ("Git mirror unavailable offline").
+/// - BUT the Pty needs-cascade cannot land inside this phase's
+///   write scope: providing `pty.PtySys`/`std.os.Libc` is root-only
+///   (main/test `provide` sites; a helper-level `provide` was
+///   refused `service_wiring` in the probe). Threading those needs
+///   through dispatch would force edits to `app/main.blood`,
+///   `app/acp.blood` and every test `provide` that calls dispatch.
+///   So no pkg dep is added (package.blood untouched) and the
+///   fallback below is used instead.
+/// - `which script` -> `/usr/bin/script`. A pipe-driven probe
+///   (`script -q -c "/bin/bash --norc -i" /dev/null` over plain
+///   stdin/stdout pipes) gave a REAL pty: the shell reported
+///   `[ -t 0 ]` true, input echoed, prompt shown, `cd` persisted
+///   across writes, `exit` ended the session. Chosen: spawn the
+///   shell under `script` via `std.sys.spawn_io` pipes whenever
+///   `script` is on PATH (scrubbed child env, same deny-list as
+///   `bash_persistent`, `TERM=xterm` added when absent).
+/// - Fallback when `script` is absent: plain `/bin/bash --norc`
+///   on pipes (the `bash_persistent` seam). That shell has NO pty:
+///   no echo, no job control, `[ -t 0 ]` false, programs that
+///   require a tty degrade. Documented limitation, not hidden.
+///
+/// Registry threading (mirrors `bash_persistent`): a
+/// `Vec<terminal.Session>` is move-threaded through the new
+/// `agent.dispatch_with_terminals` variant (the loop keeps one
+/// registry per turn and closes it once at turn end via
+/// `terminal.close_all`); legacy dispatch delegates with an empty
+/// registry and closes whatever it created. `Session` is linear
+/// (it holds the `IoChild`); entries are extracted with
+/// `std.mem.replace` against a dead placeholder and put back the
+/// same way (probe-verified: `Vec.get_view`/`Vec.set` refuse
+/// non-`Discard` elements, index reads and `mem.replace` work).
+/// Ids are `term-<n>`, n = registry length + 1 at creation; dead
+/// entries stay in the registry (marked `dead`, child consumed),
+/// so ids are never reused inside a turn and `terminal_list`
+/// shows the full history with alive/dead state.
+///
+/// Output discipline: each session accumulates every byte read
+/// into `buf` (absolute offsets `base`..`base+len`; `cursor` is
+/// the absolute offset already returned). `terminal_write` writes
+/// the input (plus a trailing newline unless it already ends with
+/// one) and polls briefly (50ms slices, 100ms quiet or 1000ms
+/// budget); `terminal_read` polls briefly too (300ms budget).
+/// Both return the unread slice since `cursor` and advance it.
+/// The buffer is capped: past 128KiB the front is dropped
+/// (`base`/`cursor` adjusted, dropped unread bytes are lost and
+/// counted in the truncation note). A single render over 64KiB
+/// shows head 32KiB + tail 32KiB with a `[truncated: ...]` note
+/// and spills the full unread slice via `tools.write_spill`.
+/// Stderr is drained into the same buffer (on the `script` path
+/// that pipe carries script's own diagnostics, normally empty;
+/// on the plain fallback it carries the shell's stderr, merged
+/// PTY-style). A shell that exits (EOF/`try_wait`) or fails io
+/// is consumed (process group aborted) and marked dead; later
+/// writes/reads on it answer a named dead-session error.
+///
+/// Policy notes: in plan mode every `terminal_*` name is denied
+/// by `plan.allows` default-deny for non-listed tools
+/// (`plan.blood` is outside this phase's write scope, so even
+/// `terminal_read`/`terminal_list` stay denied there; noted for
+/// the CTO). The read-only gate in agent dispatch additionally
+/// denies `terminal_create`/`terminal_write` (mutating);
+/// `terminal_read`/`terminal_list`/`terminal_kill` observe or
+/// stop sessions the caller already owns, mirroring job_poll/
+/// job_list/job_kill. No `terminal_resize`: `script` gives the
+/// child a fixed-size pty (no resize channel on the pipe seam).
+/// This is NOT a sandbox beyond the confined creation workdir
+/// (same residual as the bash tools: written shell commands can
+/// `cd` anywhere).
+namespace terminal
+
+/// One long-lived terminal session. Linear: the `child` handle
+/// must be consumed exactly once (threaded through dispatch and
+/// finally `terminal.close`/`close_all`). Dead sessions have
+/// `child = None` (handle consumed by abort) and stay in the
+/// registry so ids are never reused and list shows history.
+/// The default `Session {}` is the never-started placeholder
+/// used for `std.mem.replace` extraction.
+pub struct terminal.Session {
+    pub child: Option<std.sys.IoChild> = Option.None,
+    pub id: str = "",
+    pub cwd: str = "",
+    pub root: str = "",
+    pub created_ms: u64 = 0u64,
+    pub dead: bool = true,
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub base: u64 = 0u64,
+    pub cursor: u64 = 0u64,
+}
+
+/// Buffer cap in bytes: past this the front is dropped down to
+/// `BUF_KEEP_BYTES`, `base`/`cursor` advancing with the drop.
+pub const terminal.BUF_CAP_BYTES: u64 = 131072u64;
+pub const terminal.BUF_KEEP_BYTES: u64 = 65536u64;
+/// Single-render cap: unread slices over this render head+tail.
+pub const terminal.RENDER_CAP_BYTES: u64 = 65536u64;
+pub const terminal.RENDER_HEAD_BYTES: u64 = 32768u64;
+pub const terminal.RENDER_TAIL_BYTES: u64 = 32768u64;
+/// Poll budgets for write/read drains (50ms slices throughout).
+pub const terminal.WRITE_POLL_BUDGET_MS: u64 = 1000u64;
+pub const terminal.READ_POLL_BUDGET_MS: u64 = 300u64;
+
+priv fn terminal.err_outcome(message: str) -> tools.Outcome {
+    tools.Outcome { text: message.clone(), is_error: true }
+}
+
+priv fn terminal.dead_outcome(id: str) -> tools.Outcome {
+    terminal.err_outcome("Error: terminal ${id} is dead (the shell exited or was killed); create a new terminal with terminal_create")
+}
+
+priv fn terminal.now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+/// Consumes one session: aborts the process group (script plus
+/// shell plus their jobs) and reaps the child. Safe on dead and
+/// never-started sessions. Every session must be closed exactly
+/// once by its owner (`close_all` at turn end, or the legacy
+/// dispatch delegate for sessions it created).
+pub fn terminal.close(move s: terminal.Session) needs { std.sys.Process } {
+    let terminal.Session { child, id: _id, cwd: _cwd, root: _root, created_ms: _created, dead: _dead, buf: _buf, base: _base, cursor: _cursor } = move s
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
+    }
+}
+
+/// Consumes the whole registry exactly once (turn end). Safe on
+/// an empty registry.
+pub fn terminal.close_all(move reg: Vec<terminal.Session>) needs { std.sys.Process } {
+    for s in move reg {
+        terminal.close(move s)
+    }
+}
+
+priv fn terminal.jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: v.get(key)? }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+/// Parses the arguments object; `Err` names the problem.
+priv fn terminal.parse_object(arguments: str, tool: str) -> Result<std.json.Value, str> {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(arguments.clone())?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+    match root.clone() {
+        .Object { .. } => Result.Ok(root),
+        _ => Result.Err("Error: tool arguments for ${tool} must be a JSON object"),
+    }
+}
+
+/// Session id argument: `id`, accepting `terminal_id` as alias.
+/// Missing/blank/wrong-type is a named error.
+priv fn terminal.req_id(root: std.json.Value, tool: str) -> Result<str, str> {
+    let raw: Option<std.json.Value> = match terminal.jget(root.clone(), "id") {
+        .Some(v) => Option.Some { value: v },
+        .None => terminal.jget(root.clone(), "terminal_id"),
+    }
+    match raw {
+        .Some(.Str { value }) => {
+            if value.trim().len() == 0u64 {
+                Result.Err("Error: tool arguments: field 'id' must be a non-empty string")
+            } else {
+                Result.Ok(value)
+            }
+        },
+        .Some(_) => Result.Err("Error: tool arguments: field 'id' must be a string"),
+        .None => Result.Err("Error: tool arguments: missing required field 'id' (${tool} requires a terminal id)"),
+    }
+}
+
+/// Optional string field ("" when absent); wrong type names it.
+priv fn terminal.opt_str(root: std.json.Value, key: str) -> Result<str, str> {
+    match terminal.jget(root.clone(), key.clone()) {
+        .Some(.Str { value }) => Result.Ok(value),
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a string"),
+        .None => Result.Ok(""),
+    }
+}
+
+/// Required string field (may be empty); missing/wrong type names it.
+priv fn terminal.req_str(root: std.json.Value, key: str) -> Result<str, str> {
+    match terminal.jget(root.clone(), key.clone()) {
+        .Some(.Str { value }) => Result.Ok(value),
+        .Some(_) => Result.Err("Error: tool arguments: field '${key}' must be a string"),
+        .None => Result.Err("Error: tool arguments: missing required field '${key}'"),
+    }
+}
+
+/// Index of session `id` in the registry, or None. Index reads
+/// borrow elements in place (no clone, no Discard requirement).
+priv fn terminal.find_index(reg: Vec<terminal.Session>, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < reg.len() {
+        if reg[i].id == id.clone() {
+            return Option.Some { value: i }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Extracts the session at `idx` (caller validated the index),
+/// leaving a dead placeholder with cloned identity fields in
+/// the slot, and returns the taken session. The registry place
+/// stays with the caller (mutated in place). The placeholder
+/// carries an empty buffer; it is never read, only closed by
+/// `put_back` after the taken session is replaced.
+priv fn terminal.take_at(mut reg: Vec<terminal.Session>, idx: u64) -> terminal.Session {
+    let placeholder: terminal.Session = terminal.Session {
+        child: Option.None,
+        id: reg[idx].id.clone(),
+        cwd: reg[idx].cwd.clone(),
+        root: reg[idx].root.clone(),
+        created_ms: reg[idx].created_ms,
+        dead: true,
+        buf: std.bytes.Bytes.new(),
+        base: reg[idx].base,
+        cursor: reg[idx].cursor,
+    }
+    std.mem.replace(mut reg[idx], move placeholder)
+}
+
+/// Puts `s` back at `idx` (the extract placeholder sits there)
+/// and consumes the placeholder. The registry place stays with
+/// the caller (mutated in place).
+priv fn terminal.put_back(mut reg: Vec<terminal.Session>, idx: u64, move s: terminal.Session) needs { std.sys.Process } {
+    let placeholder: terminal.Session = std.mem.replace(mut reg[idx], move s)
+    terminal.close(move placeholder)
+}
+
+/// Polls both pipes of `c`, appending everything readable to
+/// `buf`, until 100ms of stdout quiet (two empty 50ms slices),
+/// the budget passes, the child exits, or io fails. On exit the
+/// buffered remainder is drained (`read_*_some` rounds, the
+/// bash_persistent pattern). Returns (exited, infra); the
+/// caller decides whether to keep `c` (neither) or abort it.
+priv fn terminal.drain(mut c: std.sys.IoChild, mut buf: std.bytes.Bytes, budget_ms: u64) -> (bool, bool) needs { std.sys.Clock } {
+    let scratch_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started: u64 = std.sys.Clock.now()
+    let exited: bool = false
+    let infra: bool = false
+    let quiet: u64 = 0u64
+    loop {
+        if exited || infra {
+            break
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ms: u64 = if now_ns < started { 0u64 } else { (now_ns - started) / 1000000u64 }
+        if elapsed_ms > budget_ms {
+            break
+        }
+        let n_out: u64 = match try c.read_stdout_within(mut scratch_out, 50_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if n_out > 0u64 {
+            buf.push_bytes(scratch_out.view_of())
+            scratch_out.clear()
+            quiet = 0u64
+        } else if !infra {
+            quiet = quiet + 1u64
+        }
+        if infra {
+            break
+        }
+        let n_err: u64 = match try c.read_stderr_within(mut scratch_err, 1_000_000u64) {
+            .Ok(n) => n,
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => 0u64,
+                    _ => {
+                        infra = true
+                        0u64
+                    },
+                }
+            },
+        }
+        if n_err > 0u64 {
+            buf.push_bytes(scratch_err.view_of())
+            scratch_err.clear()
+        }
+        if infra {
+            break
+        }
+        match try c.try_wait() {
+            .Ok(.Some(_exit)) => {
+                exited = true
+            },
+            .Ok(.None) => (),
+            .Err(_) => {
+                infra = true
+            },
+        }
+        if exited || infra {
+            break
+        }
+        if quiet >= 2u64 {
+            break
+        }
+    }
+    if exited && !infra {
+        let rounds: u64 = 0u64
+        while rounds < 200u64 {
+            let a: u64 = match try c.read_stdout_some(mut scratch_out) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if a > 0u64 {
+                buf.push_bytes(scratch_out.view_of())
+                scratch_out.clear()
+            }
+            let b: u64 = match try c.read_stderr_some(mut scratch_err) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if b > 0u64 {
+                buf.push_bytes(scratch_err.view_of())
+                scratch_err.clear()
+            }
+            if a == 0u64 && b == 0u64 {
+                break
+            }
+            rounds = rounds + 1u64
+        }
+    }
+    (exited, infra)
+}
+
+/// Drops the buffer front past the cap, advancing `base` and
+/// `cursor` (unread bytes dropped are lost; the render note
+/// counts them via the absolute offsets). Returns the updated
+/// (buf, base, cursor) triple via the session fields pattern:
+/// callers pass and receive a Session-shaped bundle instead.
+priv fn terminal.cap_session(move s: terminal.Session) -> terminal.Session {
+    let terminal.Session { child, id, cwd, root, created_ms, dead, buf, base, cursor } = move s
+    let new_buf: std.bytes.Bytes = buf.clone()
+    let new_base: u64 = base
+    let new_cursor: u64 = cursor
+    if new_buf.len() > terminal.BUF_CAP_BYTES {
+        let drop_n: u64 = new_buf.len() - terminal.BUF_KEEP_BYTES
+        new_buf.consume(drop_n)
+        new_base = new_base + drop_n
+        if new_cursor < new_base {
+            new_cursor = new_base
+        }
+    }
+    terminal.Session { child, id, cwd, root, created_ms, dead, buf: new_buf, base: new_base, cursor: new_cursor }
+}
+
+/// Renders the unread slice [cursor, base+len) of a buffer,
+/// capping at head+tail past RENDER_CAP_BYTES. Returns
+/// (render, truncated, unread_len). Cursor is NOT advanced.
+priv fn terminal.render_unread(buf: std.bytes.Bytes, base: u64, cursor: u64) -> (str, bool, u64) {
+    let total: u64 = base + buf.len()
+    let start_abs: u64 = if cursor < base { base } else { cursor }
+    let unread_len: u64 = if total > start_abs { total - start_abs } else { 0u64 }
+    let from: u64 = start_abs - base
+    if unread_len <= terminal.RENDER_CAP_BYTES {
+        return (std.text.from_utf8_lossy(buf.view_range(from, buf.len())), false, unread_len)
+    }
+    let head: str = std.text.from_utf8_lossy(buf.view_range(from, from + terminal.RENDER_HEAD_BYTES))
+    let tail_from: u64 = buf.len() - terminal.RENDER_TAIL_BYTES
+    let tail: str = std.text.from_utf8_lossy(buf.view_range(tail_from, buf.len()))
+    let dropped_before: u64 = if cursor < base { base - cursor } else { 0u64 }
+    let out: str = head.clone()
+    out.push("\n[truncated: showing first ${terminal.RENDER_HEAD_BYTES} and last ${terminal.RENDER_TAIL_BYTES} of ${unread_len} unread bytes")
+    if dropped_before > 0u64 {
+        out.push(", plus ${dropped_before} earlier unread bytes dropped by the buffer cap")
+    }
+    out.push("]\n")
+    out.push(tail.clone())
+    (out, true, unread_len)
+}
+
+/// Full unread text (spill payload; buffer is capped so this
+/// stays bounded by BUF_CAP_BYTES).
+priv fn terminal.unread_text(buf: std.bytes.Bytes, base: u64, cursor: u64) -> str {
+    let total: u64 = base + buf.len()
+    let start_abs: u64 = if cursor < base { base } else { cursor }
+    let from: u64 = start_abs - base
+    if total <= start_abs {
+        return "".clone()
+    }
+    std.text.from_utf8_lossy(buf.view_range(from, buf.len()))
+}
+
+/// Spawns a fresh shell for terminal `id` in `resolved` (already
+/// confined to `root` by the caller). `script` path when found
+/// on PATH (real PTY), plain pipe bash otherwise (see header).
+priv fn terminal.spawn_shell(id: str, resolved: str, root: str) -> Result<terminal.Session, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let env_pairs: Vec<str> = subprocess.scrubbed_child_env(std.sys.Env.vars())
+    let has_term: bool = false
+    for entry in env_pairs.clone() {
+        if entry.starts_with("TERM=") {
+            has_term = true
+        }
+    }
+    if !has_term {
+        env_pairs.push("TERM=xterm".clone())
+    }
+    let script_path: Option<str> = std.sys.which("script", std.sys.WhichMode.AllowScripts)
+    let cmd: std.sys.Command = match script_path.clone() {
+        .Some(p) => {
+            let c: std.sys.Command = std.sys.command(p.clone())
+            std.sys.arg(mut c, "-q")
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, "/bin/bash --norc -i")
+            std.sys.arg(mut c, "/dev/null")
+            c
+        },
+        .None => {
+            let c: std.sys.Command = std.sys.command("/bin/bash")
+            std.sys.arg(mut c, "--norc")
+            c
+        },
+    }
+    cmd.env = Option.Some { value: env_pairs }
+    std.sys.in_dir(mut cmd, resolved.clone())
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => Result.Ok(terminal.Session {
+            child: Option.Some { value: c },
+            id: id.clone(),
+            cwd: resolved.clone(),
+            root: root.clone(),
+            created_ms: terminal.now_ms(),
+            dead: false,
+            buf: std.bytes.Bytes.new(),
+            base: 0u64,
+            cursor: 0u64,
+        }),
+        .Err(_) => Result.Err("Error: cannot spawn terminal shell for ${id}".clone()),
+    }
+}
+
+/// `terminal_create {workdir?}`: spawns a shell in `workdir`
+/// (default: the workspace root; must resolve inside it).
+priv fn terminal.do_create(move reg: Vec<terminal.Session>, arguments: str, root: str) -> (tools.Outcome, Vec<terminal.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if root.trim().len() == 0u64 {
+        return (terminal.err_outcome("Error: workspace root is required"), reg)
+    }
+    let wanted: str = match terminal.parse_object(arguments.clone(), "terminal_create") {
+        .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+        .Ok(v) => match terminal.opt_str(v.clone(), "workdir") {
+            .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+            .Ok(w) => w,
+        },
+    }
+    let target: str = if wanted.len() > 0u64 { wanted.clone() } else { root.clone() }
+    let resolved: str = match tools.resolve_rooted(root.clone(), target.clone()) {
+        .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+        .Ok(p) => p,
+    }
+    let id: str = "term-${reg.len() + 1u64}"
+    match terminal.spawn_shell(id.clone(), resolved.clone(), root.clone()) {
+        .Err(message) => (terminal.err_outcome(message.clone()), reg),
+        .Ok(s) => {
+            reg.push(move s)
+            (tools.Outcome { text: "Created terminal ${id} (cwd: ${resolved})", is_error: false }, reg)
+        },
+    }
+}
+
+/// `terminal_list {}`: one line per session, creation order.
+priv fn terminal.do_list(move reg: Vec<terminal.Session>) -> (tools.Outcome, Vec<terminal.Session>) needs { std.sys.Clock } {
+    if reg.len() == 0u64 {
+        return (tools.Outcome { text: "(no terminals)".clone(), is_error: false }, reg)
+    }
+    let now: u64 = terminal.now_ms()
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < reg.len() {
+        let state: str = if reg[i].dead { "dead" } else { "alive" }
+        let age: u64 = if now > reg[i].created_ms { now - reg[i].created_ms } else { 0u64 }
+        out.push("${reg[i].id} cwd=${reg[i].cwd} state=${state} age_ms=${age}\n")
+        i = i + 1u64
+    }
+    (tools.Outcome { text: out, is_error: false }, reg)
+}
+
+/// Shared write/read core on one taken session: optionally
+/// writes `input` first, drains briefly, renders the unread
+/// slice and returns ((outcome, replacement session)). The
+/// replacement is dead (child consumed) after exit/io failure.
+priv fn terminal.write_or_read(
+    move s: terminal.Session,
+    do_write: bool,
+    input: str,
+    budget_ms: u64,
+    root: str,
+) -> (tools.Outcome, terminal.Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let terminal.Session { child, id, cwd, root: sess_root, created_ms, dead: _dead, buf, base, cursor } = move s
+    match move child {
+        .None => {
+            // Dead session: reads may still return the unread
+            // remainder; writes (and empty reads) name the death.
+            let (render, truncated, unread_len): (str, bool, u64) = terminal.render_unread(buf.clone(), base, cursor)
+            if do_write || unread_len == 0u64 {
+                let ghost: terminal.Session = terminal.Session {
+                    child: Option.None,
+                    id: id.clone(),
+                    cwd: cwd.clone(),
+                    root: sess_root.clone(),
+                    created_ms,
+                    dead: true,
+                    buf,
+                    base,
+                    cursor,
+                }
+                return (terminal.dead_outcome(id.clone()), ghost)
+            }
+            let text: str = render.clone()
+            let root_eff: str = if root.len() > 0u64 { root.clone() } else { sess_root.clone() }
+            if truncated && root_eff.len() > 0u64 {
+                match tools.write_spill(root_eff.clone(), terminal.unread_text(buf.clone(), base, cursor)) {
+                    .Some(rel) => {
+                        if !text.ends_with("\n") {
+                            text.push("\n")
+                        }
+                        text.push("[spilled: ${rel}]")
+                    },
+                    .None => (),
+                }
+            }
+            let advanced: u64 = base + buf.len()
+            let done: terminal.Session = terminal.Session {
+                child: Option.None,
+                id: id.clone(),
+                cwd: cwd.clone(),
+                root: sess_root.clone(),
+                created_ms,
+                dead: true,
+                buf,
+                base,
+                cursor: advanced,
+            }
+            (tools.Outcome { text, is_error: false }, done)
+        },
+        .Some(c) => {
+            let work_buf: std.bytes.Bytes = buf.clone()
+            let write_failed: bool = false
+            if do_write {
+                let payload: str = input.clone()
+                if !payload.ends_with("\n") {
+                    payload.push("\n")
+                }
+                write_failed = try {
+                    c.write_all(payload.clone())?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true,
+                }
+                if write_failed {
+                    std.sys.IoChild.abort(move c)
+                    let died: terminal.Session = terminal.Session {
+                        child: Option.None,
+                        id: id.clone(),
+                        cwd: cwd.clone(),
+                        root: sess_root.clone(),
+                        created_ms,
+                        dead: true,
+                        buf: work_buf,
+                        base,
+                        cursor,
+                    }
+                    return (terminal.err_outcome("Error: terminal ${id} died (io error writing input); the session is dead"), died)
+                }
+            }
+            let (exited, infra): (bool, bool) = terminal.drain(mut c, mut work_buf, budget_ms)
+            let failed: bool = exited || infra
+            let kept: terminal.Session = terminal.Session {
+                child: Option.Some { value: c },
+                id: id.clone(),
+                cwd: cwd.clone(),
+                root: sess_root.clone(),
+                created_ms,
+                dead: false,
+                buf: work_buf.clone(),
+                base,
+                cursor,
+            }
+            if failed {
+                terminal.close(move kept)
+                let died: terminal.Session = terminal.Session {
+                    child: Option.None,
+                    id: id.clone(),
+                    cwd: cwd.clone(),
+                    root: sess_root.clone(),
+                    created_ms,
+                    dead: true,
+                    buf: work_buf,
+                    base,
+                    cursor,
+                }
+                let capped: terminal.Session = terminal.cap_session(move died)
+                let (render, truncated, _n): (str, bool, u64) = terminal.render_unread(capped.buf.clone(), capped.base, capped.cursor)
+                let text: str = render.clone()
+                let root_eff: str = if root.len() > 0u64 { root.clone() } else { capped.root.clone() }
+                if truncated && root_eff.len() > 0u64 {
+                    match tools.write_spill(root_eff.clone(), terminal.unread_text(capped.buf.clone(), capped.base, capped.cursor)) {
+                        .Some(rel) => {
+                            if !text.ends_with("\n") {
+                                text.push("\n")
+                            }
+                            text.push("[spilled: ${rel}]")
+                        },
+                        .None => (),
+                    }
+                }
+                if !text.ends_with("\n") {
+                    text.push("\n")
+                }
+                if exited {
+                    text.push("[terminal ${id} ended: shell exited]\n")
+                } else {
+                    text.push("[terminal ${id} died: io error]\n")
+                }
+                let total: u64 = capped.base + capped.buf.len()
+                let terminal.Session { child: kept_child, id: did, cwd: dcwd, root: droot, created_ms: dcreated, dead: _ddead, buf: dbuf, base: dbase, cursor: _dcursor } = move capped
+                match move kept_child {
+                    .Some(cc) => std.sys.IoChild.abort(move cc),
+                    .None => (),
+                }
+                let done: terminal.Session = terminal.Session {
+                    child: Option.None,
+                    id: did,
+                    cwd: dcwd,
+                    root: droot,
+                    created_ms: dcreated,
+                    dead: true,
+                    buf: dbuf,
+                    base: dbase,
+                    cursor: total,
+                }
+                return (tools.Outcome { text, is_error: infra }, done)
+            }
+            let capped: terminal.Session = terminal.cap_session(move kept)
+            let (render, truncated, _n): (str, bool, u64) = terminal.render_unread(capped.buf.clone(), capped.base, capped.cursor)
+            let text: str = render.clone()
+            let root_eff: str = if root.len() > 0u64 { root.clone() } else { capped.root.clone() }
+            if truncated && root_eff.len() > 0u64 {
+                match tools.write_spill(root_eff.clone(), terminal.unread_text(capped.buf.clone(), capped.base, capped.cursor)) {
+                    .Some(rel) => {
+                        if !text.ends_with("\n") {
+                            text.push("\n")
+                        }
+                        text.push("[spilled: ${rel}]")
+                    },
+                    .None => (),
+                }
+            }
+            let total: u64 = capped.base + capped.buf.len()
+            let terminal.Session { child: kept_child, id: did, cwd: dcwd, root: droot, created_ms: dcreated, dead: ddead, buf: dbuf, base: dbase, cursor: _dcursor } = move capped
+            let done: terminal.Session = terminal.Session {
+                child: kept_child,
+                id: did,
+                cwd: dcwd,
+                root: droot,
+                created_ms: dcreated,
+                dead: ddead,
+                buf: dbuf,
+                base: dbase,
+                cursor: total,
+            }
+            (tools.Outcome { text, is_error: false }, done)
+        },
+    }
+}
+
+/// Single dispatch entry for all five `terminal_*` tools:
+/// parses `args_json`, runs the op against the move-threaded
+/// registry and returns (outcome, registry). Unknown ids and
+/// dead sessions answer named errors with the registry intact
+/// (dead entries stay listed). Parse failures never touch it.
+pub fn terminal.dispatch(
+    move reg: Vec<terminal.Session>,
+    tool: str,
+    arguments: str,
+    root: str,
+) -> (tools.Outcome, Vec<terminal.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if tool == "terminal_list" {
+        return terminal.do_list(move reg)
+    }
+    if tool == "terminal_create" {
+        return terminal.do_create(move reg, arguments.clone(), root.clone())
+    }
+    let is_write: bool = tool == "terminal_write"
+    let is_read: bool = tool == "terminal_read"
+    let is_kill: bool = tool == "terminal_kill"
+    if !is_write && !is_read && !is_kill {
+        return (terminal.err_outcome("Error: unknown terminal tool ${tool}"), reg)
+    }
+    let parsed: std.json.Value = match terminal.parse_object(arguments.clone(), tool.clone()) {
+        .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+        .Ok(v) => v,
+    }
+    let id: str = match terminal.req_id(parsed.clone(), tool.clone()) {
+        .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+        .Ok(v) => v,
+    }
+    let input: str = if is_write {
+        match terminal.req_str(parsed.clone(), "input") {
+            .Err(message) => return (terminal.err_outcome(message.clone()), reg),
+            .Ok(v) => v,
+        }
+    } else {
+        "".clone()
+    }
+    let idx: u64 = match terminal.find_index(reg, id.clone()) {
+        .None => return (terminal.err_outcome("Error: unknown terminal '${id}'; call terminal_list to see live terminal ids"), reg),
+        .Some(i) => i,
+    }
+    let taken: terminal.Session = terminal.take_at(mut reg, idx)
+    if is_kill {
+        // take_at already left a dead placeholder (identity
+        // cloned, buffer emptied) in reg2's slot; the taken
+        // session is consumed here. Its unread buffer dies with
+        // it: kill is terminal, reads after kill name the death.
+        let was_dead: bool = taken.dead
+        let killed_id: str = taken.id.clone()
+        terminal.close(move taken)
+        let outcome: tools.Outcome = if was_dead {
+            terminal.dead_outcome(killed_id.clone())
+        } else {
+            tools.Outcome { text: "Killed terminal ${killed_id}.", is_error: false }
+        }
+        return (outcome, reg)
+    }
+    let budget: u64 = if is_write { terminal.WRITE_POLL_BUDGET_MS } else { terminal.READ_POLL_BUDGET_MS }
+    let (outcome, replacement): (tools.Outcome, terminal.Session) = terminal.write_or_read(move taken, is_write, input.clone(), budget, root.clone())
+    terminal.put_back(mut reg, idx, move replacement)
+    (outcome, reg)
+}
+
+/// Model-visible specs for the five `terminal_*` tools, appended
+/// last in tools.specs() (dispatch in agent.blood).
+pub fn terminal.specs() -> Vec<wire.ToolSpec> {
+    let specs: Vec<wire.ToolSpec> = Vec.new()
+    specs.push(wire.ToolSpec {
+        name: "terminal_create",
+        description: "Create a long-lived terminal session running an interactive shell (real PTY when `script` is available) in workdir (default: workspace root; must be inside the workspace). Returns the terminal id (term-<n>). The shell keeps its cwd, exports and background jobs across writes. Use terminal_write to send input, terminal_read for more output, terminal_kill to end it.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"workdir\":{\"type\":\"string\"}},\"required\":[]}",
+    })
+    specs.push(wire.ToolSpec {
+        name: "terminal_write",
+        description: "Write input to a terminal session (a trailing newline is added unless the input already ends with one) and return the new output produced since the last read. Polls briefly; use terminal_read afterwards for output from still-running commands.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"id\",\"input\"]}",
+    })
+    specs.push(wire.ToolSpec {
+        name: "terminal_read",
+        description: "Return output produced by a terminal session since the last terminal_write/terminal_read (unread output only). Polls briefly for pending output.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+    })
+    specs.push(wire.ToolSpec {
+        name: "terminal_kill",
+        description: "Kill a terminal session: terminate its shell (and process group) and mark it dead. The id is not reused; later writes name the dead session.",
+        parameters: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+    })
+    specs.push(wire.ToolSpec {
+        name: "terminal_list",
+        description: "List every terminal session in this registry: id, cwd, alive/dead state and age. Dead sessions stay listed until the turn ends.",
+        parameters: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+    })
+    specs
+}
+
+test "terminal create write and read round-trip a marker, cd persists" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-terminal-basic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        let reg: Vec<terminal.Session> = Vec.new()
+        let (c1, reg1): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(move reg, "terminal_create", "{\"workdir\":\"sub\"}".clone(), root.clone())
+        assert !c1.is_error
+        assert c1.text.contains("term-1")
+        assert reg1.len() == 1u64
+        let (w1, reg2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg1, "terminal_write", "{\"id\":\"term-1\",\"input\":\"echo hello-term-xyz\"}".clone(), root.clone())
+        assert !w1.is_error
+        assert w1.text.contains("hello-term-xyz")
+        let (w2, reg3): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg2, "terminal_write", "{\"id\":\"term-1\",\"input\":\"pwd\"}".clone(), root.clone())
+        assert !w2.is_error
+        assert w2.text.contains("/sub")
+        let (r1, reg4): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg3, "terminal_read", "{\"id\":\"term-1\"}".clone(), root.clone())
+        assert !r1.is_error
+        assert !r1.text.contains("hello-term-xyz")
+        terminal.close_all(move reg4)
+    }
+}
+
+test "terminal kill ends the session and later writes name the dead terminal" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-terminal-kill")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let (_c1, reg1): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_create", "{}".clone(), root.clone())
+        let (k1, reg2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg1, "terminal_kill", "{\"id\":\"term-1\"}".clone(), root.clone())
+        assert !k1.is_error
+        assert k1.text.contains("term-1")
+        let (w1, reg3): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg2, "terminal_write", "{\"id\":\"term-1\",\"input\":\"echo nope\"}".clone(), root.clone())
+        assert w1.is_error
+        assert w1.text.contains("term-1")
+        assert w1.text.contains("is dead")
+        let (bad, reg4): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg3, "terminal_write", "{\"id\":\"term-99\",\"input\":\"echo nope\"}".clone(), root.clone())
+        assert bad.is_error
+        assert bad.text.contains("unknown terminal 'term-99'")
+        let (lst, reg5): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg4, "terminal_list", "{}".clone(), root.clone())
+        assert !lst.is_error
+        assert lst.text.contains("term-1")
+        assert lst.text.contains("state=dead")
+        terminal.close_all(move reg5)
+    }
+}
+
+test "terminal two sessions keep independent cwds and list shows both" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-terminal-two")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        let (_c1, reg1): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_create", "{\"workdir\":\"sub\"}".clone(), root.clone())
+        let (_c2, reg2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg1, "terminal_create", "{}".clone(), root.clone())
+        let (lst, reg3): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg2, "terminal_list", "{}".clone(), root.clone())
+        assert lst.text.contains("term-1")
+        assert lst.text.contains("term-2")
+        assert lst.text.contains("/sub")
+        assert lst.text.contains("state=alive")
+        let (w2, reg4): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg3, "terminal_write", "{\"id\":\"term-2\",\"input\":\"echo in-second-$((20+22))\"}".clone(), root.clone())
+        assert !w2.is_error
+        assert w2.text.contains("in-second-42")
+        let (w1, reg5): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg4, "terminal_write", "{\"id\":\"term-1\",\"input\":\"cd .. && pwd\"}".clone(), root.clone())
+        assert !w1.is_error
+        assert !w1.text.contains("/sub\n")
+        let (w2b, reg6): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(reg5, "terminal_write", "{\"id\":\"term-2\",\"input\":\"pwd\"}".clone(), root.clone())
+        assert !w2b.is_error
+        assert w2b.text.contains(root.clone())
+        terminal.close_all(move reg6)
+    }
+}
+
+test "terminal spec names and argument validation failures name fields" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let specs: Vec<wire.ToolSpec> = terminal.specs()
+        assert specs.len() == 5u64
+        assert specs[0].name == "terminal_create"
+        assert specs[1].name == "terminal_write"
+        assert specs[2].name == "terminal_read"
+        assert specs[3].name == "terminal_kill"
+        assert specs[4].name == "terminal_list"
+        assert specs[1].parameters.contains("\"input\"")
+        let (no_id, _reg1): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_write", "{\"input\":\"echo x\"}".clone(), "/tmp".clone())
+        assert no_id.is_error
+        assert no_id.text.contains("missing required field 'id'")
+        let (no_input, _reg2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_write", "{\"id\":\"term-1\"}".clone(), "/tmp".clone())
+        assert no_input.is_error
+        assert no_input.text.contains("missing required field 'input'")
+        let (esc, _reg3): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(Vec.new(), "terminal_create", "{\"workdir\":\"../outside\"}".clone(), "/tmp".clone())
+        assert esc.is_error
+        terminal.close_all(move _reg1)
+        terminal.close_all(move _reg2)
+        terminal.close_all(move _reg3)
+    }
+}

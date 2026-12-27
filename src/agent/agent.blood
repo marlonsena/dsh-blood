@@ -244,6 +244,117 @@ priv fn validate_args(tool: str, arguments: str) -> Result<str, str> {
             .Err(e) => return Result.Err(e),
             .Ok(_) => (),
         }
+    } else if tool == "terminal_create" {
+        match agent.opt_string_arg(root.clone(), "workdir") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "terminal_write" {
+        // `id` (alias `terminal_id`) non-blank; `input` must be a
+        // present string (may be empty: a bare Enter).
+        let tid: str = agent.astr(root.clone(), "id")
+        let talias: str = agent.astr(root.clone(), "terminal_id")
+        if tid.trim().len() == 0u64 && talias.trim().len() == 0u64 {
+            match agent.aget(root.clone(), "id") {
+                .Some(.Str { .. }) => return Result.Err("Error: tool arguments: field 'id' must be a non-empty string"),
+                .Some(_) => return Result.Err("Error: tool arguments: field 'id' must be a string"),
+                .None => match agent.aget(root.clone(), "terminal_id") {
+                    .Some(.Str { .. }) => return Result.Err("Error: tool arguments: field 'id' must be a non-empty string"),
+                    .Some(_) => return Result.Err("Error: tool arguments: field 'id' must be a string"),
+                    .None => return Result.Err("Error: tool arguments: missing required field 'id'"),
+                },
+            }
+        }
+        match agent.req_string_arg(root.clone(), "input", false) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "terminal_read" || tool == "terminal_kill" {
+        let tid: str = agent.astr(root.clone(), "id")
+        let talias: str = agent.astr(root.clone(), "terminal_id")
+        if tid.trim().len() == 0u64 && talias.trim().len() == 0u64 {
+            match agent.aget(root.clone(), "id") {
+                .Some(.Str { .. }) => return Result.Err("Error: tool arguments: field 'id' must be a non-empty string"),
+                .Some(_) => return Result.Err("Error: tool arguments: field 'id' must be a string"),
+                .None => match agent.aget(root.clone(), "terminal_id") {
+                    .Some(.Str { .. }) => return Result.Err("Error: tool arguments: field 'id' must be a non-empty string"),
+                    .Some(_) => return Result.Err("Error: tool arguments: field 'id' must be a string"),
+                    .None => return Result.Err("Error: tool arguments: missing required field 'id'"),
+                },
+            }
+        }
+    } else if tool == "terminal_list" {
+        // Takes no arguments ({} expected); JSON-object shape already
+        // enforced above.
+    } else if tool == "lsp_diagnostics" {
+        match agent.req_string_arg(root.clone(), "path", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "lsp_hover" || tool == "lsp_definition" {
+        // `path` required; line/character type-checked here when
+        // present (the lsp runners validate presence and ranges:
+        // line 1-based >= 1, character >= 0).
+        match agent.req_string_arg(root.clone(), "path", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "line", 1u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "character", 0u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "goal_start" {
+        match agent.req_string_arg(root.clone(), "objective", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_u64_arg(root.clone(), "max_rounds", 20u64) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "goal_complete" {
+        match agent.req_string_arg(root.clone(), "evidence", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "goal_block" {
+        match agent.req_string_arg(root.clone(), "reason", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "schedule_add" {
+        match agent.req_string_arg(root.clone(), "name", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.req_string_arg(root.clone(), "command", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.req_string_arg(root.clone(), "description", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.req_string_arg(root.clone(), "cron", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+        match agent.opt_string_arg(root.clone(), "workdir") {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
+    } else if tool == "schedule_list" {
+        // Takes no arguments ({} expected); nothing to validate
+        // beyond the JSON-object shape already enforced above.
+    } else if tool == "schedule_remove" {
+        match agent.req_string_arg(root.clone(), "id", true) {
+            .Err(e) => return Result.Err(e),
+            .Ok(_) => (),
+        }
     } else if tool == "job_start" {
         // Same required shape as `bash`: command + description.
         match agent.req_string_arg(root.clone(), "command", true) {
@@ -410,6 +521,13 @@ pub struct agent.ApprovalPolicy {
     /// the session log at the start of an appended turn, then threaded
     /// through dispatch as enter/propose/exit calls mutate it.
     pub plan_state: plan.PlanState = plan.PlanState {},
+    /// Goal-mode state (phase 4): derived from prior tool RESULT
+    /// texts at the start of an appended turn ONLY while this is
+    /// still `none` (in-memory authoritative thereafter: dispatch
+    /// assigns each goal tool's returned state here, and record_round
+    /// bumps rounds in memory only at turn start (see run_once_impl),
+    /// so round counts are a v1 limitation across process restarts).
+    pub goal_state: goal.GoalState = goal.GoalState {},
     /// Subagent depth (phase 3, GAP-MOTOR 2.8): 0 for a top-level
     /// session, incremented for every in-process child spawned via
     /// the `task` tool. Dispatch refuses to spawn at depth >= 2
@@ -1278,19 +1396,26 @@ priv fn agent.run_acp_subagent(root: str, prompt_text: str, policy: agent.Approv
 /// `run_with_session`, which answers with its own dead-session
 /// error outcome. The caller owns closing the returned session
 /// exactly once (`bash_persistent.close`).
-pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+///
+/// Terminal registry (phase 4): threaded in and out exactly
+/// like `pbash`; `terminal_*` calls consume/replace it via
+/// `terminal.dispatch`, every other tool returns it untouched.
+/// The caller owns closing it once (`terminal.close_all`).
+/// `dispatch_full` below delegates with an empty registry and
+/// closes whatever it created (legacy stateless semantics).
+pub fn agent.dispatch_with_terminals(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, move terms: Vec<terminal.Session>, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let policy: agent.ApprovalPolicy = policy.clone()
     // Review 27: malformed calls answer a tool error naming the problem;
     // they never execute with silently defaulted arguments.
     if call.id.len() == 0u64 {
-        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash)
+        return (tools.Outcome { text: "Error: tool call id is required", is_error: true }, policy, pbash, terms)
     }
-    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill"
+    let known: bool = call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" || call.name == "grep" || call.name == "glob" || call.name == "todo" || call.name == "enter_plan" || call.name == "propose_plan" || call.name == "exit_plan" || call.name == "web_fetch" || call.name == "web_search" || call.name == "skill" || call.name == "bash_persistent" || call.name == "task" || call.name == "job_start" || call.name == "job_poll" || call.name == "job_list" || call.name == "job_kill" || call.name == "terminal_create" || call.name == "terminal_write" || call.name == "terminal_read" || call.name == "terminal_kill" || call.name == "terminal_list" || call.name == "lsp_diagnostics" || call.name == "lsp_hover" || call.name == "lsp_definition" || call.name == "goal_start" || call.name == "goal_complete" || call.name == "goal_block" || call.name == "schedule_add" || call.name == "schedule_list" || call.name == "schedule_remove"
     if !known {
-        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash)
+        return (tools.Outcome { text: "Error: unknown tool ${call.name}", is_error: true }, policy, pbash, terms)
     }
     match agent.validate_args(call.name.clone(), call.arguments.clone()) {
-        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash),
+        .Err(message) => return (tools.Outcome { text: message, is_error: true }, policy, pbash, terms),
         .Ok(_) => (),
     }
     // Plan-mode gate (phase 1): in plan mode only read-only and
@@ -1298,7 +1423,7 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
     // approval consult (no round-trip spent on a denied-by-plan call).
     // todo/plan tools validate their own arguments in their runners.
     if !plan.allows(call.name.clone(), policy.plan_state.clone()) {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash)
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed in plan mode (current mode: ${policy.plan_state.mode}). Allowed in plan mode: read, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, lsp_diagnostics, lsp_hover, lsp_definition. Use exit_plan to leave plan mode.", is_error: true }, policy, pbash, terms)
     }
     // Read-only gate (phase 3): an explore subagent (read_only,
     // inherited by descendants) may not run mutating tools, even
@@ -1311,20 +1436,20 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
     // arm because an external agent could write). job_start is
     // bash-equivalent mutating here; job_poll/job_list/job_kill
     // only observe/stop jobs the session already started.
-    if policy.read_only && (call.name.clone() == "write" || call.name.clone() == "edit" || call.name.clone() == "bash" || call.name.clone() == "bash_persistent" || call.name.clone() == "job_start") {
-        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed: this session is read-only (subagent type 'explore' cannot use mutating tools: write, edit, bash, bash_persistent, job_start)", is_error: true }, policy, pbash)
+    if policy.read_only && (call.name.clone() == "write" || call.name.clone() == "edit" || call.name.clone() == "bash" || call.name.clone() == "bash_persistent" || call.name.clone() == "job_start" || call.name.clone() == "terminal_create" || call.name.clone() == "terminal_write" || call.name.clone() == "schedule_add" || call.name.clone() == "schedule_remove") {
+        return (tools.Outcome { text: "Error: tool '${call.name}' is not allowed: this session is read-only (subagent type 'explore' cannot use mutating tools: write, edit, bash, bash_persistent, job_start, terminal_create, terminal_write, schedule_add, schedule_remove)", is_error: true }, policy, pbash, terms)
     }
     // Approval hook (phase 4): consulted after validation, before any
     // execution. A reject (or a cancel consumed earlier) becomes a tool
     // error result so the model continues without the side effect.
     if policy.cancelled {
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was not executed: cancelled by client", is_error: true }, policy, pbash, terms)
     }
     let (decision, pol2): (agent.Approval, agent.ApprovalPolicy) = agent.consult_approval(policy.clone(), call.clone())
     policy = pol2.clone()
     if !decision.allowed {
         let reason: str = if decision.reason.len() > 0u64 { decision.reason.clone() } else { "rejected by policy" }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy, pbash)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was rejected before execution: ${reason}", is_error: true }, policy, pbash, terms)
     }
     // Hook seam (phase 0, GAP-MOTOR 2.3): internal before_tool hooks
     // are consulted AFTER approval and BEFORE execution. A matching
@@ -1334,7 +1459,7 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
     let (hook_matched, hook): (bool, agent.Hook) = agent.matching_hook(policy.before_tool.clone(), call.name.clone())
     if hook_matched && hook.action.clone() == "deny" {
         let reason: str = if hook.message.len() > 0u64 { hook.message.clone() } else { "denied by hook".clone() }
-        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy, pbash)
+        return (tools.Outcome { text: "Error: tool call '${call.name}' was denied by hook '${hook.name}': ${reason}", is_error: true }, policy, pbash, terms)
     }
     // Guard repeat detection (phase 0, GAP-MOTOR 2.13): streak is how
     // many times this exact call (name + raw arguments) already ran
@@ -1349,20 +1474,21 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
     // leaves it untouched and returns it as-is. The branches are the
     // two arms of one if, so the linear session is consumed exactly
     // once on either path.
-    let (outcome, pbash_out): (tools.Outcome, bash_persistent.Session) = if call.name.clone() == "bash_persistent" {
+    let (outcome, pbash_out, terms_out): (tools.Outcome, bash_persistent.Session, Vec<terminal.Session>) = if call.name.clone() == "bash_persistent" {
         if pbash.id.len() == 0u64 {
             // Never started (the Session {} default: dead, empty id):
             // start fresh at the workspace root. A started session
             // always carries an id (bash_persistent.start stamps one),
             // so id-empty cannot be a killed-by-timeout session.
             match bash_persistent.start(root.clone()) {
-                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash),
+                .Err(message) => (tools.Outcome { text: message, is_error: true }, pbash, terms),
                 .Ok(s) => {
                     // Consume the never-started placeholder (no child
                     // to reap) so the linear session is not dropped;
                     // the fresh session replaces it.
                     bash_persistent.close(move pbash)
-                    bash_persistent.run_with_session(move s, call.arguments.clone(), root.clone())
+                    let (o_out, s_out): (tools.Outcome, bash_persistent.Session) = bash_persistent.run_with_session(move s, call.arguments.clone(), root.clone())
+                    (o_out, s_out, terms)
                 },
             }
         } else {
@@ -1370,8 +1496,17 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
             // run_with_session answers the dead-session error itself
             // when dead, and the (possibly dead) replacement session
             // threads out either way.
-            bash_persistent.run_with_session(move pbash, call.arguments.clone(), root.clone())
+            let (o_out, s_out): (tools.Outcome, bash_persistent.Session) = bash_persistent.run_with_session(move pbash, call.arguments.clone(), root.clone())
+            (o_out, s_out, terms)
         }
+    } else if call.name.clone() == "terminal_create" || call.name.clone() == "terminal_write" || call.name.clone() == "terminal_read" || call.name.clone() == "terminal_kill" || call.name.clone() == "terminal_list" {
+        // Terminal registry (phase 4): plan mode already denied
+        // every terminal_* name above (plan.allows default-deny;
+        // plan.blood is out of this phase's scope, so read/list
+        // are denied there too), and the read-only gate denied
+        // create/write. Approval/hook/guard already ran.
+        let (o_out, terms2): (tools.Outcome, Vec<terminal.Session>) = terminal.dispatch(move terms, call.name.clone(), call.arguments.clone(), root.clone())
+        (o_out, pbash, terms2)
     } else {
         let o: tools.Outcome = match call.name.clone() {
         "read" => tools.read_in_root(root.clone(), args.file_path.clone(), args.offset, args.limit),
@@ -1410,6 +1545,40 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
         "job_poll" => jobs.run_poll_arguments(call.arguments.clone(), root.clone()),
         "job_list" => jobs.run_list_arguments(call.arguments.clone(), root.clone()),
         "job_kill" => jobs.run_kill_arguments(call.arguments.clone(), root.clone()),
+        // LSP (phase 4): read-only (root, args-JSON) runners in
+        // lsp.blood; they spawn a fresh server per call and answer
+        // named error Outcomes on every failure. Plan mode allows
+        // them (plan.allows); read-only sessions allow them too.
+        "lsp_diagnostics" => lsp.run_diagnostics_arguments(call.arguments.clone(), root.clone()),
+        "lsp_hover" => lsp.run_hover_arguments(call.arguments.clone(), root.clone()),
+        "lsp_definition" => lsp.run_definition_arguments(call.arguments.clone(), root.clone()),
+        // Goal tools (phase 4): run_*_arguments return
+        // (Outcome, next state); the returned state is assigned back
+        // into policy.goal_state so it stays authoritative in memory
+        // for the rest of the process (derivation from the log only
+        // ever seeds a `none` state, see run_once_impl).
+        "goal_start" => {
+            let r: (tools.Outcome, goal.GoalState) = goal.run_start_arguments(policy.goal_state.clone(), call.arguments.clone())
+            policy.goal_state = r.1.clone()
+            r.0
+        },
+        "goal_complete" => {
+            let r: (tools.Outcome, goal.GoalState) = goal.run_complete_arguments(policy.goal_state.clone(), call.arguments.clone())
+            policy.goal_state = r.1.clone()
+            r.0
+        },
+        "goal_block" => {
+            let r: (tools.Outcome, goal.GoalState) = goal.run_block_arguments(policy.goal_state.clone(), call.arguments.clone())
+            policy.goal_state = r.1.clone()
+            r.0
+        },
+        // Schedules (phase 4): (args, root) runners in
+        // schedule.blood. schedule_add/schedule_remove are denied
+        // to read-only sessions by the gate above; schedule_list
+        // takes no arguments (runner signature is root-only).
+        "schedule_add" => schedule.run_add_arguments(call.arguments.clone(), root.clone()),
+        "schedule_list" => schedule.run_list_arguments(root.clone()),
+        "schedule_remove" => schedule.run_remove_arguments(call.arguments.clone(), root.clone()),
         "enter_plan" => {
             let r: (tools.Outcome, plan.PlanState) = plan.run_enter(policy.plan_state.clone())
             policy.plan_state = r.1.clone()
@@ -1418,7 +1587,7 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
         "propose_plan" => {
             let text: str = match plan.parse_plan_text(call.arguments.clone()) {
                 .Ok(t) => t,
-                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy, pbash),
+                .Err(e) => return (tools.Outcome { text: e, is_error: true }, policy, pbash, terms),
             }
             let r: (tools.Outcome, plan.PlanState) = plan.run_propose(policy.plan_state.clone(), text)
             policy.plan_state = r.1.clone()
@@ -1494,7 +1663,7 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
         },
         other => tools.Outcome { text: "Error: unknown tool ${other}", is_error: true },
         }
-        (o, pbash)
+        (o, pbash, terms)
     }
     if streak >= 2u64 {
         // 3rd (or later) identical consecutive call: the tool result
@@ -1507,7 +1676,20 @@ pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.Approva
         let reminded: u64 = streak + 1u64
         outcome.text.push("\n[guard] You have called '${call.name}' with identical arguments ${reminded} times in a row. Stop repeating the same call; change approach or explain the blocker.")
     }
-    (outcome, policy, pbash_out)
+    (outcome, policy, pbash_out, terms_out)
+}
+
+/// Legacy full dispatch (historic signature): delegates with an
+/// empty terminal registry and closes whatever sessions the
+/// call created, so terminal state never carries across calls
+/// here. Callers that need a persistent registry across calls
+/// use `dispatch_with_terminals` directly and thread (and
+/// finally close) the registry themselves; run_once_impl does
+/// exactly that.
+pub fn agent.dispatch_full(root: str, call: wire.ToolCall, policy: agent.ApprovalPolicy, move pbash: bash_persistent.Session, ctx: agent.RunCtx) -> (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let (outcome, policy2, pbash2, terms2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>) = agent.dispatch_with_terminals(root.clone(), call.clone(), policy.clone(), move pbash, Vec.new(), ctx.clone())
+    terminal.close_all(move terms2)
+    (outcome, policy2, pbash2)
 }
 
 /// `dispatch_full` without a loop context: delegates with the empty
@@ -1562,14 +1744,16 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
     if ns <= 0i64 { 0u64 } else { (ns / 1000000i64).to_u64() }
 }
 
-/// Provider route id recorded in v4 message sources and request headers.
-/// Blood talks to the DeepSeek API directly, so the route is `deepseek`.
+/// Default provider route id recorded in v4 message sources and request
+/// headers (phase 4): run_once records the selected flavor name via the
+/// *_for builders below; this constant stays the deepseek-flavor default
+/// for the historic wrappers (and their tests).
 priv const PROVIDER: str = "deepseek"
 
 /// System prompt sent as the first wire message and recorded once in the
 /// v4 system/message surface event (installed reader rejects the retired
 /// header.system field; see system_data).
-priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent, task, job_start, job_poll, job_list, job_kill. For task, agent_type \"acp\" spawns an external ACP agent process instead of an in-process subagent. Use the provided tools to answer and act accurately."
+priv const SYSTEM_PROMPT: str = "You are dsh-blood, a coding agent. Available tools: read, write, edit, bash, grep, glob, todo, enter_plan, propose_plan, exit_plan, web_fetch, web_search, skill, bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, schedule_add, schedule_list, schedule_remove. For task, agent_type \"acp\" spawns an external ACP agent process instead of an in-process subagent. Use the provided tools to answer and act accurately."
 
 /// v4 `user/message` data is the whole UserMessage (SPEC-motor 2.1):
 /// `{id, role:"user", content:[{type:"text",text}], source:{kind:"user"}}`.
@@ -1589,6 +1773,10 @@ priv fn user_data(msg_id: str, text: str) -> str fails { std.Malformed } {
 /// each kind collapses to one `*-chunks` record with `dt:[0]`; block indices
 /// follow content order (reasoning, text, then tool calls).
 priv fn assistant_data(turn_no: u64, step1: u64, msg_id: str, model: str, text: str, reasoning: str, done: wire.Assembled) -> str fails { std.Malformed } {
+    agent.assistant_data_for(PROVIDER.clone(), turn_no, step1, msg_id, model, text, reasoning, done)?
+}
+
+priv fn assistant_data_for(provider_name: str, turn_no: u64, step1: u64, msg_id: str, model: str, text: str, reasoning: str, done: wire.Assembled) -> str fails { std.Malformed } {
     let content: str = ""
     let first_block: bool = true
     let block_index: u64 = 0u64
@@ -1663,7 +1851,7 @@ priv fn assistant_data(turn_no: u64, step1: u64, msg_id: str, model: str, text: 
     out.push(",\"role\":\"assistant\",\"content\":[")
     out.push(content.clone())
     out.push("],\"source\":{\"kind\":\"model\",\"provider\":")
-    out.push(wire.json_string(PROVIDER.clone())?)
+    out.push(wire.json_string(provider_name)?)
     out.push(",\"model\":")
     out.push(wire.json_string(model)?)
     out.push("}},\"stream\":[")
@@ -1751,8 +1939,12 @@ priv fn tool_result_data(turn_no: u64, step1: u64, call: wire.ToolCall, outcome:
 /// never sent; run_once always sets effort today, so production headers
 /// keep carrying the value actually sent on the request.
 priv fn request_header_data(model: str, reason: str, effort: str) -> str fails { std.Malformed } {
+    agent.request_header_data_for(PROVIDER.clone(), model, reason, effort)?
+}
+
+priv fn request_header_data_for(provider_name: str, model: str, reason: str, effort: str) -> str fails { std.Malformed } {
     let out: str = "{\"header\":{\"config\":{\"provider\":"
-    out.push(wire.json_string(PROVIDER.clone())?)
+    out.push(wire.json_string(provider_name)?)
     out.push(",\"model\":")
     out.push(wire.json_string(model)?)
     out.push(",\"reasoningEffort\":")
@@ -1861,6 +2053,14 @@ priv fn agent.run_once_impl(
     // session and immediately reassigns its replacement, so a `?`
     // failure anywhere in the body still leaves a live value here.
     let pbash: bash_persistent.Session = bash_persistent.Session {}
+    // Terminal registry (phase 4): threaded through every
+    // dispatch of this turn exactly like pbash (terminal_*
+    // calls consume/replace it, other tools return it
+    // untouched) and closed once after the try/catch below on
+    // BOTH paths. Subagent children get their own registry
+    // inside their own run_once_impl; parent terminals never
+    // leak into a child.
+    let terms: Vec<terminal.Session> = Vec.new()
     // Provider steps executed by this run (1-based step of the last
     // iteration entered, provider-error step included). Surfaced so
     // a spawning parent can report `turns=<n>` for its subagent
@@ -1908,24 +2108,79 @@ priv fn agent.run_once_impl(
             }
             idx = idx + 1u64
         }
-        policy.plan_state = plan.derive_from_results(results)
+        policy.plan_state = plan.derive_from_results(results.clone())
+        // Goal-state derivation (phase 4): same folded non-error tool
+        // results, but ONLY while the in-memory state is still
+        // `none`. Once a goal tool has run in this process,
+        // policy.goal_state is authoritative (dispatch assigns each
+        // returned state; record_round bumps rounds in memory), and
+        // re-deriving from the log would roll rounds back to the last
+        // logged goal result. Documented v1 limitation: the
+        // record_round bump itself is never logged, so after a
+        // process restart the derived rounds are those of the last
+        // goal tool result.
+        if policy.goal_state.status.clone() == "none" {
+            policy.goal_state = goal.derive_from_results(results.clone())
+        }
+    }
+    // Goal round admission (phase 4): at turn start (after the
+    // derivation above; also on fresh turns whose goal was started
+    // earlier in this same process and threaded in via the policy),
+    // an active goal admits one round. record_round transitions to
+    // blocked at the cap instead of admitting round max+1. The bump
+    // is in-memory only (see the derivation limitation above); an
+    // Err (goal no longer active) is ignored.
+    if policy.goal_state.status.clone() == "active" {
+        match goal.record_round(policy.goal_state.clone()) {
+            .Ok(s) => policy.goal_state = s,
+            .Err(_) => (),
+        }
+    }
+    // Schedule due execution (phase 4, GAP-MOTOR 2.9): poll-driven,
+    // no daemon. Every turn start (fresh or appended, including the
+    // CLI single-turn print path) fires what is due under the
+    // workspace root (cwd): start each due command as a background
+    // job, then mark_ran advances it regardless of start success
+    // (mark_ran computes the next occurrence strictly after now, so
+    // missed runs are skipped, never caught up, and an unstartable
+    // command is not retried every turn). Any schedule failure is
+    // ignored here: it must never kill the turn.
+    let sched_now: u64 = agent.now_ms()
+    match schedule.due(cwd.clone(), sched_now) {
+        .Err(_) => (),
+        .Ok(due_list) => {
+            for s in due_list.clone() {
+                match jobs.start_bash(cwd.clone(), s.command.clone(), s.name.clone(), 0u64, s.workdir.clone()) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                match schedule.mark_ran(cwd.clone(), s.id.clone(), sched_now) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+        },
     }
     writer.append("turn/start", agent.now_ms(), "{\"turn\":${turn_no}}", false, Vec.new())?
     let transport: deepseek.CurlTransport = deepseek.CurlTransport { base_url: base_url.clone() }
-    // Wire flavor: DeepSeek-native fields (thinking/reasoning_effort)
-    // are rejected by some OpenAI-compatible endpoints (e.g. OpenCode
-    // Zen routing muse-ember-1.1 via responses). DSH_BLOOD_WIRE=openai
-    // forces the generic flavor; unset infers it from a non-DeepSeek
-    // base URL.
-    let deepseek_wire: bool = match std.sys.Env.var("DSH_BLOOD_WIRE") {
-        .Some(v) => v != "openai",
-        .None => base_url.contains("deepseek"),
-    }
-    let cfg: deepseek.RequestConfig = deepseek.RequestConfig {
-        model: model.clone(),
-        thinking: if deepseek_wire { Option.Some { value: "enabled" } } else { Option.None },
-        effort: if deepseek_wire { Option.Some { value: "high" } } else { Option.None },
-    }
+    // Provider flavor (phase 4 multi-provider): DSH_BLOOD_PROVIDER wins
+    // (deepseek|openai|anthropic|responses), legacy DSH_BLOOD_WIRE is
+    // honored when unset, else deepseek/openai is inferred from a
+    // non-DeepSeek base URL (see provider.select_flavor). DeepSeek-native
+    // fields (thinking/reasoning_effort) are rejected by some
+    // OpenAI-compatible endpoints (e.g. OpenCode Zen routing
+    // muse-ember-1.1 via responses), so they are now flavor-scoped
+    // instead of wire-env-scoped. The credential value was resolved by
+    // the caller; api_key_env is the env NAME the transport drops from
+    // the curl child environment.
+    let pcfg: provider.ProviderCfg = provider.cfg_for(
+        std.sys.Env.var("DSH_BLOOD_PROVIDER"),
+        std.sys.Env.var("DSH_BLOOD_WIRE"),
+        base_url.clone(),
+        model.clone(),
+        "DEEPSEEK_API_KEY",
+    )
+    let cfg: deepseek.RequestConfig = provider.to_request_config(pcfg.clone())
     // The header snapshot must mirror the cfg actually sent (review 3,
     // #29 partial): derive the recorded reasoningEffort from cfg.effort
     // itself instead of restating a literal that could drift from it.
@@ -1941,6 +2196,11 @@ priv fn agent.run_once_impl(
     // never tool/call), which become compaction/summary's
     // shadowedSeqs exact-span list when compaction fires.
     let compacted: bool = false
+    // Goal reminder (phase 4): appended to the wire system message
+    // at most once per turn (see the injection at the request build
+    // below); the round-dependent text is in-memory only (the
+    // logged system/message head is emitted on turn 1 only).
+    let goal_reminder_injected: bool = false
     let shadow_seqs: Vec<u64> = Vec.new()
     // Loop context for dispatch (phase 3): the only path that
     // threads provider credentials + session coordinates into
@@ -1993,7 +2253,7 @@ priv fn agent.run_once_impl(
                     let cid: str = context.compaction_id(turn_no, step, shadow_seqs.get_cloned(0u64) ?? 0u64)
                     let cid_json: str = wire.json_string(cid.clone())?
                     writer.append("compaction/start", agent.now_ms(), "{\"compactionId\":${cid_json},\"turn\":${turn_no}}", false, Vec.new())?
-                    writer.append("compaction/summary", agent.now_ms(), context.summary_data(cid.clone(), summary_text.clone(), shadow_seqs.clone(), est_now, "deepseek", model.clone())?, false, Vec.new())?
+                    writer.append("compaction/summary", agent.now_ms(), context.summary_data(cid.clone(), summary_text.clone(), shadow_seqs.clone(), est_now, pcfg.name.clone(), model.clone())?, false, Vec.new())?
                     writer.append("compaction/end", agent.now_ms(), "{\"compactionId\":${cid_json},\"turn\":${turn_no}}", false, Vec.new())?
                     messages = context.apply_summary(messages.clone(), summary_text.clone())
                 } else {
@@ -2030,13 +2290,40 @@ priv fn agent.run_once_impl(
         // restates a fresh header, and the recorded sequence stays
         // exactly what was attempted.
         let header_reason: str = if step == 0u64 && turn_no == 1u64 { "initial" } else if step == 0u64 { "resume" } else { "series" }
-        writer.append("request/header", agent.now_ms(), agent.request_header_data(model.clone(), header_reason.clone(), effort_str.clone())?, false, Vec.new())?
+        writer.append("request/header", agent.now_ms(), agent.request_header_data_for(pcfg.name.clone(), model.clone(), header_reason.clone(), effort_str.clone())?, false, Vec.new())?
         // Context budget guard v1 (internal counter only, never
         // logged): estimate this turn's replay list and, over the
         // 200k-token constant, truncate the oldest tool results in
         // the in-memory messages sent below. Logged originals in the
         // session file are untouched.
         messages = context.apply_token_budget(messages.clone(), context.TOKEN_BUDGET)
+        // Goal reminder injection (phase 4): while a goal is active,
+        // append goal.system_reminder to the system message content
+        // sent on the wire for this step. messages[0] is built once
+        // before the loop, so mutate it in place here (splice by
+        // reconstruction: Vec has no set-by-index in our usage, same
+        // idiom as apply_token_budget) at most once per turn (local
+        // flag + not-already-present check). The system/message
+        // event logged on turn 1 therefore does not contain the
+        // reminder; rounds bumps are in-memory only (documented v1
+        // limitation in goal.blood / run_once_impl derivation).
+        let goal_reminder: str = goal.system_reminder(policy.goal_state.clone())
+        if goal_reminder.len() > 0u64 && !goal_reminder_injected {
+            goal_reminder_injected = true
+            let rebuilt: Vec<wire.WireMessage> = Vec.new()
+            for mi in 0u64..messages.len() {
+                let m: wire.WireMessage = messages.get_cloned(mi) ?? wire.WireMessage {}
+                if mi == 0u64 && m.role.clone() == "system" && !m.content.contains(goal_reminder.clone()) {
+                    let content: str = m.content.clone()
+                    content.push("\n\n")
+                    content.push(goal_reminder.clone())
+                    rebuilt.push(wire.WireMessage { role: m.role.clone(), content: content.clone(), reasoning: m.reasoning.clone(), tool_calls: m.tool_calls.clone(), tool_call_id: m.tool_call_id.clone() })
+                } else {
+                    rebuilt.push(m.clone())
+                }
+            }
+            messages = rebuilt.clone()
+        }
         let done: wire.Assembled = deepseek.complete_cancellable(
             transport.clone(),
             api_key.clone(),
@@ -2047,7 +2334,7 @@ priv fn agent.run_once_impl(
         )?
         final_text = done.text.clone()
         let asst_seq: u64 = writer.seq
-        writer.append("assistant/message", agent.now_ms(), agent.assistant_data(turn_no, step1, "msg-asst-${session_id}-t${turn_no}-${step1}", model.clone(), done.text.clone(), done.reasoning.clone(), done.clone())?, true, Vec.new())?
+        writer.append("assistant/message", agent.now_ms(), agent.assistant_data_for(pcfg.name.clone(), turn_no, step1, "msg-asst-${session_id}-t${turn_no}-${step1}", model.clone(), done.text.clone(), done.reasoning.clone(), done.clone())?, true, Vec.new())?
         shadow_seqs.push(asst_seq)
         let assistant_msg: wire.WireMessage = wire.WireMessage { role: "assistant", content: done.text.clone() }
         if done.reasoning.len() > 0u64 {
@@ -2072,9 +2359,10 @@ priv fn agent.run_once_impl(
             // it, all other tools return it untouched.
             // dispatch_full receives this run's RunCtx so `task`
             // calls can spawn in-process subagents (phase 3).
-            let (outcome, pol2, pbash2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(cwd.clone(), call.clone(), policy.clone(), move pbash, run_ctx.clone())
+            let (outcome, pol2, pbash2, terms2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>) = agent.dispatch_with_terminals(cwd.clone(), call.clone(), policy.clone(), move pbash, move terms, run_ctx.clone())
             policy = pol2.clone()
             pbash = pbash2
+            terms = terms2
             let cites: Vec<u64> = Vec.new()
             cites.push(call_seq)
             let result_seq: u64 = writer.seq
@@ -2101,6 +2389,7 @@ priv fn agent.run_once_impl(
     // try/catch has assigned `result`, before the final return.
     // Safe on the never-started placeholder and on dead sessions.
     bash_persistent.close(move pbash)
+    terminal.close_all(move terms)
     (result, policy.clone(), steps_used)
 }
 
@@ -3137,8 +3426,8 @@ test "task spec is appended after bash_persistent and named in the system prompt
         names.push(spec.name.clone())
         names.push(",")
     }
-    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,")
-    assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill.")
+    assert names.ends_with("bash_persistent,task,job_start,job_poll,job_list,job_kill,terminal_create,terminal_write,terminal_read,terminal_kill,terminal_list,lsp_diagnostics,lsp_hover,lsp_definition,goal_start,goal_complete,goal_block,schedule_add,schedule_list,schedule_remove,")
+    assert SYSTEM_PROMPT.contains("bash_persistent, task, job_start, job_poll, job_list, job_kill, terminal_create, terminal_write, terminal_read, terminal_kill, terminal_list, lsp_diagnostics, lsp_hover, lsp_definition, goal_start, goal_complete, goal_block, schedule_add, schedule_list, schedule_remove.")
     assert SYSTEM_PROMPT.contains("agent_type \"acp\"")
 }
 
@@ -3294,5 +3583,196 @@ test "dispatch task acp variant denies read-only and fails by name without a chi
         bash_persistent.close(move pb1)
         assert o1.is_error
         assert o1.text.contains("acp")
+    }
+}
+
+test "dispatch_with_terminals threads one registry across calls and read-only denies create" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-terminal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        let create_call: wire.ToolCall = wire.ToolCall { id: "tm1", name: "terminal_create", arguments: "{}" }
+        let (o1, pol1, pb1, terms1): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), policy.clone(), bash_persistent.Session {}, Vec.new(), agent.RunCtx {})
+        assert !o1.is_error
+        assert o1.text.contains("term-1")
+        let write_call: wire.ToolCall = wire.ToolCall { id: "tm2", name: "terminal_write", arguments: "{\"id\":\"term-1\",\"input\":\"echo via-dispatch-77\"}" }
+        let (o2, pol2, pb2, terms2): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>) = agent.dispatch_with_terminals(root.clone(), write_call.clone(), pol1.clone(), move pb1, move terms1, agent.RunCtx {})
+        assert !o2.is_error
+        assert o2.text.contains("via-dispatch-77")
+        // A non-terminal tool threads the registry through untouched.
+        let read_call: wire.ToolCall = wire.ToolCall { id: "tm3", name: "terminal_read", arguments: "{\"id\":\"term-1\"}" }
+        let (o3, pol3, pb3, terms3): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>) = agent.dispatch_with_terminals(root.clone(), read_call.clone(), pol2.clone(), move pb2, move terms2, agent.RunCtx {})
+        assert !o3.is_error
+        bash_persistent.close(move pb3)
+        terminal.close_all(move terms3)
+        // Read-only gate denies the mutating terminal tools.
+        let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        ro_policy.read_only = true
+        let (o_ro, _p_ro, pb_ro, terms_ro): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session, Vec<terminal.Session>) = agent.dispatch_with_terminals(root.clone(), create_call.clone(), ro_policy.clone(), bash_persistent.Session {}, Vec.new(), agent.RunCtx {})
+        bash_persistent.close(move pb_ro)
+        terminal.close_all(move terms_ro)
+        assert o_ro.is_error
+        assert o_ro.text.contains("read-only")
+        assert o_ro.text.contains("terminal_create")
+        // Legacy dispatch_full delegates with an empty registry
+        // (stateless): list shows no terminals there.
+        let list_call: wire.ToolCall = wire.ToolCall { id: "tm4", name: "terminal_list", arguments: "{}" }
+        let (o_list, _p_list, pb_list): (tools.Outcome, agent.ApprovalPolicy, bash_persistent.Session) = agent.dispatch_full(root.clone(), list_call.clone(), policy.clone(), bash_persistent.Session {}, agent.RunCtx {})
+        bash_persistent.close(move pb_list)
+        assert !o_list.is_error
+        assert o_list.text.contains("(no terminals)")
+    }
+}
+
+test "dispatch goal tools thread state through the policy and plan mode denies them" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-goal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        assert policy.goal_state.status == "none"
+        // Validation: goal_start requires objective.
+        let bad_start: wire.ToolCall = wire.ToolCall { id: "g0", name: "goal_start", arguments: "{}" }
+        let (ob, _pb): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bad_start.clone(), policy.clone())
+        assert ob.is_error
+        assert ob.text.contains("objective")
+        // Start: policy becomes active with the objective threaded back.
+        let start: wire.ToolCall = wire.ToolCall { id: "g1", name: "goal_start", arguments: "{\"objective\":\"ship phase 4 wiring\"}" }
+        let (o1, p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), start.clone(), policy.clone())
+        assert !o1.is_error
+        assert o1.text.contains("goal-state|active|0|20|ship phase 4 wiring")
+        assert p1.goal_state.status == "active"
+        assert p1.goal_state.objective == "ship phase 4 wiring"
+        // A second start while active is rejected; state unchanged.
+        let start2: wire.ToolCall = wire.ToolCall { id: "g2", name: "goal_start", arguments: "{\"objective\":\"other objective\"}" }
+        let (o2, p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), start2.clone(), p1.clone())
+        assert o2.is_error
+        assert o2.text.contains("already exists")
+        assert p2.goal_state.status == "active"
+        assert p2.goal_state.objective == "ship phase 4 wiring"
+        // Complete: policy lands complete; a following block errors.
+        let complete: wire.ToolCall = wire.ToolCall { id: "g3", name: "goal_complete", arguments: "{\"evidence\":\"tests pass\"}" }
+        let (o3, p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), complete.clone(), p2.clone())
+        assert !o3.is_error
+        assert p3.goal_state.status == "complete"
+        let block: wire.ToolCall = wire.ToolCall { id: "g4", name: "goal_block", arguments: "{\"reason\":\"too late\"}" }
+        let (o4, p4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), block.clone(), p3.clone())
+        assert o4.is_error
+        assert p4.goal_state.status == "complete"
+        // Plan mode denies goal_start by default (plan.allows allowlist
+        // has no goal_* entries); state untouched.
+        let plan_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        plan_policy.plan_state = plan.PlanState { mode: "plan".clone(), plan_text: "p".clone(), step: 1u64 }
+        let (op, pp): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), start.clone(), plan_policy.clone())
+        assert op.is_error
+        assert op.text.contains("goal_start")
+        assert op.text.contains("plan mode")
+        assert pp.goal_state.status == "none"
+    }
+}
+
+test "dispatch lsp diagnostics without a server binary is a named error not a crash" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-lsp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.write_text(std.path.join(root.clone(), "a.py"), "x = 1\n")?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        // Empty PATH under Env.Fixed: the pyright default cannot be
+        // found; dispatch answers the lsp runner's named error.
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", td.path()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let diag: wire.ToolCall = wire.ToolCall { id: "l1", name: "lsp_diagnostics", arguments: "{\"path\":\"a.py\"}" }
+            let (o1, _p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), diag.clone(), policy.clone())
+            assert o1.is_error
+            assert o1.text.contains("pyright-langserver")
+            assert o1.text.contains("not found on PATH")
+            // Hover range validation lives in the runner (line >= 1),
+            // reached because validate_args only type-checks the
+            // optional line/character fields.
+            let hov: wire.ToolCall = wire.ToolCall { id: "l2", name: "lsp_hover", arguments: "{\"path\":\"a.py\",\"line\":0,\"character\":0}" }
+            let (o2, _p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), hov.clone(), policy.clone())
+            assert o2.is_error
+            assert o2.text.contains("line")
+            // Missing path is a validate_args error naming the field.
+            let nopath: wire.ToolCall = wire.ToolCall { id: "l3", name: "lsp_definition", arguments: "{\"line\":1,\"character\":0}" }
+            let (o3, _p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), nopath.clone(), policy.clone())
+            assert o3.is_error
+            assert o3.text.contains("path")
+        }
+        // Plan mode allows the read-only lsp tools (plan.allows): the
+        // call passes the plan gate and fails only at server
+        // resolution (the host PATH has no pyright either; if one is
+        // ever installed this stays an error-or-result either way, so
+        // assert on the gate text instead).
+        let plan_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        plan_policy.plan_state = plan.PlanState { mode: "plan".clone(), plan_text: "p".clone(), step: 1u64 }
+        let diag2: wire.ToolCall = wire.ToolCall { id: "l4", name: "lsp_diagnostics", arguments: "{\"path\":\"a.py\"}" }
+        let (o4, _p4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), diag2.clone(), plan_policy.clone())
+        assert !o4.text.contains("not allowed in plan mode")
+    }
+}
+
+test "dispatch schedule tools add list and remove under the workspace root" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("dsh-agent-schedule")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(root.clone())?
+        let policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        // Validation: schedule_add requires cron (and name/command/
+        // description); schedule_remove requires id.
+        let bad_add: wire.ToolCall = wire.ToolCall { id: "s0", name: "schedule_add", arguments: "{\"name\":\"x\",\"command\":\"echo hi\",\"description\":\"d\"}" }
+        let (ob, _pb): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bad_add.clone(), policy.clone())
+        assert ob.is_error
+        assert ob.text.contains("cron")
+        let bad_rm: wire.ToolCall = wire.ToolCall { id: "s0b", name: "schedule_remove", arguments: "{}" }
+        let (obr, _pbr): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), bad_rm.clone(), policy.clone())
+        assert obr.is_error
+        assert obr.text.contains("id")
+        // Add through dispatch, then list contains it.
+        let add: wire.ToolCall = wire.ToolCall { id: "s1", name: "schedule_add", arguments: "{\"name\":\"nightly-echo\",\"command\":\"echo hi-sched\",\"description\":\"nightly echo\",\"cron\":\"0 9 * * *\"}" }
+        let (o1, p1): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), add.clone(), policy.clone())
+        assert !o1.is_error
+        assert o1.text.contains("added")
+        assert o1.text.contains("nightly-echo")
+        let list: wire.ToolCall = wire.ToolCall { id: "s2", name: "schedule_list", arguments: "{}" }
+        let (o2, p2): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), list.clone(), p1.clone())
+        assert !o2.is_error
+        assert o2.text.contains("nightly-echo")
+        assert o2.text.contains("echo hi-sched")
+        let first_line: str = o2.text.lines().get_cloned(0u64) ?? ""
+        let tokens: Vec<str> = first_line.split(" ".clone())
+        let sched_id: str = tokens.get_cloned(0u64) ?? ""
+        assert sched_id.starts_with("sch-")
+        // Read-only gate: schedule_add/remove denied, list allowed.
+        let ro_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        ro_policy.read_only = true
+        let (o_ro_add, _p_ro_add): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), add.clone(), ro_policy.clone())
+        assert o_ro_add.is_error
+        assert o_ro_add.text.contains("read-only")
+        assert o_ro_add.text.contains("schedule_add")
+        let (o_ro_list, _p_ro_list): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), list.clone(), ro_policy.clone())
+        assert !o_ro_list.is_error
+        // Plan mode denies schedule tools by default.
+        let plan_policy: agent.ApprovalPolicy = agent.allow_all_policy()
+        plan_policy.plan_state = plan.PlanState { mode: "plan".clone(), plan_text: "p".clone(), step: 1u64 }
+        let (o_plan, _p_plan): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), list.clone(), plan_policy.clone())
+        assert o_plan.is_error
+        assert o_plan.text.contains("plan mode")
+        // Remove by the listed id; the list is empty afterwards.
+        let rm: wire.ToolCall = wire.ToolCall { id: "s3", name: "schedule_remove", arguments: "{\"id\":\"${sched_id}\"}" }
+        let (o3, p3): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), rm.clone(), p2.clone())
+        assert !o3.is_error
+        assert o3.text.contains("removed")
+        let (o4, _p4): (tools.Outcome, agent.ApprovalPolicy) = agent.dispatch_with_policy(root.clone(), list.clone(), p3.clone())
+        assert !o4.is_error
+        assert o4.text.contains("(no schedules)")
     }
 }
