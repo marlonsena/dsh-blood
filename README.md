@@ -2,7 +2,11 @@
 
 The DeepSeek Harness agent motor, reimplemented in Blood — same ACP surface and session format, ~100x less memory per agent.
 
-A single native binary (2.85 MB) that speaks the official ACP protocol, writes official-format v4 sessions, and can be driven by official drivers and orchestrators as a drop-in subprocess agent. The React GUI and the Cordis plugin ecosystem are out of scope by design. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+A single native binary that speaks the official ACP protocol, writes official-format v4 sessions, and can be driven by official drivers and orchestrators as a drop-in subprocess agent. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+**Based on:** the motor inside `@deepseek-ai/dsh` **0.3.0-rc.4**. The specs (provider wire shapes, SSE semantics, session format, ACP seam, tool contracts) were extracted from its bundled motor packages and verified against the installed official build, including its v4 session reader.
+
+**Scope, plainly:** this replaces only the heavy part: the motor. It is not the DeepSeek Harness app. There is no React GUI client of our own, no Cordis plugin ecosystem, and no full settings/credentials management UI. The `serve` gateway is a minimal Typert subset so the official GUI can drive these sessions, nothing more. Everything else (the agent loop, providers, tools, sessions, compaction, subagents) is the motor, reimplemented.
 
 ## Demo
 
@@ -36,6 +40,29 @@ Run modes:
 | `acp` | `dsh-blood acp` | ACP subprocess agent over stdio (NDJSON JSON-RPC) for Orca and official drivers. Tool execution needs client approval. |
 | `serve` | `dsh-blood serve [--port N] [--host ADDR] [--gui-dir DIR]` | Typert gateway v1 for the official GUI. Subset only, see Limitations. |
 | `doctor` | `dsh-blood doctor` | Prints curl, config, and session-root status. Never prints secrets. |
+
+## How to use it
+
+```sh
+# One-shot turn against DeepSeek direct (key in env only, never as an argument)
+export DEEPSEEK_API_KEY=sk-...
+out/dsh-blood print "List the files here and summarize this repo in three lines"
+
+# OpenCode Go (Zen works the same way with its /inference/ base URL)
+export DEEPSEEK_BASE_URL=https://opencode.ai/inference/go/openai/v1
+export DSH_BLOOD_PROVIDER=responses
+export DSH_BLOOD_MODEL=muse-ember-1.1
+out/dsh-blood print "Run pwd and tell me where we are"
+out/dsh-blood print --image screenshot.png "What is on this screen?"
+
+# As the agent process for Orca or any ACP driver: point the driver at
+out/dsh-blood acp
+
+# Official GUI against the gateway subset (default port inside the command banner)
+out/dsh-blood serve --port 3080
+```
+
+Sessions land in `~/.dsh-blood/sessions` in official v4 format, verified readable by the official build's session reader (`benchmarks/verify-session-compat.mjs`).
 
 Configuration via environment:
 
